@@ -1205,6 +1205,15 @@ class TabsHostTests(SpacesCase):
         self.assertEqual([t["title"] for t in info["tabs"]], ["Other"])
         self.assertIn("# Alpha other", screen)
 
+    def test_a_symlinked_note_and_a_hidden_file_are_handled(self):
+        outside = os.path.join(self.folder("Outside"), "Real.md")
+        with open(outside, "w") as f:
+            f.write("# Linked\n")
+        os.symlink(outside, os.path.join(self.a, "Link.md"))
+        _screen, info, r = self.run_host("wait 1500\nopen Link.md\nwait 2000\n")
+        self.assertEqual(info["note"], "Link.md", r.stderr.decode())      # inside the folder by its own name
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Duty", "Link"])
+
     def test_a_narrow_window_still_reports_the_right_note(self):
         _screen, info, r = self.run_host("wait 1800\nopen Tort/Other.md\nwait 2500\n", cols=30, rows=30)
         self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())

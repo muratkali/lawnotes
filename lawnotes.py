@@ -3111,6 +3111,8 @@ class App:
         empty when none is shown (the note list, help). Sent between frames, only when it changes, so it never
         lands inside curses output."""
         path = os.path.abspath(self.buf.path) if note and self.buf else ""
+        if path and os.path.realpath(path) == os.path.realpath(ABBREV_FILE):
+            path = ""  # Option+A's list of abbreviations is a pane, not a note
         if path == getattr(self, "_reported_note", None):
             return
         self._reported_note = path

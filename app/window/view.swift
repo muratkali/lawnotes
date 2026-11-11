@@ -308,16 +308,20 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         return Chord(key: .char(u), mods: mods)
     }
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    /// Control+Tab / Control+Shift+Tab step through the note tabs (tried as a key equivalent first, and as a plain key).
+    private func tabStep(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if event.keyCode == 48, mods.contains(.control), mods.isDisjoint(with: [.command, .option]) {
-            onTabStep(mods.contains(.shift) ? -1 : 1)
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
+        guard event.keyCode == 48, mods.contains(.control), mods.isDisjoint(with: [.command, .option]) else { return false }
+        onTabStep(mods.contains(.shift) ? -1 : 1)
+        return true
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        tabStep(event) || super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
+        if tabStep(event) { return }
         if hasMarkedText() { interpretKeyEvents([event]); return }
         guard let chord = chord(for: event) else { return }
         switch encodeKey(chord, appCursor: terminal.modes.appCursor) {

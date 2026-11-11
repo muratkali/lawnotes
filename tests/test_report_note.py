@@ -107,6 +107,11 @@ class ReportNoteTests(unittest.TestCase):
         self.assertNotIn(" ", raw)
         self.assertIn("%25", raw)
 
+    def test_the_abbreviations_pane_is_not_a_note(self):
+        s = self.start(self.a)
+        s.keys(b"\x1ba", 1.5)                     # Option+A: the list of abbreviations in a pane beside the note
+        self.assertEqual(reports(s.out), [self.a, ""])
+
     def test_unset_the_editor_writes_no_such_sequence(self):
         s = self.start(self.a, report=False)
         s.keys(b"\x07", 0.8)

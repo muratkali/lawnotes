@@ -102,6 +102,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         window.contentView = chrome
         window.center()
         measureChrome()
+        chrome.layoutSubtreeIfNeeded()
         let grid = view.gridSize(for: view.frame.size)
         host?.terminal.resize(cols: grid.cols, rows: grid.rows)
         DispatchQueue.main.async { [weak self] in

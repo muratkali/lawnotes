@@ -164,9 +164,14 @@ final class EditorHost {
         }
     }
 
-    /// `path` relative to `folder`, if it is inside it (both resolved, so a symlinked notes folder still matches).
+    /// `path` relative to `folder`, if it is a note inside it. The folder and the directory holding the note are
+    /// resolved (a symlinked notes folder still matches); the note itself is not, so a symlinked note counts.
     static func relative(_ path: String, in folder: String) -> String? {
-        let base = TabBook.key(folder) + "/", full = TabBook.key(path)
+        let url = URL(fileURLWithPath: path)
+        let name = url.lastPathComponent
+        guard !name.hasPrefix("."), [".md", ".txt"].contains(where: { name.lowercased().hasSuffix($0) }) else { return nil }
+        let base = TabBook.key(folder) + "/"
+        let full = TabBook.key(url.deletingLastPathComponent().path) + "/" + name
         return full.hasPrefix(base) && full.count > base.count ? String(full.dropFirst(base.count)) : nil
     }
 
