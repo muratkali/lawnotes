@@ -19,6 +19,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var refresh: Task<Void, Never>?
     private var lastRefresh = Date.distantPast
     private var sidebarWidth: CGFloat = 220
+    private var notesBackground = Palette.defaultBackground
     private let effect = NSVisualEffectView()
     private var transparency = Transparency()
     private var fullScreen = false
@@ -99,6 +100,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func wire(_ host: EditorHost, _ view: TerminalView) {
         view.onBytes = { [weak host] in host?.session?.send($0) }
         view.onGridResize = { [weak host] cols, rows in host?.session?.resize(cols: cols, rows: rows) }
+        view.onBackground = { [weak self] rgb in
+            self?.notesBackground = rgb
+            self?.applyTransparency()
+        }
         host.terminal.onBell = { NSSound.beep() }
         host.onOutput = { [weak self] in
             self?.view?.terminalChanged()
@@ -324,7 +329,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let value = transparency.effective(reduceTransparency: reduceTransparency, fullScreen: fullScreen)
         view?.setBackgroundOpacity(value)
         effect.isHidden = value >= 1
-        sidebar.view.state = value < 1 ? .active : .followsWindowActiveState
+        sidebar.setBackground(rgb: notesBackground, opacity: value)
         window?.isOpaque = value >= 1
         view?.needsDisplay = true
     }

@@ -19,6 +19,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     let terminal: Terminal
     var onBytes: ([UInt8]) -> Void = { _ in }
     var onGridResize: (Int, Int) -> Void = { _, _ in }
+    /// The notes background colour, told whenever it changes (a new theme), so the sidebar can match it.
+    var onBackground: (UInt32) -> Void = { _ in }
+    private var reportedBackground: UInt32?
     private(set) var fontSize: CGFloat
     private var fonts: (regular: NSFont, bold: NSFont, italic: NSFont, boldItalic: NSFont, slant: Bool)
     private(set) var cell = CGSize(width: 9, height: 18)
@@ -144,6 +147,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         let cw = cell.width, ch = cell.height
         func bgAt(_ r: Int, _ c: Int) -> UInt32 { cellColours(f.cells[r * f.cols + c].pen).bg }
         let base = bgAt(0, 0)   // the notes background
+        if base != reportedBackground {
+            reportedBackground = base
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.onBackground(base) }
+            }
+        }
         // a background colour as drawn: the plain background may be see-through, anything else never is
         func fillColour(_ r: Int, _ c: Int) -> NSColor {
             let plain = backgroundOpacity < 1 && isPlainBackground(f.cells[r * f.cols + c].pen, base: base)

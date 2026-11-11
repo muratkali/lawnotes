@@ -43,6 +43,7 @@ final class SidebarOutline: NSOutlineView {
 final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate, NSMenuDelegate {
     let view = NSVisualEffectView()
     private let outline = SidebarOutline()
+    private let tint = NSView()
     private var roots: [SidebarItem] = []
     private var expanded = Set<String>()
     private var spaces: [Space] = []
@@ -60,15 +61,22 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
 
     override init() {
         super.init()
-        view.material = .sidebar
+        // the same blur the editor sits on, under the same colour, so the two halves of the window match
+        view.material = .underWindowBackground
         view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
+        view.state = .active
+        tint.wantsLayer = true
+        tint.frame = view.bounds
+        tint.autoresizingMask = [.width, .height]
+        view.addSubview(tint)
+        setBackground(rgb: Palette.defaultBackground, opacity: 1)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
         outline.headerView = nil
         outline.style = .sourceList
+        outline.backgroundColor = .clear
         outline.rowSizeStyle = .default
         outline.indentationPerLevel = 12
         outline.floatsGroupRows = false
@@ -106,6 +114,15 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
             add.widthAnchor.constraint(equalToConstant: 24),
             add.heightAnchor.constraint(equalToConstant: 22),
         ])
+    }
+
+    /// Paint the sidebar in the editor's notes background, as see-through as the editor is, and pick light
+    /// or dark text to suit that colour rather than the system appearance.
+    func setBackground(rgb: UInt32, opacity: Double) {
+        let colour = NSColor(srgbRed: CGFloat((rgb >> 16) & 0xff) / 255, green: CGFloat((rgb >> 8) & 0xff) / 255,
+                             blue: CGFloat(rgb & 0xff) / 255, alpha: CGFloat(opacity))
+        tint.layer?.backgroundColor = colour.cgColor
+        view.appearance = NSAppearance(named: isDarkBackground(rgb) ? .darkAqua : .aqua)
     }
 
     // MARK: content

@@ -20,6 +20,12 @@ func isPlainBackground(_ pen: Pen, base: UInt32) -> Bool {
     return resolvedRGB(pen.bg, fallback: Palette.defaultBackground) == base
 }
 
+/// Is this background dark enough that the text on it must be light? (Rec. 709 luma.)
+func isDarkBackground(_ rgb: UInt32) -> Bool {
+    let r = Double((rgb >> 16) & 0xff), g = Double((rgb >> 8) & 0xff), b = Double(rgb & 0xff)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128
+}
+
 struct Transparency: Equatable, Sendable {
     static let lowest = 0.60
     static let highest = 0.95

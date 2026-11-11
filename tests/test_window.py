@@ -927,6 +927,11 @@ class TransparencyTests(unittest.TestCase):
         self.assertEqual(self.ask(*down), ["0.90", "0.85", "0.80", "0.75", "0.70", "0.65", "0.60", "0.60"])
         self.assertEqual(self.ask("more 0.12", "less 0.99", "more 0.8300001"), ["0.60", "0.95", "0.80"])
 
+    def test_sidebar_text_is_light_on_dark_backgrounds_and_dark_on_light_ones(self):
+        self.assertEqual(self.ask("dark bg=#5f0000", "dark bg=#000000", "dark bg=#1c1c1c", "dark bg=#ffffff",
+                                  "dark bg=#fdf6e3", "dark bg=#00ff00", "dark bg=#0000ff"),
+                         ["dark", "dark", "dark", "light", "light", "light", "dark"])
+
     def test_it_is_opaque_when_off_when_reduce_transparency_is_on_and_in_full_screen(self):
         self.assertEqual(self.ask("effective off 0.80 reduce=0 full=0", "effective on 0.80 reduce=0 full=0",
                                   "effective on 0.80 reduce=1 full=0", "effective on 0.80 reduce=0 full=1",

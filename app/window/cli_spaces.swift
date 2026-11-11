@@ -151,6 +151,8 @@ func appearanceCommand() {
             if field("reverse") == "1" { pen.attrs.insert(.reverse) }
             let base = UInt32(field("base").dropFirst(), radix: 16) ?? Palette.defaultBackground
             print(isPlainBackground(pen, base: base) ? "plain" : "opaque")
+        case "dark":
+            print(isDarkBackground(UInt32(field("bg").dropFirst(), radix: 16) ?? 0) ? "dark" : "light")
         default: print("?")
         }
     }
