@@ -95,6 +95,7 @@ MESSAGE_FILE = os.path.join(CACHE_DIR, "update-message")     # written by update
 HELPERS_DIR = os.environ.get("LAWNOTES_HELPERS")             # folder of prebuilt helpers: never compile, never run swiftc
 GIT_PATH = os.environ.get("LAWNOTES_GIT")                    # the git to use ("" = none), instead of searching PATH
 IGNORE_UPDATE_MESSAGE = bool(os.environ.get("LAWNOTES_NO_UPDATE_MESSAGE"))  # that file belongs to the Terminal product
+REPORT_NOTE = bool(os.environ.get("LAWNOTES_REPORT_NOTE"))   # tell the host window which note the active pane shows (OSC 7)
 POSITIONS_FILE = os.path.join(CACHE_DIR, "positions.json")   # where each note was left
 ABBREV_FILE = os.path.join(NOTES_DIR, ".abbreviations.txt")  # in the notes folder, so it syncs
 LOG_FILE = os.path.join(CACHE_DIR, "lawnotes.log")           # starts, exits and why, crashes
@@ -3105,9 +3106,23 @@ class App:
         return attrs
 
     # Drawing
-    def refresh(self):
+    def report_note(self, note):
+        """Tell a host window (LAWNOTES_REPORT_NOTE) which note the active pane shows, as OSC 7 with a file URL,
+        empty when none is shown (the note list, help). Sent between frames, only when it changes, so it never
+        lands inside curses output."""
+        path = os.path.abspath(self.buf.path) if note and self.buf else ""
+        if path == getattr(self, "_reported_note", None):
+            return
+        self._reported_note = path
+        from urllib.parse import quote
+        sys.stdout.write("\x1b]7;" + ("file://" + quote(path, safe="/") if path else "") + "\x07")
+        sys.stdout.flush()
+
+    def refresh(self, note=True):
         """Send the screen as one synchronised update, so the terminal never shows a half-drawn
         frame (lists and menus scrolled with the wheel flickered without it). Ignored where unsupported."""
+        if REPORT_NOTE:
+            self.report_note(note)
         sys.stdout.write("\x1b[?2026h")
         sys.stdout.flush()
         self.scr.refresh()
@@ -3708,7 +3723,7 @@ class App:
             except curses.error:
                 pass
             self.scr.move(Y + 1, X + min(9 + len(query), W - 1))
-            self.refresh()
+            self.refresh(note=False)
 
             k = self.get_key()
             if k is None or k == curses.KEY_RESIZE:
@@ -3969,7 +3984,7 @@ class App:
                 self.put(r + 1, x, text, attr)
             more = "↑↓ scroll · " if len(rows) > view else ""
             self.put(H - 1, 1, (more + "any other key closes help")[:W - 2], self.A["dim"])
-            self.refresh()
+            self.refresh(note=False)
             k = self.get_key()
             if k is None or k == curses.KEY_RESIZE:
                 continue
@@ -4373,7 +4388,7 @@ class App:
             pass
         if H < 6 or W < 20:
             self.put(0, 0, "Window too small"[:W - 1])
-            self.refresh()
+            self.refresh(note=False)
             return top
         width = max(10, min(MAX_TEXT_WIDTH, W - 3))
 
@@ -4419,7 +4434,7 @@ class App:
             self.put(H - 1, x, key, self.A["key"])
             self.put(H - 1, x + len(key) + 1, label, self.A["dim"])
             x += len(key) + len(label) + 3
-        self.refresh()
+        self.refresh(note=False)
         return top
 
     def history_menu(self):
