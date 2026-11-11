@@ -91,6 +91,10 @@ BUNDLE_EVERY = 7 * 24 * 3600
 RUNNING_FILE = os.path.join(CACHE_DIR, "running.json")      # single instance: who has Law Notes open
 REQUEST_FILE = os.path.join(CACHE_DIR, "open-request.json")  # the launcher asks the open editor to open a note
 MESSAGE_FILE = os.path.join(CACHE_DIR, "update-message")     # written by update.py
+# The self-contained Mac app (not the Terminal product) sets these three; unset, nothing below changes.
+HELPERS_DIR = os.environ.get("LAWNOTES_HELPERS")             # folder of prebuilt helpers: never compile, never run swiftc
+GIT_PATH = os.environ.get("LAWNOTES_GIT")                    # the git to use ("" = none), instead of searching PATH
+IGNORE_UPDATE_MESSAGE = bool(os.environ.get("LAWNOTES_NO_UPDATE_MESSAGE"))  # that file belongs to the Terminal product
 POSITIONS_FILE = os.path.join(CACHE_DIR, "positions.json")   # where each note was left
 ABBREV_FILE = os.path.join(NOTES_DIR, ".abbreviations.txt")  # in the notes folder, so it syncs
 LOG_FILE = os.path.join(CACHE_DIR, "lawnotes.log")           # starts, exits and why, crashes
@@ -1283,10 +1287,15 @@ class Speller:
 
     def _start(self):
         try:
-            exe = os.path.join(CACHE_DIR, "spell-helper")
+            if HELPERS_DIR:  # prebuilt; if it is missing, spelling is off rather than compiled
+                exe = os.path.join(HELPERS_DIR, "spell-helper")
+                if not os.access(exe, os.X_OK):
+                    raise RuntimeError("no prebuilt spelling helper")
+            else:
+                exe = os.path.join(CACHE_DIR, "spell-helper")
             stamp = exe + ".sha256"
             digest = hashlib.sha256(SPELL_SWIFT.encode()).hexdigest()
-            fresh = os.path.exists(exe) and os.path.exists(stamp) and open(stamp).read() == digest
+            fresh = HELPERS_DIR or (os.path.exists(exe) and os.path.exists(stamp) and open(stamp).read() == digest)
             if not fresh:  # compile once (a few seconds), then reuse
                 if not shutil.which("swiftc"):
                     raise RuntimeError("swiftc not found")
@@ -1592,6 +1601,11 @@ def tables_markdown(found):
 
 def compiled_helper(name):
     """A small Swift helper shipped as app/<name>.swift, compiled once into the cache."""
+    if HELPERS_DIR:  # the Mac app ships them built, and must never start the compiler
+        exe = os.path.join(HELPERS_DIR, name)
+        if not os.access(exe, os.X_OK):
+            raise ExportError("this export isn't available in this copy of Law Notes")
+        return exe
     source = os.path.join(APP_DIR, "app", name + ".swift")
     exe = os.path.join(CACHE_DIR, name)
     with open(source, "rb") as f:
@@ -2258,20 +2272,21 @@ class History:
     notes and when you quit; ^R lists the versions of the open note."""
 
     def __init__(self):
-        self.ok = shutil.which("git") is not None
+        self.git_exe = (GIT_PATH or None) if GIT_PATH is not None else shutil.which("git")
+        self.ok = self.git_exe is not None
         self.last = 0.0
         self.lock = threading.Lock()
 
     def git(self, *args):
         return subprocess.run(
-            ["git", f"--git-dir={HISTORY_DIR}", f"--work-tree={os.path.realpath(NOTES_DIR)}", "-c", "user.name=lawnotes",
+            [self.git_exe, f"--git-dir={HISTORY_DIR}", f"--work-tree={os.path.realpath(NOTES_DIR)}", "-c", "user.name=lawnotes",
              "-c", "user.email=lawnotes@localhost", "-c", "core.quotepath=off", "-c", "commit.gpgsign=false", *args],
             capture_output=True, timeout=60)
 
     def _ensure(self):
         if not os.path.exists(os.path.join(HISTORY_DIR, "HEAD")):
             os.makedirs(os.path.dirname(HISTORY_DIR), exist_ok=True)
-            subprocess.run(["git", "init", "-q", "--bare", HISTORY_DIR], check=True, capture_output=True, timeout=30)
+            subprocess.run([self.git_exe, "init", "-q", "--bare", HISTORY_DIR], check=True, capture_output=True, timeout=30)
         exclude = os.path.join(HISTORY_DIR, "info", "exclude")
         os.makedirs(os.path.dirname(exclude), exist_ok=True)
         try:
@@ -2959,6 +2974,8 @@ class App:
                 self.goto(path, 0)
         except (OSError, ValueError, TypeError):
             pass
+        if IGNORE_UPDATE_MESSAGE:
+            return
         try:
             with open(MESSAGE_FILE, encoding="utf-8", errors="replace") as f:
                 msg = f.read().strip()
