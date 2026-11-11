@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Applied to the bundled python3.12 only, and it is the only entitlement.
+
+  Hardened runtime turns on library validation: a process may load only libraries signed by Apple or with
+  its own Team ID. An ad-hoc signature has no Team ID, so python3.12 could not load its own
+  libpython3.12.dylib ("have different Team IDs"; shown by running it without this). With a real Developer ID
+  identity both carry the same Team ID and this entitlement can probably be dropped; test before dropping it.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>
