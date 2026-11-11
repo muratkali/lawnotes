@@ -32,6 +32,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     // MARK: launch
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let refusal = singleInstanceRefusal(bridge) {
+            if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+            alert("Law Notes is already open", refusal)
+            editorExited = true
+            NSApp.terminate(nil)
+            return
+        }
         guard let notes = bridge.notesFolder() else {
             fatal("Law Notes could not work out where your notes are (its Python did not answer).")
             return
@@ -50,7 +57,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         host.launch(store.selected, extraArguments: startArguments)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(view)
-        NSApp.activate()
+        if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+        tellAboutHistoryOnce()
         if store.damaged {
             alert("Your list of spaces is damaged", "\(store.path) can't be read, so it is left alone and only your first space is shown. Fix or delete it to add spaces.")
         }
@@ -161,7 +169,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func scheduleRefresh() {
         refresh?.cancel()
         refresh = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1500))
+            await pause(milliseconds: 1500)
             guard !Task.isCancelled, let self else { return }
             if Date().timeIntervalSince(self.lastRefresh) < 4 { self.scheduleRefresh(); return }
             self.refreshTree()
@@ -414,6 +422,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         a.messageText = title
         a.informativeText = text
         a.runModal()
+    }
+
+    /// Without git the editor keeps no version history; the user hears about it once, and again only if git
+    /// has come and gone since.
+    private func tellAboutHistoryOnce() {
+        guard bridge.bundled else { return }
+        let told = UserDefaults.standard.bool(forKey: "toldNoHistory")
+        if DeveloperTools.git(environment: environment) != nil {
+            if told { UserDefaults.standard.set(false, forKey: "toldNoHistory") }
+        } else if !told {
+            UserDefaults.standard.set(true, forKey: "toldNoHistory")
+            alert("Version history is off", DeveloperTools.noGitNotice)
+        }
     }
 
     private func fatal(_ text: String) {

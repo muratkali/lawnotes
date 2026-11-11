@@ -26,6 +26,12 @@ struct FolderVerdict: Equatable, Sendable {
 struct PythonBridge: Sendable {
     var python = "/usr/bin/python3"
     var repo: String
+    var helpers: String?          // Contents/Helpers of the Mac app: prebuilt spell and PDF helpers; nil when run from a checkout
+    var bundled = false           // running from the app bundle: its own Python, no developer tools assumed
+
+    /// Python without the user's PYTHON* variables, user site-packages or current folder, and without writing
+    /// .pyc files (the bundle is never written to).
+    static let flags = ["-B", "-I"]
 
     /// The editor's own version, as it names itself ("Law Notes 1.7.0 (beta)"), from `lawnotes.py --version`.
     func version() -> String? {
@@ -37,8 +43,8 @@ struct PythonBridge: Sendable {
     private func run(_ args: [String], folder: String? = nil, script: String? = nil) -> Data? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = [script ?? repo + "/app/spaces_helper.py"] + args
-        var env = ProcessInfo.processInfo.environment
+        p.arguments = Self.flags + [script ?? repo + "/app/spaces_helper.py"] + args
+        var env = Self.withoutPythonVariables(ProcessInfo.processInfo.environment)
         if let folder { env["LAWNOTES_DIR"] = folder }
         p.environment = env
         let out = Pipe()
@@ -53,6 +59,37 @@ struct PythonBridge: Sendable {
     private func object(_ args: [String]) -> [String: Any]? {
         guard let data = run(args), let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return o
+    }
+
+    static func withoutPythonVariables(_ env: [String: String]) -> [String: String] {
+        env.filter { !$0.key.hasPrefix("PYTHON") }
+    }
+
+    /// What the editor is started with: no PYTHON* variables, and in the app the three hooks that keep it from
+    /// compiling helpers, running git when there is none, or reading the Terminal product's update message.
+    func editorEnvironment(_ base: [String: String]) -> [String: String] {
+        var env = Self.withoutPythonVariables(base)
+        guard bundled else { return env }
+        if let helpers { env["LAWNOTES_HELPERS"] = helpers }
+        env["LAWNOTES_GIT"] = DeveloperTools.git(environment: base) ?? ""
+        env["LAWNOTES_NO_UPDATE_MESSAGE"] = "1"
+        return env
+    }
+
+    /// The Python and editor inside this app's bundle, if this executable is in one.
+    static func inBundle() -> PythonBridge? {
+        guard let resources = Bundle.main.resourcePath else { return nil }
+        let python = resources + "/python/bin/python3.12"
+        let repo = resources + "/editor"
+        guard FileManager.default.isExecutableFile(atPath: python),
+              FileManager.default.fileExists(atPath: repo + "/lawnotes.py") else { return nil }
+        return PythonBridge(python: python, repo: repo, helpers: Bundle.main.bundlePath + "/Contents/Helpers", bundled: true)
+    }
+
+    /// Whether an editor is already open on this Mac (the Terminal product's, or another window's).
+    func openEditor() -> OpenEditor? {
+        guard let o = object(["running"]), o["running"] as? Bool == true else { return nil }
+        return OpenEditor(pid: o["pid"] as? Int ?? 0, terminal: o["terminal"] as? String ?? "")
     }
 
     /// notesdir.resolve(): the first space's folder, and why it is that one.

@@ -32,6 +32,9 @@ func spacesCommand(bridge: PythonBridge, arguments a: [String]) {
         case "list": print(json(describe(store)))
         case "primary": print(json(["folder": notes.folder, "source": notes.source]))
         case "version": print(bridge.version() ?? "?")
+        case "running":
+            let refusal: Any = singleInstanceRefusal(bridge) ?? NSNull()
+            print(json(["running": bridge.openEditor() != nil, "refusal": refusal]))
         case "check":
             need(1)
             let v = bridge.check(a[1])
@@ -54,7 +57,7 @@ func spacesCommand(bridge: PythonBridge, arguments a: [String]) {
             guard let l = bridge.listing(of: space.folder) else { fail("the editor's note list did not answer") }
             let data = (try? JSONEncoder().encode(l)) ?? Data()
             print(String(decoding: data, as: UTF8.self))
-        default: fail("usage: window --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree")
+        default: fail("usage: window --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|version|running")
         }
     } catch {
         FileHandle.standardError.write(Data("\(error)\n".utf8))
@@ -68,11 +71,12 @@ func spacesCommand(bridge: PythonBridge, arguments a: [String]) {
 func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
     guard a.count >= 2, let cols = Int(a[0]), let rows = Int(a[1]) else { fail("usage: window --spaces-run COLS ROWS") }
     let env = ProcessInfo.processInfo.environment
+    if let refusal = singleInstanceRefusal(bridge) { print("refused: \(refusal)"); exit(3) }
     guard let notes = bridge.notesFolder() else { fail("the notes folder could not be worked out") }
     let store = SpacesStore(configDirectory: configDirectory(environment: env), primaryFolder: notes.folder)
     let terminal = Terminal(cols: cols, rows: rows)
     let stop = Int(env["LAWNOTES_WINDOW_STOP_MS"] ?? "") ?? 15000
-    let host = EditorHost(terminal: terminal, bridge: bridge, store: store, environment: env, stopTimeout: .milliseconds(stop))
+    let host = EditorHost(terminal: terminal, bridge: bridge, store: store, environment: env, stopTimeout: stop)
     var blocked: String?
     var errors: [String] = []
     host.onSwitchBlocked = { blocked = $0 }
@@ -97,13 +101,13 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
         return out
     }
     let script = String(decoding: readStandardInput(), as: UTF8.self).split(separator: "\n").map(String.init)
-    try? await Task.sleep(for: .milliseconds(300))
+    await pause(milliseconds: 300)
     for line in script {
         let word = line.split(separator: " ", maxSplits: 1).map(String.init)
         guard let command = word.first else { continue }
         let rest = word.count > 1 ? word[1] : ""
         switch command {
-        case "wait": try? await Task.sleep(for: .milliseconds(Int(rest) ?? 100))
+        case "wait": await pause(milliseconds: Int(rest) ?? 100)
         case "send": host.session?.send(unescape(rest))
         case "key":
             if let chord = parseChord(rest), case .bytes(let b) = encodeKey(chord, appCursor: terminal.modes.appCursor) { host.session?.send(b) }
@@ -115,7 +119,7 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
         default: break
         }
     }
-    try? await Task.sleep(for: .milliseconds(1200))
+    await pause(milliseconds: 1200)
     print(dump(terminal, attrs: false))
     print("space \(host.running?.name ?? "-")")
     print("note \(host.openNote ?? "-")")
@@ -156,4 +160,11 @@ func appearanceCommand() {
         default: print("?")
         }
     }
+}
+
+/// `window --devtools`: the git the editor would be given, and what the user is told when there is none.
+func devtoolsCommand() {
+    let git = DeveloperTools.git(environment: ProcessInfo.processInfo.environment)
+    let notice: Any = git == nil ? DeveloperTools.noGitNotice : NSNull()
+    print(json(["git": (git as Any?) ?? NSNull(), "notice": notice]))
 }

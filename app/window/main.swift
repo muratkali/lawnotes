@@ -1,11 +1,14 @@
 // Law Notes in its own native window: the editor runs on a pseudo-terminal and this draws it.
 // Prototype, not wired into the installer. Build: swiftc -O app/window/*.swift -o window
 //
-//   window --repo DIR [--python PY] [note]   open the window, with its sidebar of spaces
+//   window [--repo DIR] [--python PY] [note]   open the window, with its sidebar of spaces (inside the app
+//                                    bundle, --repo and --python default to the editor and Python in the bundle)
 //   window --render COLS ROWS        headless: terminal bytes on stdin, final grid on stdout
 //          [--attrs] [--chunk N] [--splits STEP]
 //   window --keys                    headless: key names on stdin, the bytes each would send
 //   window --run COLS ROWS <program> headless: run a program on a pty, script on stdin
+//   window --run COLS ROWS --editor [note]   the same, running the editor exactly as the window would
+//   window --devtools                headless: the git the app would use (or none), as JSON
 //   window --repo DIR --spaces ...   headless spaces commands (cli_spaces.swift)
 //
 // Files: model (screen model, no AppKit), keys (pure), pty (the process), view (AppKit), spaces (pure),
@@ -104,19 +107,31 @@ func keys() {
 }
 
 /// Run a program on a pty without a window. The script on stdin: `wait MS`, `send ESCAPED`, `key SPEC`,
-/// `resize COLS ROWS`, `hup`. Prints the final screen, then `exit STATUS` (or `running`).
+/// `resize COLS ROWS`, `hup`, `waitfor MS TEXT` (until TEXT is on the screen), `end` (print now, don't wait for
+/// the program to exit). Prints the final screen, then `exit STATUS` (or `running`).
 @MainActor
 func runHeadless(arguments: [String]) async {
     guard arguments.count >= 3, let cols = Int(arguments[0]), let rows = Int(arguments[1]) else {
-        fail("usage: window --run COLS ROWS program [args...]")
+        fail("usage: window --run COLS ROWS program [args...]   or   --run COLS ROWS --editor [note]")
+    }
+    var program = arguments[2]
+    var programArguments = Array(arguments.dropFirst(3))
+    var environment: [String: String]?
+    if program == "--editor" {
+        let bridge = requireBridge()
+        if let refusal = singleInstanceRefusal(bridge) { print("refused: \(refusal)"); exit(3) }
+        program = bridge.python
+        programArguments = PythonBridge.flags + [bridge.repo + "/lawnotes.py"] + programArguments
+        environment = bridge.editorEnvironment(ProcessInfo.processInfo.environment)
     }
     let script = String(decoding: readStandardInput(), as: UTF8.self).split(separator: "\n").map(String.init)
     let terminal = Terminal(cols: cols, rows: rows)
     let session: PTYSession
     do {
-        session = try PTYSession.start(program: arguments[2], arguments: Array(arguments.dropFirst(3)), cols: cols, rows: rows)
+        session = try PTYSession.start(program: program, arguments: programArguments, cols: cols, rows: rows, environment: environment)
     } catch { fail("\(error)") }
     var status: Int32?
+    var waitForExit = true
     let events = session.events
     let reader = Task { @MainActor in
         for await event in events {
@@ -149,13 +164,13 @@ func runHeadless(arguments: [String]) async {
         }
         return out
     }
-    try? await Task.sleep(for: .milliseconds(300))
+    await pause(milliseconds: 300)
     for line in script {
         let word = line.split(separator: " ", maxSplits: 1).map(String.init)
         guard let command = word.first else { continue }
         let rest = word.count > 1 ? word[1] : ""
         switch command {
-        case "wait": try? await Task.sleep(for: .milliseconds(Int(rest) ?? 100))
+        case "wait": await pause(milliseconds: Int(rest) ?? 100)
         case "send": session.send(unescape(rest))
         case "key":
             if let chord = parseChord(rest), case .bytes(let b) = encodeKey(chord, appCursor: terminal.modes.appCursor) { session.send(b) }
@@ -163,11 +178,19 @@ func runHeadless(arguments: [String]) async {
             let n = rest.split(separator: " ").compactMap { Int($0) }
             if n.count == 2 { terminal.resize(cols: n[0], rows: n[1]); session.resize(cols: n[0], rows: n[1]) }
         case "hup": session.hangUp()
+        case "waitfor":
+            let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let limit = Int(parts[0]) else { break }
+            for _ in 0..<(limit / 50) {
+                if (0..<terminal.rows).contains(where: { terminal.text(row: $0).contains(parts[1]) }) { break }
+                await pause(milliseconds: 50)
+            }
+        case "end": waitForExit = false
         default: break
         }
     }
-    for _ in 0..<200 where status == nil { try? await Task.sleep(for: .milliseconds(50)) }
-    try? await Task.sleep(for: .milliseconds(100))
+    for _ in 0..<200 where status == nil && waitForExit { await pause(milliseconds: 50) }
+    await pause(milliseconds: 100)
     print(dump(terminal, attrs: false))
     print(status.map { "exit \($0)" } ?? "running")
     if status == nil { session.kill9() }
@@ -176,7 +199,7 @@ func runHeadless(arguments: [String]) async {
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 var repo: String?
-var python = "/usr/bin/python3"
+var python: String?
 while let first = arguments.first, first == "--repo" || first == "--python" {
     guard arguments.count >= 2 else { fail("\(first) needs a value") }
     if first == "--repo" { repo = arguments[1] } else { python = arguments[1] }
@@ -184,18 +207,21 @@ while let first = arguments.first, first == "--repo" || first == "--python" {
 }
 @MainActor
 func requireBridge() -> PythonBridge {
-    guard let repo else { fail("this needs --repo DIR, the folder holding lawnotes.py") }
-    return PythonBridge(python: python, repo: repo)
+    if let repo { return PythonBridge(python: python ?? "/usr/bin/python3", repo: repo) }
+    guard var bundled = PythonBridge.inBundle() else { fail("this needs --repo DIR, the folder holding lawnotes.py") }
+    if let python { bundled.python = python }
+    return bundled
 }
 switch arguments.first {
 case "--render": render(arguments: Array(arguments.dropFirst()))
 case "--keys": keys()
 case "--run": await runHeadless(arguments: Array(arguments.dropFirst()))
 case "--appearance": appearanceCommand()
+case "--devtools": devtoolsCommand()
 case "--spaces": spacesCommand(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "--spaces-run": await spacesRun(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "-h", "--help":
-    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree\n       window --repo DIR --spaces-run COLS ROWS")
+    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]|--editor [note]\n       window --devtools\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|running\n       window --repo DIR --spaces-run COLS ROWS")
 default:
     let bridge = requireBridge()
     ProcessInfo.processInfo.processName = "Law Notes"

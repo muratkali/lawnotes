@@ -10,7 +10,7 @@ final class EditorHost {
     let terminal: Terminal
     let bridge: PythonBridge
     let environment: [String: String]
-    let stopTimeout: Duration
+    let stopTimeout: Int                          // milliseconds
     private(set) var store: SpacesStore
     private(set) var running: Space?
     private(set) var state = State.idle
@@ -28,7 +28,7 @@ final class EditorHost {
     var onError: (String) -> Void = { _ in }
 
     init(terminal: Terminal, bridge: PythonBridge, store: SpacesStore, environment: [String: String],
-         stopTimeout: Duration = .seconds(15)) {
+         stopTimeout: Int = 15_000) {
         self.terminal = terminal
         self.bridge = bridge
         self.store = store
@@ -49,13 +49,13 @@ final class EditorHost {
             let path = space.folder + "/" + last
             if FileManager.default.fileExists(atPath: path) { note = [path] }
         }
-        var env = environment
+        var env = bridge.editorEnvironment(environment)
         env["LAWNOTES_DIR"] = space.folder
         if let history = historyPath(for: space, primaryFolder: store.primaryFolder, environment: environment) {
             env["LAWNOTES_HISTORY"] = history
         }
         do {
-            let s = try PTYSession.start(program: bridge.python, arguments: [bridge.repo + "/lawnotes.py"] + note,
+            let s = try PTYSession.start(program: bridge.python, arguments: PythonBridge.flags + [bridge.repo + "/lawnotes.py"] + note,
                                          cols: terminal.cols, rows: terminal.rows, environment: env)
             session = s
             running = space
@@ -110,7 +110,7 @@ final class EditorHost {
             session?.hangUp()
             let timeout = stopTimeout
             stopTimer = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: timeout)
+                await pause(milliseconds: timeout)
                 guard !Task.isCancelled, let self, self.state == .stopping else { return }
                 // never a second editor on top of one that has not left
                 self.pending = nil
