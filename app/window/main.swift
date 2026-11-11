@@ -4,10 +4,11 @@
 //   window [--repo DIR] [--python PY] [note]   open the window, with its sidebar of spaces (inside the app
 //                                    bundle, --repo and --python default to the editor and Python in the bundle)
 //   window --render COLS ROWS        headless: terminal bytes on stdin, final grid on stdout
-//          [--attrs] [--chunk N] [--splits STEP]
+//          [--attrs] [--osc] [--chunk N] [--splits STEP]
 //   window --keys                    headless: key names on stdin, the bytes each would send
 //   window --run COLS ROWS <program> headless: run a program on a pty, script on stdin
 //   window --run COLS ROWS --editor [note]   the same, running the editor exactly as the window would
+//   window --tabs                    headless: the note-tab model, lines on stdin, JSON on stdout
 //   window --devtools                headless: the git the app would use (or none), as JSON
 //   window --repo DIR --spaces ...   headless spaces commands (cli_spaces.swift)
 //
@@ -39,11 +40,12 @@ func render(arguments: [String]) {
     guard arguments.count >= 2, let cols = Int(arguments[0]), let rows = Int(arguments[1]), cols > 0, rows > 0 else {
         fail("usage: window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]")
     }
-    var attrs = false, chunk = 0, splitStep = 0
+    var attrs = false, osc = false, chunk = 0, splitStep = 0
     var i = 2
     while i < arguments.count {
         switch arguments[i] {
         case "--attrs": attrs = true
+        case "--osc": osc = true
         case "--chunk": i += 1; chunk = i < arguments.count ? Int(arguments[i]) ?? 0 : 0
         case "--splits": i += 1; splitStep = i < arguments.count ? Int(arguments[i]) ?? 0 : 0
         default: fail("unknown option \(arguments[i])")
@@ -53,8 +55,10 @@ func render(arguments: [String]) {
     let bytes = [UInt8](readStandardInput())
     func run(_ pieces: [ArraySlice<UInt8>]) -> String {
         let t = Terminal(cols: cols, rows: rows)
+        var reports: [String] = []
+        t.onNoteReport = { reports.append("R " + $0) }
         for p in pieces { t.feed(Array(p)) }
-        return dump(t, attrs: true)
+        return ([dump(t, attrs: true)] + reports).joined(separator: "\n")
     }
     if splitStep > 0 {
         // Every way to cut the stream in two must give the screen the unbroken stream gives.
@@ -71,12 +75,15 @@ func render(arguments: [String]) {
         return
     }
     let t = Terminal(cols: cols, rows: rows)
+    var reports: [String] = []
+    t.onNoteReport = { reports.append("R " + $0) }
     if chunk > 0 {
         for start in stride(from: 0, to: bytes.count, by: chunk) { t.feed(Array(bytes[start..<min(start + chunk, bytes.count)])) }
     } else {
         t.feed(bytes)
     }
     print(dump(t, attrs: attrs))
+    if osc { for r in reports { print(r) } }   // the editor's note reports, one `R PATH` line each
 }
 
 func keys() {
@@ -217,11 +224,12 @@ case "--render": render(arguments: Array(arguments.dropFirst()))
 case "--keys": keys()
 case "--run": await runHeadless(arguments: Array(arguments.dropFirst()))
 case "--appearance": appearanceCommand()
+case "--tabs": tabsCommand()
 case "--devtools": devtoolsCommand()
 case "--spaces": spacesCommand(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "--spaces-run": await spacesRun(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "-h", "--help":
-    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]|--editor [note]\n       window --devtools\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|running\n       window --repo DIR --spaces-run COLS ROWS")
+    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]|--editor [note]\n       window --tabs\n       window --appearance\n       window --devtools\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|running\n       window --repo DIR --spaces-run COLS ROWS")
 default:
     let bridge = requireBridge()
     ProcessInfo.processInfo.processName = "Law Notes"

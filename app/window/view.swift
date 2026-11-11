@@ -8,24 +8,21 @@ private func nsColor(_ rgb: UInt32) -> NSColor {
             blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
 }
 
-private func blend(_ a: UInt32, _ b: UInt32, _ t: Double) -> UInt32 {   // t of a, the rest of b
-    func ch(_ s: UInt32) -> Double { Double((a >> s) & 0xff) * t + Double((b >> s) & 0xff) * (1 - t) }
-    return UInt32(ch(16)) << 16 | UInt32(ch(8)) << 8 | UInt32(ch(0))
-}
-
 @MainActor
 final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     static let defaultSize: CGFloat = 15
     let terminal: Terminal
     var onBytes: ([UInt8]) -> Void = { _ in }
     var onGridResize: (Int, Int) -> Void = { _, _ in }
+    /// Control+Tab and Control+Shift+Tab: show the next or previous note tab (+1 or -1).
+    var onTabStep: (Int) -> Void = { _ in }
     /// The notes background colour, told whenever it changes (a new theme), so the sidebar can match it.
     var onBackground: (UInt32) -> Void = { _ in }
     private var reportedBackground: UInt32?
     private(set) var fontSize: CGFloat
     private var fonts: (regular: NSFont, bold: NSFont, italic: NSFont, boldItalic: NSFont, slant: Bool)
     private(set) var cell = CGSize(width: 9, height: 18)
-    private let pad: CGFloat = 8
+    private let pad: CGFloat = 12     // inside the card's rounded corners (radius 10), so no corner ever clips a cell
     private var marked = ""
     private var lastReported: (Int, Int)?
     private var wheelRemainder: CGFloat = 0
@@ -161,9 +158,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         let context = NSGraphicsContext.current
         context?.compositingOperation = .copy   // replace what is there, so overlapping fills don't add up
 
-        // the border takes the colour of the cells beside it, so no mismatched frame shows
-        window?.backgroundColor = backgroundOpacity < 1 ? .clear : colour(base)
-        window?.isOpaque = backgroundOpacity >= 1
         fillColour(0, 0).setFill()
         bounds.fill()
         let right = pad + CGFloat(f.cols) * cw
@@ -312,6 +306,15 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         guard let u = event.charactersIgnoringModifiers?.unicodeScalars.first else { return nil }
         if u.value >= 0xf700 && u.value <= 0xf8ff { return nil }   // a function key we don't map
         return Chord(key: .char(u), mods: mods)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 48, mods.contains(.control), mods.isDisjoint(with: [.command, .option]) {
+            onTabStep(mods.contains(.shift) ? -1 : 1)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {

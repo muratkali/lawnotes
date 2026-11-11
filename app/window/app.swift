@@ -8,7 +8,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private let environment = ProcessInfo.processInfo.environment
     private let startArguments: [String]
     private var window: NSWindow?
-    private var split = NSSplitView()
+    private var split = QuietSplitView()
+    private let cardHost = CardHost(frame: .zero)
+    private var chrome: ChromeView?
     private let sidebar = SidebarController()
     private var view: TerminalView?
     private var host: EditorHost?
@@ -20,7 +22,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var lastRefresh = Date.distantPast
     private var sidebarWidth: CGFloat = 220
     private var notesBackground = Palette.defaultBackground
-    private let effect = NSVisualEffectView()
     private var transparency = Transparency()
     private var fullScreen = false
 
@@ -56,6 +57,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         shown = store.selected
         host.launch(store.selected, extraArguments: startArguments)
         window?.makeKeyAndOrderFront(nil)
+        measureChrome()
         window?.makeFirstResponder(view)
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
         tellAboutHistoryOnce()
@@ -69,32 +71,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if saved >= 150 && saved <= 400 { sidebarWidth = CGFloat(saved) }
         let hidden = UserDefaults.standard.bool(forKey: "sidebarHidden")
         let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1400, height: 900)
-        let w = view.cell.width * 100 + 16 + sidebarWidth, h = view.cell.height * 45 + 16
+        // the card inset (6 + 10 across, 2 + 10 down), the terminal's padding (12 each side) and the title strip
+        let w = view.cell.width * 100 + 24 + 16 + sidebarWidth, h = view.cell.height * 45 + 24 + 12 + 28
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: min(w, visible.width), height: min(h, visible.height - 40)),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Law Notes (beta)"
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = "Law Notes (beta)"          // kept for Mission Control, the Window menu and accessibility
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.delegate = self
         split.isVertical = true
         split.dividerStyle = .thin
         split.delegate = self
-        // the terminal sits on a blur of what is behind the window, which shows when the background is see-through
-        let pane = NSView()
-        effect.material = .underWindowBackground
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.frame = pane.bounds
-        effect.autoresizingMask = [.width, .height]
-        view.frame = pane.bounds
+        view.frame = cardHost.card.bounds
         view.autoresizingMask = [.width, .height]
-        pane.addSubview(effect)
-        pane.addSubview(view)
+        cardHost.card.addSubview(view)
         split.addArrangedSubview(sidebar.view)
-        split.addArrangedSubview(pane)
+        split.addArrangedSubview(cardHost)
+        let chrome = ChromeView(body: split)
+        self.chrome = chrome
+        cardHost.onMove = { [weak self] in self?.cutHole() }
+        cardHost.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: cardHost, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cutHole() }
+        }
+        wireStrip(chrome.strip)
+        self.window = window
         loadTransparency()
         sidebar.view.isHidden = hidden
-        window.contentView = split
+        window.contentView = chrome
         window.center()
-        self.window = window
+        measureChrome()
         let grid = view.gridSize(for: view.frame.size)
         host?.terminal.resize(cols: grid.cols, rows: grid.rows)
         DispatchQueue.main.async { [weak self] in
@@ -105,8 +112,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
+    private func wireStrip(_ strip: TitleStrip) {
+        strip.returnFocus = { [weak self] in self?.window?.makeFirstResponder(self?.view) }
+        strip.onToggleSidebar = { [weak self] in self?.toggleSidebar(nil) }
+        strip.onNewNote = { [weak self] in self?.newNote(nil) }
+        strip.onSplit = { [weak self] in self?.splitSide(nil) }
+        strip.onTransparent = { [weak self] in self?.toggleTransparency(nil) }
+        strip.onSelectTab = { [weak self] in self?.host?.selectTab($0) }
+        strip.onCloseTab = { [weak self] in self?.host?.closeTab($0) }
+    }
+
+    /// The strip is as tall as the system title bar, so the traffic lights sit in it; the tabs start after them.
+    /// Measured outside full screen only (there the title bar is gone and the strip must not jump).
+    private func measureChrome() {
+        guard let window, let chrome, !fullScreen else { return }
+        let bar = window.frame.height - window.contentLayoutRect.height
+        if bar >= 20 && bar <= 80 { chrome.stripHeight = bar.rounded() }
+        if let zoom = window.standardWindowButton(.zoomButton), let parent = zoom.superview {
+            let right = parent.convert(zoom.frame, to: nil).maxX
+            if right > 40 && right < 200 { chrome.strip.leftInset = (right + 12).rounded() }
+        }
+    }
+
+    /// The surround is cut away where the card is, so a see-through window shows through the card once.
+    private func cutHole() {
+        guard let chrome else { return }
+        chrome.surround.hole = chrome.surround.convert(cardHost.card.bounds, from: cardHost.card)
+    }
+
+    func windowDidResize(_ notification: Notification) { measureChrome() }
+
     private func wire(_ host: EditorHost, _ view: TerminalView) {
         view.onBytes = { [weak host] in host?.session?.send($0) }
+        view.onTabStep = { [weak host] in host?.showTab($0) }
         view.onGridResize = { [weak host] cols, rows in host?.session?.resize(cols: cols, rows: rows) }
         view.onBackground = { [weak self] rgb in
             self?.notesBackground = rgb
@@ -124,6 +162,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             self?.refreshTree()
         }
         host.onNoteChanged = { [weak self] in self?.updateSidebar() }
+        host.onTabsChanged = { [weak self] in self?.updateTabs() }
         host.onEditorExit = { [weak self] in self?.editorLeft() }
         host.onSwitchBlocked = { [weak self] message in
             self?.alert("Not switching yet", message)
@@ -145,6 +184,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     // MARK: sidebar content
 
+    private func updateTabs() {
+        guard let host else { return }
+        chrome?.strip.setTabs(host.tabs.items)
+    }
+
     private func updateSidebar() {
         guard let host else { return }
         let current = shown ?? host.store.selected
@@ -159,7 +203,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let folder = space.folder
         Task { @MainActor [weak self] in
             let result = await Task.detached { bridge.listing(of: folder) }.value
-            guard let self, self.shown?.folder == folder, let result, result != self.listing else { return }
+            guard let self, let result else { return }
+            self.host?.pruneTabs(folder: folder, listed: Set(result.notePaths.map(TabBook.key)))
+            guard self.shown?.folder == folder, result != self.listing else { return }
             self.listing = result
             self.updateSidebar()
         }
@@ -287,6 +333,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         window?.makeFirstResponder(view)
     }
 
+    /// The strip's icons and the menu items run these same actions.
+    @objc func newNote(_ sender: Any?) { if let c = parseChord("cmd+n") { view?.perform(c) } }
+    @objc func splitSide(_ sender: Any?) { if let c = parseChord("opt+d") { view?.perform(c) } }
+    @objc func closeTab(_ sender: Any?) {
+        if let path = host?.tabs.list.activePath { host?.closeTab(path) }
+    }
+    @objc func nextTab(_ sender: Any?) { host?.showTab(1) }
+    @objc func previousTab(_ sender: Any?) { host?.showTab(-1) }
+
     @objc func sendShortcut(_ sender: NSMenuItem) {
         guard let spec = sender.representedObject as? String, let chord = parseChord(spec) else { return }
         view?.perform(chord)
@@ -336,8 +391,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func applyTransparency() {
         let value = transparency.effective(reduceTransparency: reduceTransparency, fullScreen: fullScreen)
         view?.setBackgroundOpacity(value)
-        effect.isHidden = value >= 1
-        sidebar.setBackground(rgb: notesBackground, opacity: value)
+        // the frame round the card is the notes background pulled towards black; the card keeps the notes colour
+        let surround = surroundColour(of: notesBackground)
+        let dark = isDarkBackground(surround)
+        chrome?.effect.isHidden = value >= 1
+        chrome?.surround.setColour(rgb: surround, opacity: value)
+        chrome?.strip.style(dark: dark)
+        chrome?.strip.setTransparent(on: transparency.enabled && !reduceTransparency, available: !reduceTransparency)
+        cardHost.setBorder(rgb: hairlineColour(of: notesBackground))
+        sidebar.setAppearance(dark: dark)
+        window?.backgroundColor = value >= 1 ? NSColor(rgb: surround) : .clear
         window?.isOpaque = value >= 1
         view?.needsDisplay = true
     }
@@ -358,6 +421,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case #selector(toggleTransparency(_:)):
             item.state = transparency.enabled ? .on : .off
             return !reduceTransparency
+        case #selector(closeTab(_:)): return host?.tabs.list.activePath != nil
+        case #selector(nextTab(_:)), #selector(previousTab(_:)): return (host?.tabs.list.tabs.count ?? 0) > 1
         case #selector(moreTransparent(_:)): return !reduceTransparency && transparency.enabled && transparency.canIncreaseTransparency
         case #selector(lessTransparent(_:)): return !reduceTransparency && transparency.enabled && transparency.canDecreaseTransparency
         default: return true
@@ -485,13 +550,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         add(app, "Quit Law Notes", #selector(quitEditor(_:)), "q")
 
         let file = submenu("File")
-        add(file, "New Note", #selector(sendShortcut(_:)), "n", shortcut: "cmd+n")
+        add(file, "New Note", #selector(newNote(_:)), "n")
         add(file, "Open Note…", #selector(sendShortcut(_:)), "o", shortcut: "cmd+o")
         add(file, "Save", #selector(sendShortcut(_:)), "s", shortcut: "cmd+s")
         file.addItem(.separator())
         add(file, "Add Space…", #selector(addSpace(_:)))
         file.addItem(.separator())
+        add(file, "Split Side by Side", #selector(splitSide(_:)))
+        file.addItem(.separator())
         add(file, "Close Pane", #selector(sendShortcut(_:)), "w", shortcut: "cmd+w")
+        add(file, "Close Tab", #selector(closeTab(_:)), "w", [.command, .control])
 
         let edit = submenu("Edit")
         add(edit, "Undo", #selector(sendShortcut(_:)), "z", shortcut: "cmd+z")
@@ -518,6 +586,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let full = NSMenuItem(title: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         full.keyEquivalentModifierMask = [.command, .control]
         viewMenu.addItem(full)
+
+        let windowMenu = submenu("Window")
+        windowMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        windowMenu.addItem(NSMenuItem(title: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: ""))
+        windowMenu.addItem(.separator())
+        add(windowMenu, "Show Next Tab", #selector(nextTab(_:)), "]", [.command, .shift])
+        add(windowMenu, "Show Previous Tab", #selector(previousTab(_:)), "[", [.command, .shift])
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(NSMenuItem(title: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: ""))
+        NSApp.windowsMenu = windowMenu
 
         let help = submenu("Help")
         add(help, "Law Notes Help", #selector(sendShortcut(_:)), "?", shortcut: "ctrl+g")

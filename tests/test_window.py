@@ -950,5 +950,279 @@ class TransparencyTests(unittest.TestCase):
                          ["plain", "plain", "plain", "opaque", "opaque", "opaque", "opaque", "plain"])
 
 
+def reports_of(data, cols=60, rows=4):
+    """The note reports the screen model read from raw terminal bytes (`R PATH` lines of --render --osc), and its grid."""
+    r = subprocess.run([EXE, "--render", str(cols), str(rows), "--osc"], input=data, capture_output=True, timeout=60)
+    assert r.returncode == 0, r.stderr.decode()
+    lines = r.stdout.decode("utf-8").split("\n")
+    return [line[2:] for line in lines[rows + 1:] if line.startswith("R ")], lines[:rows]
+
+
+class NoteReportParserTests(unittest.TestCase):
+    """The editor's OSC 7 report: read exactly, never shown, and every other OSC swallowed."""
+
+    def test_a_report_is_percent_decoded_and_ends_at_bel_or_st(self):
+        got, grid = reports_of(b"\x1b]7;file:///a%20b/caf%C3%A9%2550.md\x07\x1b]7;file://host/x/y.md\x1b\\done")
+        self.assertEqual(got, ["/a b/café%50.md", "/x/y.md"])
+        self.assertEqual(grid[0].rstrip(), "done")
+
+    def test_an_empty_report_means_no_note_is_shown(self):
+        self.assertEqual(reports_of(b"\x1b]7;\x07")[0], [""])
+
+    def test_the_report_never_reaches_the_grid_and_mixes_with_normal_output(self):
+        got, grid = reports_of(b"ab\x1b[1;31mcd\x1b]7;file:///n/A.md\x07ef\r\nline2\x1b]7;file:///n/B.md\x1b\\")
+        self.assertEqual(got, ["/n/A.md", "/n/B.md"])
+        self.assertEqual(grid[0].rstrip(), "abcdef")
+        self.assertEqual(grid[1].rstrip(), "line2")
+        self.assertFalse(any("file:" in line or "7;" in line for line in grid))
+
+    def test_cut_at_every_byte_the_stream_gives_the_same_screen_and_reports(self):
+        data = (b"first\x1b]7;file:///n/Caf%C3%A9.md\x07 second \x1b[7mrev\x1b[m\x1b]7;\x1b\\tail\x1b]0;a title\x07"
+                b"\x1b]7;file:///n/Z.md\x07end")
+        r = subprocess.run([EXE, "--render", "40", "4", "--splits", "1"], input=data, capture_output=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout.decode() + r.stderr.decode())
+        self.assertRegex(r.stdout.decode(), r"splits ok \d+ of \d+")
+        self.assertEqual(reports_of(data)[0], ["/n/Café.md", "", "/n/Z.md"])
+        one_by_one = subprocess.run([EXE, "--render", "40", "4", "--osc", "--chunk", "1"], input=data, capture_output=True, timeout=60)
+        self.assertEqual([x for x in one_by_one.stdout.decode().split("\n") if x.startswith("R ")],
+                         ["R /n/Café.md", "R ", "R /n/Z.md"])
+
+    def test_malformed_reports_are_swallowed(self):
+        bad = [
+            b"\x1b]7;file:///n/%ZZ.md\x07",            # not percent-encoding
+            b"\x1b]7;file:///n/%0A.md\x07",            # a control character in the path
+            b"\x1b]7;file:///n/%FF%FE.md\x07",         # not UTF-8
+            b"\x1b]7;http://example.com/x.md\x07",     # not a file URL
+            b"\x1b]7;file://nopath\x07",               # no path
+            b"\x1b]7;/n/plain.md\x07",                 # not a URL at all
+            b"\x1b]7;file:///n/cut\x18",               # cancelled (CAN)
+            b"\x1b]7;file:///n/cut\x1ab",              # cancelled (SUB)
+            b"\x1b]7;file:///n/cut\x1bb",              # ESC then something else: not a terminator
+            b"\x1b]70;file:///n/x.md\x07",             # another OSC number
+            b"\x1b]8;;http://x\x07", b"\x1b]52;c;aGVsbG8=\x07", b"\x1b]0;title\x07",
+            b"\x1b]7;file:///" + b"a" * 20000 + b".md\x07",   # over-long
+        ]
+        for data in bad:
+            got, grid = reports_of(data + b"ok")
+            self.assertEqual(got, [], data[:40])
+            self.assertTrue(grid[0].rstrip().endswith("ok"), (data[:40], grid[0]))   # what follows is ordinary text again
+            self.assertNotIn("file:", "".join(grid))
+
+    def test_a_good_report_after_an_over_long_one_still_works(self):
+        got, grid = reports_of(b"\x1b]7;file:///" + b"a" * 30000 + b"\x07x\x1b]7;file:///n/B.md\x07y")
+        self.assertEqual(got, ["/n/B.md"])
+        self.assertEqual(grid[0].rstrip(), "xy")
+
+
+class TabModelTests(unittest.TestCase):
+    """`window --tabs`: every rule of the tab strip, headless."""
+
+    @staticmethod
+    def ask(*lines):
+        r = subprocess.run([EXE, "--tabs"], input="\n".join(lines).encode(), capture_output=True, timeout=30)
+        assert r.returncode == 0, r.stderr.decode()
+        return json.loads(r.stdout.decode().strip().split("\n")[-1])
+
+    @staticmethod
+    def paths(state):
+        return [t["path"] for t in state["tabs"]]
+
+    @staticmethod
+    def active(state):
+        return [t["path"] for t in state["tabs"] if t["active"]]
+
+    def test_a_reported_note_is_appended_once_and_becomes_active(self):
+        s = self.ask("open /n/A.md", "open /n/B.md", "open /n/A.md", "open /n/C.md", "open /n/B.md")
+        self.assertEqual(self.paths(s), ["/n/A.md", "/n/B.md", "/n/C.md"])
+        self.assertEqual(self.active(s), ["/n/B.md"])
+        self.assertEqual(self.ask("open", "open /n/A.md")["tabs"][0]["path"], "/n/A.md")   # an empty report is ignored
+
+    def test_two_spellings_of_one_file_are_one_tab(self):
+        folder = os.path.realpath(tempfile.mkdtemp(dir=base.TMP))
+        real = os.path.join(folder, "Real.md")
+        with open(real, "w") as f:
+            f.write("x")
+        os.symlink(real, os.path.join(folder, "Link.md"))
+        os.makedirs(os.path.join(folder, "sub"))
+        s = self.ask(f"open {real}", f"open {folder}/Link.md", f"open {folder}/sub/../Real.md", f"open {folder}/./Real.md")
+        self.assertEqual(len(s["tabs"]), 1, s)
+
+    def test_closing_takes_a_tab_off_the_strip_without_telling_the_editor(self):
+        s = self.ask("open /n/A.md", "open /n/B.md", "open /n/C.md", "close /n/A.md")
+        self.assertEqual(self.paths(s), ["/n/B.md", "/n/C.md"])
+        self.assertEqual(self.active(s), ["/n/C.md"])
+        self.assertEqual(s["requests"], [])                     # a tab that was not active: nothing to ask
+
+    def test_closing_the_active_tab_asks_for_its_neighbour(self):
+        s = self.ask("open /n/A.md", "open /n/B.md", "open /n/C.md", "active /n/B.md", "close /n/B.md")
+        self.assertEqual(s["requests"], ["/n/C.md"])            # the right neighbour
+        self.assertEqual(self.active(s), ["/n/C.md"])
+        s = self.ask("open /n/A.md", "open /n/B.md", "open /n/C.md", "close /n/C.md")
+        self.assertEqual(s["requests"], ["/n/B.md"])            # no right neighbour: the left
+        self.assertEqual(self.active(s), ["/n/B.md"])
+
+    def test_closing_the_last_tab_leaves_an_empty_strip_and_asks_for_nothing(self):
+        s = self.ask("open /n/A.md", "close /n/A.md")
+        self.assertEqual(s["tabs"], [])
+        self.assertEqual(s["requests"], [])
+        self.assertEqual(self.ask("close /n/never.md")["tabs"], [])
+
+    def test_clicking_a_tab_is_only_a_request(self):
+        s = self.ask("open /n/A.md", "open /n/B.md", "click /n/A.md")
+        self.assertEqual(s["requests"], ["/n/A.md"])
+        self.assertEqual(self.active(s), ["/n/B.md"])           # the strip follows the editor's report, not the click
+
+    def test_the_cap_drops_the_least_recently_active_tab(self):
+        opens = [f"open /n/N{i}.md" for i in range(1, 13)]
+        s = self.ask(*opens)
+        self.assertEqual(len(s["tabs"]), 12)
+        s = self.ask(*opens, "active /n/N1.md", "open /n/N13.md")
+        self.assertEqual(len(s["tabs"]), 12)
+        self.assertNotIn("/n/N2.md", self.paths(s))             # N1 was used again, so N2 is the oldest
+        self.assertIn("/n/N1.md", self.paths(s))
+        self.assertEqual(self.active(s), ["/n/N13.md"])
+        s = self.ask(*opens, "open /n/N13.md", "open /n/N14.md", "open /n/N15.md")
+        self.assertEqual(self.paths(s)[0], "/n/N4.md")
+        self.assertEqual(len(s["tabs"]), 12)
+
+    def test_notes_that_are_gone_are_pruned_at_the_rescan(self):
+        s = self.ask("open /n/A.md", "open /n/B.md", "open /n/C.md", "exists /n/A.md 0")
+        self.assertEqual(self.paths(s), ["/n/B.md", "/n/C.md"])
+        s = self.ask("open /n/A.md", "open /n/B.md", "exists /n/B.md 0")      # the active one
+        self.assertEqual(self.paths(s), ["/n/A.md"])
+        self.assertEqual(self.active(s), [])
+        s = self.ask("open /n/A.md", "open /n/B.md", "exists /n/B.md 0", "open /n/B2.md")   # renamed: the old goes, the new is appended
+        self.assertEqual(self.paths(s), ["/n/A.md", "/n/B2.md"])
+
+    def test_each_space_keeps_its_own_list_for_the_session(self):
+        s = self.ask("space One", "open /one/A.md", "open /one/B.md", "space Two", "open /two/C.md", "space One")
+        self.assertEqual(self.paths(s), ["/one/A.md", "/one/B.md"])
+        self.assertEqual(s["lists"], {"One": ["/one/A.md", "/one/B.md"], "Two": ["/two/C.md"], "main": []})
+        self.assertEqual(self.paths(self.ask("space One", "open /one/A.md", "space Two")), [])
+
+    def test_titles_are_the_file_name_and_add_folders_only_for_duplicates(self):
+        s = self.ask("open /n/Tort/Duty.md", "open /n/Contract/Duty.md", "open /n/Offer.md", "open /n/Notes.txt")
+        self.assertEqual([t["title"] for t in s["tabs"]], ["Tort/Duty", "Contract/Duty", "Offer", "Notes"])
+        s = self.ask("open /n/a/x/Duty.md", "open /n/b/x/Duty.md", "open /n/Duty.md")
+        self.assertEqual([t["title"] for t in s["tabs"]], ["a/x/Duty", "b/x/Duty", "n/Duty"])
+        s = self.ask("open /n/Café ☕.md")
+        self.assertEqual(s["tabs"][0]["title"], "Café ☕")
+        s = self.ask("open /n/Tort/Duty.md", "open /n/Contract/Duty.md", "close /n/Contract/Duty.md")
+        self.assertEqual(s["tabs"][0]["title"], "Duty")          # unique again once the other is closed
+
+    def test_next_and_previous_wrap_round(self):
+        s = self.ask("open /n/A.md", "open /n/B.md", "open /n/C.md", "next", "prev", "active /n/A.md", "prev")
+        self.assertEqual(s["requests"], ["/n/A.md", "/n/B.md", "/n/C.md"])
+        self.assertEqual(self.ask("open /n/A.md", "next")["requests"], [])   # one tab: nothing to show
+
+
+class ColourHelperTests(unittest.TestCase):
+    @staticmethod
+    def ask(*lines):
+        r = subprocess.run([EXE, "--appearance"], input="\n".join(lines).encode(), capture_output=True, timeout=30)
+        return r.stdout.decode().split()
+
+    @staticmethod
+    def channels(hexcolour):
+        return [int(hexcolour[i:i + 2], 16) for i in (1, 3, 5)]
+
+    @staticmethod
+    def luma(c):
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+    def test_the_surround_is_the_notes_background_pulled_thirty_percent_towards_black(self):
+        for base in ("#5f0000", "#1c1c1c", "#ffffff", "#fdf6e3", "#00ff00", "#000000", "#808080"):
+            got = self.ask(f"surround {base}")[0]
+            want = [int(c * 0.7 + 0.5) for c in self.channels(base)]
+            self.assertEqual(self.channels(got), want, base)
+
+    def test_the_surround_is_darker_than_the_card_and_the_hairline_lighter_than_the_surround(self):
+        for base in ("#5f0000", "#1c1c1c", "#ffffff", "#fdf6e3", "#808080", "#0000ff"):
+            surround, hairline = self.ask(f"surround {base}", f"hairline {base}")
+            self.assertLess(self.luma(self.channels(surround)), self.luma(self.channels(base)), base)
+            self.assertGreater(self.luma(self.channels(hairline)), self.luma(self.channels(surround)), base)
+        self.assertEqual(self.ask("surround #000000", "hairline #000000")[0], "#000000")     # black has nothing to darken
+
+    def test_text_follows_the_surround_not_the_notes_background(self):
+        got = []
+        for base in ("#5f0000", "#1c1c1c", "#ffffff", "#fdf6e3", "#808080", "#ffffcc"):
+            surround = self.ask(f"surround {base}")[0]
+            got.append(self.ask(f"dark bg={surround}")[0])
+        self.assertEqual(got, ["dark", "dark", "light", "light", "dark", "light"])
+
+
+class TabsHostTests(SpacesCase):
+    """The editor behind the window, reporting its note: tabs follow, and come back next time."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.folder("SpaceA")
+        for rel, text in (("Tort/Duty.md", "# Alpha duty\n"), ("Tort/Other.md", "# Alpha other\n"), ("Contract.md", "# Contract\n")):
+            os.makedirs(os.path.dirname(os.path.join(self.a, rel)), exist_ok=True)
+            with open(os.path.join(self.a, rel), "w") as f:
+                f.write(text)
+        self.assertEqual(self.spaces("set-primary", self.a)[0], 0)
+        self.assertEqual(self.spaces("last", self.listing()[0]["name"], "Tort/Duty.md")[0], 0)
+
+    def run_host(self, script, cols=100, rows=30):
+        r = subprocess.run([EXE, "--repo", base.ROOT, "--spaces-run", str(cols), str(rows)], input=script.encode(),
+                           capture_output=True, env=self.env(), timeout=90)
+        out = r.stdout.decode().split("\n")
+        end = max(i for i, line in enumerate(out) if line.startswith("space "))
+        info = {}
+        for line in out[end:]:
+            key, _, value = line.partition(" ")
+            info.setdefault(key.rstrip(":"), value)
+        info["tabs"] = json.loads(info["tabs"])
+        return "\n".join(out[:end]), info, r
+
+    def test_opening_two_notes_gives_two_tabs_and_selecting_the_first_shows_it(self):
+        screen, info, r = self.run_host("wait 1500\nopen Tort/Other.md\nwait 2000\n")
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Duty", "Other"], r.stderr.decode())
+        self.assertEqual([t["active"] for t in info["tabs"]], [False, True])
+        self.assertIn("# Alpha other", screen)
+        screen, info, r = self.run_host("wait 1500\nopen Tort/Other.md\nwait 2000\ntab Tort/Duty.md\nwait 2500\n")
+        self.assertIn("# Alpha duty", screen, r.stderr.decode())
+        self.assertEqual([t["active"] for t in info["tabs"]], [True, False])
+        self.assertEqual(info["note"], "Tort/Duty.md")
+
+    def test_the_tabs_come_back_next_launch_and_missing_notes_are_dropped(self):
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 2000\nopen Contract.md\nwait 2000\n")
+        with open(os.path.join(self.home, ".config", "lawnotes", "spaces.json")) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["spaces"][0]["tabs"], ["Tort/Duty.md", "Tort/Other.md", "Contract.md"])
+        self.assertEqual(saved["spaces"][0]["activeTab"], "Contract.md")
+        os.remove(os.path.join(self.a, "Tort", "Other.md"))
+        _screen, info, _r = self.run_host("wait 800\n")
+        self.assertEqual([t["path"].replace(os.path.realpath(self.a) + "/", "").replace(self.a + "/", "") for t in info["tabs"]],
+                         ["Tort/Duty.md", "Contract.md"])
+
+    def test_closing_the_active_tab_shows_its_neighbour_and_closing_another_does_nothing(self):
+        screen, info, r = self.run_host("wait 1500\nopen Tort/Other.md\nwait 2000\nclosetab Tort/Other.md\nwait 2500\n")
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Duty"], r.stderr.decode())
+        self.assertIn("# Alpha duty", screen)
+        screen, info, _r = self.run_host("wait 1500\nopen Tort/Other.md\nwait 2000\nclosetab Tort/Duty.md\nwait 800\n")
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Other"])
+        self.assertIn("# Alpha other", screen)
+
+    def test_a_narrow_window_still_reports_the_right_note(self):
+        _screen, info, r = self.run_host("wait 1800\nopen Tort/Other.md\nwait 2500\n", cols=30, rows=30)
+        self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Duty", "Other"])
+
+    def test_the_active_pane_of_a_split_decides_not_the_left_one(self):
+        _screen, info, r = self.run_host("wait 1500\nsend \\ed\nwait 1200\nsend Contract\nwait 500\nsend \\r\nwait 2500\n")
+        self.assertEqual(info["note"], "Contract.md", r.stderr.decode())   # the status bar of the left pane still says Duty
+        self.assertEqual([t["active"] for t in info["tabs"]], [False, True])
+
+class CompileTests(unittest.TestCase):
+    def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):
+        swiftc = lawnotes.find_tool("swiftc")
+        for extra in ([], ["-target", "arm64-apple-macos12"]):
+            r = subprocess.run([swiftc, "-typecheck", "-swift-version", "6", *extra, *SOURCES], capture_output=True, text=True,
+                               timeout=900)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            self.assertEqual(r.stderr.strip(), "", f"warnings {extra}:\n" + r.stderr[-3000:])
+
 if __name__ == "__main__":
     unittest.main()

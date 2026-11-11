@@ -41,9 +41,8 @@ final class SidebarOutline: NSOutlineView {
 
 @MainActor
 final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate, NSMenuDelegate {
-    let view = NSVisualEffectView()
+    let view = NSView()            // sits on the window's surround colour: no card, no tint of its own
     private let outline = SidebarOutline()
-    private let tint = NSView()
     private var roots: [SidebarItem] = []
     private var expanded = Set<String>()
     private var spaces: [Space] = []
@@ -61,16 +60,7 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
 
     override init() {
         super.init()
-        // the same blur the editor sits on, under the same colour, so the two halves of the window match
-        view.material = .underWindowBackground
-        view.blendingMode = .behindWindow
-        view.state = .active
-        tint.wantsLayer = true
-        tint.frame = view.bounds
-        tint.autoresizingMask = [.width, .height]
-        view.addSubview(tint)
-        setBackground(rgb: Palette.defaultBackground, opacity: 1)
-
+        setAppearance(dark: isDarkBackground(surroundColour(of: Palette.defaultBackground)))
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
@@ -105,7 +95,7 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
         view.addSubview(scroll)
         view.addSubview(add)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: view.topAnchor),
+            scroll.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: add.topAnchor, constant: -4),
@@ -116,13 +106,9 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
         ])
     }
 
-    /// Paint the sidebar in the editor's notes background, as see-through as the editor is, and pick light
-    /// or dark text to suit that colour rather than the system appearance.
-    func setBackground(rgb: UInt32, opacity: Double) {
-        let colour = NSColor(srgbRed: CGFloat((rgb >> 16) & 0xff) / 255, green: CGFloat((rgb >> 8) & 0xff) / 255,
-                             blue: CGFloat(rgb & 0xff) / 255, alpha: CGFloat(opacity))
-        tint.layer?.backgroundColor = colour.cgColor
-        view.appearance = NSAppearance(named: isDarkBackground(rgb) ? .darkAqua : .aqua)
+    /// Light or dark text to suit the surround colour behind the sidebar rather than the system appearance.
+    func setAppearance(dark: Bool) {
+        view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     }
 
     // MARK: content

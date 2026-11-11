@@ -18,6 +18,16 @@ struct Listing: Codable, Equatable, Sendable {
     var children: [TreeNode]
 }
 
+extension Listing {
+    /// Every note in the listing, as an absolute path.
+    var notePaths: [String] {
+        func walk(_ nodes: [TreeNode]) -> [String] {
+            nodes.flatMap { $0.kind == "note" ? [$0.path].compactMap { $0 } : walk($0.children ?? []) }
+        }
+        return walk(children)
+    }
+}
+
 struct FolderVerdict: Equatable, Sendable {
     var ok: Bool
     var text: String          // the cleaned folder, or the editor's reason for refusing it
@@ -65,10 +75,11 @@ struct PythonBridge: Sendable {
         env.filter { !$0.key.hasPrefix("PYTHON") }
     }
 
-    /// What the editor is started with: no PYTHON* variables, and in the app the three hooks that keep it from
+    /// What the editor is started with: no PYTHON* variables, the note report on, and in the app the three hooks that keep it from
     /// compiling helpers, running git when there is none, or reading the Terminal product's update message.
     func editorEnvironment(_ base: [String: String]) -> [String: String] {
         var env = Self.withoutPythonVariables(base)
+        env["LAWNOTES_REPORT_NOTE"] = "1"   // the editor tells this window which note its active pane shows (OSC 7)
         guard bundled else { return env }
         if let helpers { env["LAWNOTES_HELPERS"] = helpers }
         env["LAWNOTES_GIT"] = DeveloperTools.git(environment: base) ?? ""
@@ -123,6 +134,8 @@ struct SpaceEntry: Codable, Equatable, Sendable {
     var name: String
     var folder: String?       // nil: the first space, whose folder is whatever notesdir says
     var last: String?         // the note open there last, relative to its folder
+    var tabs: [String]?       // the notes open in this window's tab strip, relative to its folder
+    var activeTab: String?
 }
 
 struct SpacesFile: Codable, Equatable, Sendable {
@@ -291,6 +304,18 @@ struct SpacesStore {
         guard file.spaces.contains(where: { $0.name == name }) else { throw SpacesError.unknown(name) }
         if file.selected == name { return }
         try change { $0.selected = name }
+    }
+
+    /// What the tab strip held for a space (relative paths), for the next launch.
+    func savedTabs(_ name: String) -> (paths: [String], active: String?) {
+        let e = file.spaces.first { $0.name == name }
+        return (e?.tabs ?? [], e?.activeTab)
+    }
+
+    mutating func setTabs(_ name: String, paths: [String], active: String?) throws {
+        guard let i = file.spaces.firstIndex(where: { $0.name == name }) else { throw SpacesError.unknown(name) }
+        if (file.spaces[i].tabs ?? []) == paths && file.spaces[i].activeTab == active { return }
+        try change { $0.spaces[i].tabs = paths.isEmpty ? nil : paths; $0.spaces[i].activeTab = active }
     }
 
     mutating func setLast(_ name: String, note: String?) throws {

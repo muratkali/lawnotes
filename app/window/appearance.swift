@@ -26,6 +26,22 @@ func isDarkBackground(_ rgb: UInt32) -> Bool {
     return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128
 }
 
+/// Mix two colours: `t` of `a`, the rest of `b`.
+func blend(_ a: UInt32, _ b: UInt32, _ t: Double) -> UInt32 {
+    func channel(_ shift: UInt32) -> UInt32 {
+        let v = Double((a >> shift) & 0xff) * t + Double((b >> shift) & 0xff) * (1 - t)
+        return UInt32(min(255, max(0, v.rounded())))
+    }
+    return channel(16) << 16 | channel(8) << 8 | channel(0)
+}
+
+/// The frame around the card (title strip, gutters, sidebar): the notes background pulled 30% towards black, so it
+/// is a little darker than the card whatever the theme, light ones included.
+func surroundColour(of notes: UInt32) -> UInt32 { blend(notes, 0x000000, 0.7) }
+
+/// The thin line round the card: the surround, lightened.
+func hairlineColour(of notes: UInt32) -> UInt32 { blend(0xffffff, surroundColour(of: notes), 0.18) }
+
 struct Transparency: Equatable, Sendable {
     static let lowest = 0.60
     static let highest = 0.95

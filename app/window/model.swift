@@ -92,6 +92,9 @@ final class Terminal {
     private(set) var frozenSince = Date.distantPast
     var replies: [UInt8] = []     // answers to CSI 6n, CSI c: the owner sends them to the program
     var onBell: (() -> Void)?
+    /// The editor's report of the note its active pane shows (OSC 7 with a file URL): the absolute path, or "" when
+    /// none is shown. Everything else in an OSC is swallowed.
+    var onNoteReport: ((String) -> Void)?
 
     private var stash: [Cell] = []   // the main screen while the alternate one is shown
     private var pen = Pen()
@@ -105,6 +108,9 @@ final class Terminal {
     private var inter: [UInt8] = []
     private var utf8Need = 0, utf8Acc: UInt32 = 0, utf8Min: UInt32 = 0
     private var lastPrinted: Unicode.Scalar?
+    private var oscBytes: [UInt8] = []
+    private var inOSC = false, oscTooLong = false
+    private static let oscLimit = 8192
 
     init(cols: Int, rows: Int) {
         self.cols = max(1, cols)
@@ -143,10 +149,29 @@ final class Terminal {
             } else if b == 0x1b { state = .escape } else if b < 0x20 { control(b) } else { state = .ground }
         case .csi: csi(b)
         case .string:
-            if b == 0x07 || b == 0x18 || b == 0x1a { state = .ground } else if b == 0x1b { state = .stringEsc }
+            if b == 0x07 { endString(complete: true) }
+            else if b == 0x18 || b == 0x1a { endString(complete: false) }
+            else if b == 0x1b { state = .stringEsc }
+            else if inOSC { if oscBytes.count < Self.oscLimit { oscBytes.append(b) } else { oscTooLong = true } }
         case .stringEsc:
-            if b == 0x5c { state = .ground } else { state = .escape; escape(b) }
+            if b == 0x5c { endString(complete: true) } else { endString(complete: false); state = .escape; escape(b) }
         }
+    }
+
+    private func endString(complete: Bool) {
+        state = .ground
+        defer { inOSC = false; oscBytes = []; oscTooLong = false }
+        if complete, inOSC, !oscTooLong { oscCommand(oscBytes) }
+    }
+
+    /// `7;file://HOST/percent-encoded/path`, or `7;` for "no note". Anything else, or anything malformed, is dropped.
+    private func oscCommand(_ body: [UInt8]) {
+        guard body.starts(with: [0x37, 0x3b]), let text = String(bytes: body.dropFirst(2), encoding: .utf8) else { return }
+        if text.isEmpty { onNoteReport?(""); return }
+        guard text.hasPrefix("file://"), let slash = text.dropFirst(7).firstIndex(of: "/"),
+              let path = String(text[slash...]).removingPercentEncoding,
+              !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else { return }
+        onNoteReport?(path)
     }
 
     private func ground(_ b: UInt8) {
@@ -191,7 +216,11 @@ final class Terminal {
         case 0x1b: break
         case 0x00...0x1a, 0x1c...0x1f: control(b); if b == 0x18 || b == 0x1a { state = .ground }
         case 0x5b: paramBytes = []; inter = []; state = .csi
-        case 0x5d, 0x50, 0x58, 0x5e, 0x5f: state = .string
+        case 0x5d, 0x50, 0x58, 0x5e, 0x5f:
+            state = .string
+            inOSC = b == 0x5d
+            oscBytes = []
+            oscTooLong = false
         case 0x20...0x2f: inter = [b]; state = .escapeInter
         default:
             state = .ground

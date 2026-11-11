@@ -15,7 +15,10 @@ final class EditorHost {
     private(set) var running: Space?
     private(set) var state = State.idle
     private(set) var session: PTYSession?
-    private(set) var openNote: String?          // relative path of the note the editor shows, as far as the screen says
+    private(set) var openNote: String?          // relative path of the note the editor shows (its own report; the screen only as a fallback)
+    private(set) var tabs = TabBook()
+    private var reportSeen = false              // the editor has reported a note this run: the screen is no longer read
+    private var restored = Set<String>()        // spaces whose saved tabs were loaded this session
     private var generation = 0
     private var pending: Space?
     private var stopTimer: Task<Void, Never>?
@@ -25,6 +28,7 @@ final class EditorHost {
     var onEditorExit: () -> Void = {}             // the editor left and no switch was waiting
     var onSwitchBlocked: (String) -> Void = { _ in }
     var onNoteChanged: () -> Void = {}
+    var onTabsChanged: () -> Void = {}
     var onError: (String) -> Void = { _ in }
 
     init(terminal: Terminal, bridge: PythonBridge, store: SpacesStore, environment: [String: String],
@@ -34,6 +38,7 @@ final class EditorHost {
         self.store = store
         self.environment = environment
         self.stopTimeout = stopTimeout
+        terminal.onNoteReport = { [weak self] in self?.noteReported($0) }
     }
 
     var home: String { environment["HOME"] ?? NSHomeDirectory() }
@@ -44,6 +49,8 @@ final class EditorHost {
         guard state == .idle else { return }
         terminal.feed([0x1b, 0x63])               // a clean screen for the next editor
         openNote = nil
+        reportSeen = false
+        useTabs(of: space)
         var note: [String] = extraArguments
         if note.isEmpty, let last = space.last {
             let path = space.folder + "/" + last
@@ -143,10 +150,79 @@ final class EditorHost {
         }
     }
 
-    /// The status bar is the second row from the bottom: "Tort/Duty.md  ✓ saved ...". Nothing in the editor
-    /// reports its open note, so this reads the screen; with split panes it sees the left pane's note.
+    /// The editor reports the note its active pane shows (OSC 7, see LAWNOTES_REPORT_NOTE). A report joins the tab
+    /// strip; an empty one (a list or help is up) changes nothing, so the sidebar keeps its highlight.
+    private func noteReported(_ path: String) {
+        reportSeen = true
+        guard let running, !path.isEmpty, let rel = Self.relative(path, in: running.folder) else { return }
+        tabs.reported(path)
+        saveTabs()
+        onTabsChanged()
+        if rel != openNote {
+            openNote = rel
+            onNoteChanged()
+        }
+    }
+
+    /// `path` relative to `folder`, if it is inside it (both resolved, so a symlinked notes folder still matches).
+    static func relative(_ path: String, in folder: String) -> String? {
+        let base = TabBook.key(folder) + "/", full = TabBook.key(path)
+        return full.hasPrefix(base) && full.count > base.count ? String(full.dropFirst(base.count)) : nil
+    }
+
+    // MARK: tabs
+
+    private func useTabs(of space: Space) {
+        tabs.use(space.name)
+        if restored.insert(space.name).inserted {
+            let saved = store.savedTabs(space.name)
+            tabs.load(space: space.name, paths: saved.paths.map { space.folder + "/" + $0 },
+                      active: saved.active.map { space.folder + "/" + $0 }) { FileManager.default.fileExists(atPath: $0) }
+        }
+        onTabsChanged()
+    }
+
+    private func saveTabs() {
+        guard let space = running else { return }
+        let l = tabs.list
+        let rels = l.tabs.compactMap { Self.relative($0.path, in: space.folder) }
+        let active = l.activePath.flatMap { Self.relative($0, in: space.folder) }
+        try? mutate { try $0.setTabs(space.name, paths: rels, active: active) }
+    }
+
+    /// The user picked a tab: ask the editor for that note (it saves the one it is leaving).
+    func selectTab(_ path: String) { requestNote(path: path) }
+
+    /// Take a tab off the strip. The editor is only asked for something when the active tab goes: its neighbour.
+    func closeTab(_ path: String) {
+        let next = tabs.close(path)
+        saveTabs()
+        onTabsChanged()
+        if let next { requestNote(path: next) }
+    }
+
+    func showTab(_ step: Int) {
+        if let next = tabs.neighbour(step) { requestNote(path: next) }
+    }
+
+    /// After the sidebar's rescan: tabs whose notes are no longer in `listed` and no longer on disk are dropped.
+    func pruneTabs(folder: String, listed: Set<String>) {
+        var changed = false
+        for space in store.spaces where TabBook.key(space.folder) == TabBook.key(folder) {
+            let before = tabs.lists[space.name]?.tabs.count
+            tabs.prune(space: space.name) { path in
+                listed.contains(TabBook.key(path)) || FileManager.default.fileExists(atPath: path)
+            }
+            if tabs.lists[space.name]?.tabs.count != before { changed = true }
+        }
+        if changed { saveTabs(); onTabsChanged() }
+    }
+
+    /// Fallback only, for an editor that does not report (an older one): the status bar is the second row from the
+    /// bottom, "Tort/Duty.md  ✓ saved ...". It cuts the name first in narrow windows and with split panes shows
+    /// the left pane's note, which is why the report is preferred.
     private func noteScreen() {
-        guard let running, terminal.rows >= 3 else { return }
+        guard !reportSeen, let running, terminal.rows >= 3 else { return }
         let line = terminal.text(row: terminal.rows - 2).trimmingCharacters(in: .whitespaces)
         var name = line
         if let r = line.range(of: "  ") { name = String(line[..<r.lowerBound]) }

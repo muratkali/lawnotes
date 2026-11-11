@@ -65,8 +65,8 @@ func spacesCommand(bridge: PythonBridge, arguments a: [String]) {
     }
 }
 
-/// Script lines: `wait MS`, `send ESCAPED`, `key SPEC`, `select NAME`, `open REL`, `quit`. Ends with the screen and
-/// `space`, `note`, `state` lines (and `blocked:` if a switch was refused).
+/// Script lines: `wait MS`, `send ESCAPED`, `key SPEC`, `select NAME`, `open REL`, `tab REL`, `closetab REL`, `nexttab`,
+/// `quit`. Ends with the screen and `space`, `note`, `tabs`, `state` lines (and `blocked:` if a switch was refused).
 @MainActor
 func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
     guard a.count >= 2, let cols = Int(a[0]), let rows = Int(a[1]) else { fail("usage: window --spaces-run COLS ROWS") }
@@ -115,6 +115,9 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
             if let s = try? host.store.space(named: rest) { host.switchTo(s) } else { errors.append("no space \(rest)") }
         case "open":
             if let s = host.running { host.requestNote(path: s.folder + "/" + rest) }
+        case "tab": if let s = host.running { host.selectTab(s.folder + "/" + rest) }
+        case "closetab": if let s = host.running { host.closeTab(s.folder + "/" + rest) }
+        case "nexttab": host.showTab(1)
         case "quit": host.hangUp()
         default: break
         }
@@ -123,6 +126,8 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
     print(dump(terminal, attrs: false))
     print("space \(host.running?.name ?? "-")")
     print("note \(host.openNote ?? "-")")
+    let strip = host.tabs.items.map { ["path": $0.path, "title": $0.title, "active": $0.active] as [String: Any] }
+    print("tabs " + ((try? JSONSerialization.data(withJSONObject: strip, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "[]"))
     print("state \(host.state)")
     if let blocked { print("blocked: \(blocked)") }
     for e in errors { print("error: \(e)") }
@@ -132,6 +137,8 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
 /// `window --appearance`: lines on stdin, answers on stdout (the transparency decisions, which are pure).
 ///   more|less OPACITY            the next opacity
 ///   effective on|off OPACITY reduce=0|1 full=0|1
+///   surround|hairline #rrggbb    the frame colour round the card, and its thin line, for that notes background
+///   dark bg=#rrggbb              light or dark text for that background
 ///   plain bg=default|N|#rrggbb reverse=0|1 base=#rrggbb       plain (may be see-through) or opaque
 func appearanceCommand() {
     func colour(_ s: String) -> Color {
@@ -155,6 +162,9 @@ func appearanceCommand() {
             if field("reverse") == "1" { pen.attrs.insert(.reverse) }
             let base = UInt32(field("base").dropFirst(), radix: 16) ?? Palette.defaultBackground
             print(isPlainBackground(pen, base: base) ? "plain" : "opaque")
+        case "surround", "hairline":
+            let base = UInt32(w.count > 1 ? w[1].dropFirst() : "", radix: 16) ?? 0
+            print(String(format: "#%06x", w[0] == "surround" ? surroundColour(of: base) : hairlineColour(of: base)))
         case "dark":
             print(isDarkBackground(UInt32(field("bg").dropFirst(), radix: 16) ?? 0) ? "dark" : "light")
         default: print("?")
