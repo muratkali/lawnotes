@@ -1,4 +1,6 @@
-# Law Notes (beta)
+# Law Notes CLI (beta)
+
+There are two ways to use Law Notes. The **Mac app** is a normal download (coming soon). **Law Notes CLI**, this repo's `curl` install below, runs in Terminal. They open the same notes folder and look the same inside; only one copy of the editor runs at a time, and the `lawnotes` command brings the open one forward, whichever it is.
 
 **Beta:** a small terminal editor for law notes on macOS. It's tested and in daily use, but expect rough edges. Your notes are plain Markdown files, so any other app can open them and nothing is locked in.
 
@@ -41,7 +43,7 @@ About trust: the installer script itself comes straight from `main`, like any `c
 
 The installer installs the newest **signed release** and sets up:
 
-- **Law Notes.app** in `~/Applications`. Open it from Spotlight or the Dock: it opens one dedicated, dark red Law Notes window, or brings the open one forward.
+- **Law Notes CLI.app** in `~/Applications`. Open it from Spotlight or the Dock: it opens one dedicated, dark red Law Notes CLI window, or brings the open one forward. Up to version 1.7.0 this app was called Law Notes.app; updating replaces it, but only if it is this app (the Mac app is never touched).
 - the `lawnotes` command. Inside [herdr](https://herdr.dev) it opens a "Notes" tab; elsewhere it runs in the current terminal.
 - the notes folder `~/Law Notes`, linked to **iCloud Drive → Law Notes** when iCloud Drive is on, so every Mac signed in to the same Apple ID shares the same notes. The installer does not ask: it prints where your notes will live.
 
@@ -53,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/muratkali/lawnotes/main/install.sh 
 
 A custom folder is used as it is and is not linked to iCloud Drive. A Mac that already uses `~/UCL/notes` keeps using it, with nothing moved, and a new Mac whose iCloud Drive already has a **UCL Notes** folder gets `~/UCL/notes` linked to it, as before; run `lawnotes --where` to see which folder your copy uses. Running the installer again with `LAWNOTES_DIR` changes the folder for later runs but never moves notes.
 
-Only one copy of Law Notes runs at a time. Opening it again switches to the open copy (and opens the note you asked for there).
+Only one copy of Law Notes runs at a time. Opening it again switches to the open copy and opens the note you asked for there. If that copy is in the Mac app, the app is brought forward.
 
 ## Export
 
@@ -116,7 +118,7 @@ Option+C (or F7). Each case brief (^T) is a card, with the case and citation on 
 
 ## Updates, rollback, uninstall
 
-Once a day, Law Notes checks for a newer release. It installs one only if the release is signed with the Law Notes release key and passes its self-test on your Mac; otherwise it stays on the current version and tells you why. The new version is used the next time you open the editor.
+Once a day, Law Notes CLI checks for a newer release. It installs one only if the release is signed with the Law Notes release key and passes its self-test on your Mac; otherwise it stays on the current version and tells you why. The new version is used the next time you open the editor.
 
 ```sh
 lawnotes --update
@@ -126,10 +128,10 @@ lawnotes --uninstall
 ```
 
 - `--update` checks for a release now.
-- `--rollback` goes back to the previous version, and skips the one you left.
+- `--rollback` goes back to the previous version, and skips the one you left. Going back to 1.7.0 or older also rebuilds Law Notes.app; Law Notes CLI.app stays and works, and the next update removes Law Notes.app again.
 - `--version` shows the installed version.
 - `--where` shows which folder your notes are in.
-- `--uninstall` removes the app and code. Your notes and their history stay.
+- `--uninstall` removes the app (under either name) and code. Your notes and their history stay.
 
 Set `LAWNOTES_NO_UPDATE=1` to turn off automatic updates.
 

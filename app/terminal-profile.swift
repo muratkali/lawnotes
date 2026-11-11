@@ -1,4 +1,4 @@
-// Generates app/Law Notes.terminal: the Terminal profile for the dedicated Law Notes window.
+// Generates app/Law Notes.terminal (the file keeps its name): the Terminal profile for the dedicated Law Notes CLI window.
 // Run: swift app/terminal-profile.swift "app/Law Notes.terminal"
 // update.py replaces __LAWNOTES_COMMAND__ with the real command when it installs a version
 // (as text: the key map below holds a raw Escape character that plistlib can't round-trip).
@@ -14,7 +14,7 @@ func archived(_ object: Any) -> Data {
 
 let font = NSFont(name: "Menlo-Regular", size: 15) ?? NSFont.monospacedSystemFont(ofSize: 15, weight: .regular)
 let profile: [String: Any] = [
-    "name": "Law Notes",
+    "name": "Law Notes CLI",
     "type": "Window Settings",
     "ProfileCurrentVersion": 2.07,
     // the editor's NERV palette: xterm 52 background, 224 text, 208 cursor
@@ -34,7 +34,7 @@ let profile: [String: Any] = [
     "keyMapBoundKeys": ["$000D": "\u{1b}[13;2u", "$~F702": "\u{1b}[1;4D", "$~F703": "\u{1b}[1;4C",
                         "~F700": "\u{1b}[1;3A", "~F701": "\u{1b}[1;3B"],  // Option+Up/Down: top/bottom
     "RunCommandAsShell": true,
-    "shellExitAction": 1,  // close the window when Law Notes quits normally
+    "shellExitAction": 1,  // close the window when Law Notes CLI quits normally
     "useOptionAsMetaKey": true,  // Option+Enter, Option+arrows
     "ShowActiveProcessInTitle": false,
     "ShowCommandKeyInTitle": false,

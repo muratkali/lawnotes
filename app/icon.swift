@@ -1,4 +1,4 @@
-// Draws the Law Notes app icon (1024×1024 PNG): NERV-red tile, orange scales of justice.
+// Draws the Law Notes CLI app icon (1024×1024 PNG): NERV-red tile, orange scales of justice.
 import AppKit
 
 let size = 1024.0

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Publish a Law Notes release: ./release.sh 1.2.0
+# Publish a Law Notes CLI release: ./release.sh 1.2.0
 #
 # Checks that main is pushed, VERSION and CHANGELOG match, and CI passed for this exact
 # commit; then signs the tag with the release key, pushes it and creates the GitHub
@@ -60,10 +60,10 @@ export SSH_AUTH_SOCK="$agent"
 signers=$(mktemp)
 trap 'rm -f "$signers"' EXIT
 printf 'lawnotes-release namespaces="git" %s\n' "$(cut -d' ' -f1-2 "$key.pub")" > "$signers"
-git -c gpg.format=ssh -c user.signingkey="$key.pub" tag -s "$tag" -m "Law Notes $version"  # signs via the agent
+git -c gpg.format=ssh -c user.signingkey="$key.pub" tag -s "$tag" -m "Law Notes CLI $version"  # signs via the agent
 git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$tag"
 push origin "$tag"
 
 notes=$(awk -v v="## $version" '$0 == v || index($0, v " ") == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md)
-gh release create "$tag" --repo "$repo" --title "Law Notes $version" --notes "$notes" --verify-tag
+gh release create "$tag" --repo "$repo" --title "Law Notes CLI $version" --notes "$notes" --verify-tag
 echo "Released $tag. Update this Mac now with: lawnotes --update"

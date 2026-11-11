@@ -1,11 +1,11 @@
 #!/bin/bash
-# Install or repair Law Notes, a terminal editor for law notes, on this Mac.
+# Install or repair Law Notes CLI, a terminal editor for law notes, on this Mac.
 #
 #   curl -fsSL https://raw.githubusercontent.com/muratkali/lawnotes/main/install.sh | bash
 #
 # Installs the newest signed release (or LAWNOTES_VERSION=vX.Y.Z): the code in
-# ~/.local/share/lawnotes, the `lawnotes` command in ~/.local/bin and Law Notes.app in
-# ~/Applications. Notes go in ~/Law Notes, linked to iCloud Drive/Law Notes when iCloud
+# ~/.local/share/lawnotes, the `lawnotes` command in ~/.local/bin and Law Notes CLI.app in
+# ~/Applications (it replaces Law Notes.app from version 1.7.0 or older). Notes go in ~/Law Notes, linked to iCloud Drive/Law Notes when iCloud
 # Drive is on; LAWNOTES_DIR=/some/folder, set for bash, chooses another folder, and a Mac
 # that already has ~/UCL/notes keeps using it. Releases must be signed with the Law Notes release key below;
 # this Mac trusts that key from now on, and update.py refuses anything else.
@@ -19,15 +19,15 @@ main() {
   local root="${LAWNOTES_HOME:-$HOME/.local/share/lawnotes}"
   local signers="${LAWNOTES_SIGNERS:-$HOME/.config/lawnotes/allowed_signers}"
 
-  [ "$(uname)" = Darwin ] || fail "Law Notes is for macOS."
+  [ "$(uname)" = Darwin ] || fail "Law Notes CLI is for macOS."
   if ! xcode-select -p >/dev/null 2>&1; then
-    echo "Law Notes needs Apple's Command Line Tools (git, Python and Swift)."
+    echo "Law Notes CLI needs Apple's Command Line Tools (git, Python and Swift)."
     echo "A window will open to install them. Run this installer again when they're done."
     xcode-select --install 2>/dev/null || true
     exit 1
   fi
   python3 -c 'import sys, curses; assert sys.version_info >= (3, 9)' 2>/dev/null \
-    || fail "Law Notes needs Python 3.9 or newer with curses (python3 is $(python3 --version 2>&1))."
+    || fail "Law Notes CLI needs Python 3.9 or newer with curses (python3 is $(python3 --version 2>&1))."
 
   # The key releases must be signed with. Kept if already there: it is this Mac's trust anchor.
   if [ ! -s "$signers" ]; then
@@ -40,12 +40,12 @@ main() {
     local old
     old="$root.old-$(date +%Y%m%d%H%M%S)"
     mv "$root" "$old"
-    say "Moved the old Law Notes install to ${old/#$HOME/~} (deleted once this works)"
+    say "Moved the old Law Notes CLI install to ${old/#$HOME/~} (deleted once this works)"
     trap 'echo "Install failed; the old copy is still in ${old/#$HOME/~}"' ERR
   fi
   mkdir -p "$root"
   if [ ! -d "$root/repo.git" ]; then
-    say "Downloading Law Notes"
+    say "Downloading Law Notes CLI"
     git clone -q --bare "$repo" "$root/repo.git"
   fi
   # New tags only: a tag this Mac already has is never changed, even if it was moved upstream
@@ -57,10 +57,10 @@ main() {
   done < <(git --git-dir="$root/repo.git" for-each-ref --format='%(refname:strip=2) %(objectname)' refs/upstream-tags)
 
   local tag="${LAWNOTES_VERSION:-$(git --git-dir="$root/repo.git" tag -l 'v*' --sort=-v:refname | head -1)}"
-  [ -n "$tag" ] || fail "No Law Notes releases found."
+  [ -n "$tag" ] || fail "No Law Notes CLI releases found."
   git --git-dir="$root/repo.git" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" \
     verify-tag "$tag" >/dev/null 2>&1 || fail "Release $tag isn't signed with the Law Notes release key. Not installing."
-  say "Installing Law Notes $tag (signature verified)"
+  say "Installing Law Notes CLI $tag (signature verified)"
 
   # Run the verified release's own installer step
   rm -rf "$root/versions/$tag"

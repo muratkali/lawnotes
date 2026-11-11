@@ -2434,6 +2434,9 @@ class LauncherTests(unittest.TestCase):
             f.write(FAKE_HERDR)
         os.chmod(os.path.join(self.bin, "herdr"), 0o755)
         self.log = os.path.join(self.bin, "calls.log")
+        with open(os.path.join(self.bin, "open"), "w") as f:  # stands in for open(1): never starts an app
+            f.write('#!/bin/bash\necho "open $*" >> "$HERDR_LOG"\n')
+        os.chmod(os.path.join(self.bin, "open"), 0o755)
         self.env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"],
                     "HERDR_PANE_ID": "w1:p1", "HERDR_LOG": self.log}
 
@@ -2473,6 +2476,73 @@ class LauncherTests(unittest.TestCase):
                 if os.path.exists(f):
                     os.remove(f)
 
+
+    def launch_with_record(self, record, script="lawnotes.py", note="Contract/Offer"):
+        """Launch while a stand-in editor process (whose command line ends in `script`) is recorded as open."""
+        os.makedirs(os.path.dirname(lawnotes.RUNNING_FILE), exist_ok=True)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", script])
+        try:
+            with open(lawnotes.RUNNING_FILE, "w") as f:
+                json.dump({"pid": sleeper.pid, **record}, f)
+            return self.launch(note)
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+            for f in (lawnotes.RUNNING_FILE, lawnotes.REQUEST_FILE):
+                if os.path.exists(f):
+                    os.remove(f)
+
+    def test_open_in_the_mac_app_brings_the_mac_app_forward(self):
+        # The Mac app's window sets TERM_PROGRAM=LawNotesWindow, which the editor records as "terminal"
+        inside = "/Applications/Law Notes.app/Contents/Resources/editor/lawnotes.py"  # pid check works from inside the bundle
+        r = self.launch_with_record({"pane": "", "terminal": "LawNotesWindow"}, script=inside)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "Law Notes is already open in the Mac app — switched to it.")
+        calls = open(self.log).read().splitlines()
+        self.assertEqual([c for c in calls if c.startswith("open")], ["open -b li.muratka.lawnotes.mac"])
+        self.assertNotIn("Terminal", " ".join(calls))
+        self.assertNotIn("tab focus", " ".join(calls))
+        self.assertNotIn("tab create", " ".join(calls))
+
+    def test_mac_app_record_wins_even_inside_herdr_and_from_the_app_flag(self):
+        for flag in ("Contract/Offer", "--app"):
+            open(self.log, "w").close()
+            os.makedirs(os.path.dirname(lawnotes.RUNNING_FILE), exist_ok=True)
+            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "lawnotes.py"])
+            try:
+                with open(lawnotes.RUNNING_FILE, "w") as f:
+                    json.dump({"pid": sleeper.pid, "pane": "w1:p9", "terminal": "LawNotesWindow"}, f)
+                r = self.launch(flag)
+            finally:
+                sleeper.kill()
+                sleeper.wait()
+                os.remove(lawnotes.RUNNING_FILE)
+            self.assertIn("in the Mac app", r.stdout)
+            self.assertEqual(open(self.log).read().splitlines(), ["open -b li.muratka.lawnotes.mac"])
+
+    def test_open_in_terminal_is_unchanged(self):
+        r = self.launch_with_record({"pane": "", "terminal": "Apple_Terminal"})
+        self.assertEqual(r.stdout.strip(), "Law Notes is already open — switched to its Terminal window.")
+        self.assertEqual([c for c in open(self.log).read().splitlines() if c.startswith("open")], ["open -a Terminal"])
+        r = self.launch_with_record({"pane": "", "terminal": ""})  # an older record without the field
+        self.assertIn("its Terminal window", r.stdout)
+
+    def test_no_record_opens_as_before(self):
+        self.assertFalse(os.path.exists(lawnotes.RUNNING_FILE))
+        r = self.launch("Tort/Duty")
+        calls = open(self.log).read()
+        self.assertIn("tab create --workspace w1 --label Notes", calls)
+        self.assertNotIn("open -b", calls)
+        self.assertNotIn("already open", r.stdout)
+
+    def test_names(self):
+        for cmd in ((os.path.join(ROOT, "lawnotes"), "--help"), (os.path.join(ROOT, "lawnotes"), "--version"),
+                    (os.path.join(ROOT, "lawnotes.py"), "--version")):
+            r = subprocess.run([sys.executable, "-B", *cmd], env=self.env, capture_output=True, text=True, timeout=20)
+            self.assertIn("Law Notes CLI", r.stdout, cmd)
+        r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "lawnotes"), "--version"], env=self.env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertTrue(r.stdout.startswith("Law Notes CLI %s (beta)" % lawnotes.VERSION), r.stdout)
 
     def test_abbreviations_file_has_one_source_for_its_header(self):
         notes = tempfile.mkdtemp(dir=TMP)
