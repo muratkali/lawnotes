@@ -576,7 +576,12 @@ class RunHeadlessTests(unittest.TestCase):
         r = subprocess.run([EXE, "--run", str(cols), str(rows), *argv], input=script.encode(), capture_output=True,
                            env=env, timeout=60)
         lines = r.stdout.decode().split("\n")
-        return lines[:rows], lines[rows + 1], r
+        end = max(i for i, line in enumerate(lines) if line.startswith("cursor "))   # the screen may have been resized
+        return lines[:end], lines[end + 1], r
+
+    def saved(self):
+        with open(self.note) as f:
+            return f.read()
 
     def test_the_program_gets_a_terminal_of_the_right_size_and_name(self):
         lines, status, r = self.run_window("", "/bin/sh", "-c", "tty; echo $TERM; stty size; echo ü", rows=24, cols=80)
@@ -596,13 +601,13 @@ class RunHeadlessTests(unittest.TestCase):
         script = "wait 1500\nsend hello\nwait 300\nkey cmd+s\nwait 700\nkey cmd+q\n"
         lines, status, r = self.run_window(script, sys.executable, os.path.join(base.ROOT, "lawnotes.py"), self.note)
         self.assertEqual(status, "exit 0", "\n".join(lines))
-        self.assertEqual(open(self.note).read(), "hello# Run\n")
+        self.assertEqual(self.saved(), "hello# Run\n")
 
     def test_hanging_up_saves_the_note_and_exits(self):
         script = "wait 1500\nsend unsaved\nwait 200\nhup\n"
         lines, status, r = self.run_window(script, sys.executable, os.path.join(base.ROOT, "lawnotes.py"), self.note)
         self.assertTrue(status.startswith("exit"), status)
-        self.assertEqual(open(self.note).read(), "unsaved# Run\n")
+        self.assertEqual(self.saved(), "unsaved# Run\n")
 
 
 if __name__ == "__main__":

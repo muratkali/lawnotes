@@ -1104,9 +1104,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             }
             syncWatch = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
-        } else {
-            needsDisplay = true
         }
+        needsDisplay = true   // draw uses the held frame while one is held, so this is always right
     }
 
     override func viewDidMoveToWindow() {
@@ -1471,13 +1470,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
-    /// Cmd+Q is the editor's own ^Q (save and quit); if it is busy in a prompt and stays, hang up instead.
+    /// Cmd+Q is the editor's own ^Q: it saves and quits, or says why it won't. Closing the window hangs up instead.
     @objc func quitEditor(_ sender: Any?) {
         guard let view, session != nil else { NSApp.terminate(nil); return }
         view.perform(Chord(key: .char("q"), mods: .command))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            MainActor.assumeIsolated { if self?.editorExited == false { self?.hangUpEditor() } }
-        }
     }
 
     @objc func sendShortcut(_ sender: NSMenuItem) {
