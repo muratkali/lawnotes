@@ -1,0 +1,48 @@
+// Appearance decisions that need no AppKit, so they can be tested headless (`window --appearance`).
+import Foundation
+
+func resolvedRGB(_ c: Color, fallback: UInt32) -> UInt32 {
+    switch c {
+    case .default: return fallback
+    case .indexed(let i): return Palette.rgb(index: Int(i))
+    case .rgb(let r, let g, let b): return UInt32(r) << 16 | UInt32(g) << 8 | UInt32(b)
+    }
+}
+
+/// Does this cell count as the editor's plain background, which may be drawn see-through? The editor paints
+/// its theme background explicitly on nearly every cell (xterm colour 52 for NERV), so "default" means the
+/// terminal default or the same colour as the background of the screen's first cell (the notes background),
+/// never a reversed cell (its background is the text colour) and never a cell with some other background
+/// (selections, status bars, highlights), which stay fully opaque.
+func isPlainBackground(_ pen: Pen, base: UInt32) -> Bool {
+    if pen.attrs.contains(.reverse) { return false }
+    if pen.bg == .default { return true }
+    return resolvedRGB(pen.bg, fallback: Palette.defaultBackground) == base
+}
+
+struct Transparency: Equatable, Sendable {
+    static let lowest = 0.60
+    static let highest = 0.95
+    static let step = 0.05
+    static let standard = 0.85
+
+    var enabled = false
+    var opacity = Transparency.standard
+
+    static func clamp(_ v: Double) -> Double {
+        let stepped = (min(max(v, lowest), highest) / step).rounded() * step
+        return (min(max(stepped, lowest), highest) * 100).rounded() / 100
+    }
+
+    /// More transparent means a lower background opacity.
+    var canIncreaseTransparency: Bool { opacity > Self.lowest + 0.001 }
+    var canDecreaseTransparency: Bool { opacity < Self.highest - 0.001 }
+    mutating func moreTransparent() { opacity = Self.clamp(opacity - Self.step) }
+    mutating func lessTransparent() { opacity = Self.clamp(opacity + Self.step) }
+
+    /// The background opacity to draw with: 1 (opaque) when off, when the system asks for reduced
+    /// transparency, or in full screen, where there is nothing behind the window.
+    func effective(reduceTransparency: Bool, fullScreen: Bool) -> Double {
+        (enabled && !reduceTransparency && !fullScreen) ? Self.clamp(opacity) : 1
+    }
+}

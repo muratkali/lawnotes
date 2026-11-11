@@ -1,4 +1,4 @@
-"""Tests for app/window.swift, the native window prototype, without opening a window.
+"""Tests for app/window/*.swift, the native window prototype, without opening a window.
 
 Compiles the Swift file once, then drives its headless modes: --render (the screen model), --keys (key
 encoding) and --run (a program on a pty). The editor tests need a pseudo-terminal and are skipped without one.
@@ -8,6 +8,8 @@ Run: python3 -m unittest discover -s tests -v
 Uses only temporary folders; never touches your notes, history or install.
 """
 import curses
+import glob
+import json
 import os
 import pty
 import re
@@ -26,7 +28,7 @@ sys.path.insert(0, HERE)
 import test_lawnotes as base  # noqa: E402  (first: it points every Law Notes folder at a temporary one)
 
 lawnotes = base.lawnotes
-SOURCE = os.path.join(base.ROOT, "app", "window.swift")
+SOURCES = sorted(glob.glob(os.path.join(base.ROOT, "app", "window", "*.swift")))
 EXE = None
 
 
@@ -37,12 +39,12 @@ def setUpModule():
         raise unittest.SkipTest("swiftc is not installed")
     build = tempfile.mkdtemp(prefix="window-build-", dir=base.TMP)
     exe = os.path.join(build, "window")
-    r = subprocess.run([swiftc, "-O", "-swift-version", "6", SOURCE, "-o", exe], capture_output=True, text=True,
+    r = subprocess.run([swiftc, "-O", "-swift-version", "6", *SOURCES, "-o", exe], capture_output=True, text=True,
                        timeout=900)
     if r.returncode != 0:
-        raise AssertionError("app/window.swift did not compile:\n" + r.stderr[-3000:])
+        raise AssertionError("app/window/*.swift did not compile:\n" + r.stderr[-3000:])
     if "warning" in r.stderr:
-        raise AssertionError("app/window.swift compiled with warnings:\n" + r.stderr[-3000:])
+        raise AssertionError("app/window/*.swift compiled with warnings:\n" + r.stderr[-3000:])
     EXE = exe
 
 
@@ -608,6 +610,339 @@ class RunHeadlessTests(unittest.TestCase):
         lines, status, r = self.run_window(script, sys.executable, os.path.join(base.ROOT, "lawnotes.py"), self.note)
         self.assertTrue(status.startswith("exit"), status)
         self.assertEqual(self.saved(), "unsaved# Run\n")
+
+
+class SpacesCase(unittest.TestCase):
+    """Base for tests of the spaces: every run gets its own HOME, so the real ~/.config/lawnotes is never read."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="home-", dir=base.TMP)
+        self.addCleanup(self.restore_permissions)
+
+    def restore_permissions(self):
+        for root, dirs, _files in os.walk(self.home):
+            for d in dirs:
+                os.chmod(os.path.join(root, d), 0o700)
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LAWNOTES_")}
+        env.update(HOME=self.home, LAWNOTES_NO_UPDATE="1", LAWNOTES_SPELL="0",
+                   LAWNOTES_HISTORY=os.path.join(self.home, "history.git"))
+        env.update(extra)
+        return env
+
+    def spaces(self, *args, env=None):
+        r = subprocess.run([EXE, "--repo", base.ROOT, "--spaces", *args], capture_output=True,
+                           env=env or self.env(), timeout=60)
+        return r.returncode, r.stdout.decode(), r.stderr.decode()
+
+    def listing(self, env=None):
+        code, out, err = self.spaces("list", env=env)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def names(self):
+        return [s["name"] for s in self.listing()]
+
+    def folder(self, name):
+        path = os.path.join(self.home, name)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def where(self, env):
+        r = subprocess.run([sys.executable, os.path.join(base.ROOT, "lawnotes"), "--where"], capture_output=True,
+                           text=True, env=env, timeout=30)
+        return r.stdout.strip()
+
+
+class SpacesFileTests(SpacesCase):
+    def test_first_space_exists_and_the_rest_can_be_added_renamed_moved_selected_removed(self):
+        self.assertEqual(self.names(), ["Law Notes"])
+        a, b, c = self.folder("A"), self.folder("B"), self.folder("C")
+        for name, path in (("Alpha", a), ("Beta", b), ("Gamma", c)):
+            self.assertEqual(self.spaces("add", name, path)[0], 0)
+        self.assertEqual(self.names(), ["Law Notes", "Alpha", "Beta", "Gamma"])
+        self.assertEqual(self.spaces("move", "Gamma", "1")[0], 0)
+        self.assertEqual(self.names(), ["Law Notes", "Gamma", "Alpha", "Beta"])
+        self.assertNotEqual(self.spaces("move", "Law Notes", "2")[0], 0)           # the first stays first
+        self.assertEqual(self.spaces("rename", "Alpha", "Tort / “Duty”")[0], 0)
+        self.assertEqual(self.spaces("select", "Tort / “Duty”")[0], 0)
+        self.assertEqual([s["name"] for s in self.listing() if s["selected"]], ["Tort / “Duty”"])
+        self.assertEqual(self.spaces("remove", "Beta")[0], 0)
+        self.assertEqual(self.names(), ["Law Notes", "Gamma", "Tort / “Duty”"])
+        self.assertTrue(os.path.isdir(b))                                            # nothing was deleted
+        self.assertNotEqual(self.spaces("remove", "Law Notes")[0], 0)                # the first can't go
+        with open(os.path.join(self.home, ".config", "lawnotes", "spaces.json")) as f:
+            self.assertEqual(json.load(f)["version"], 1)
+
+    def test_each_space_remembers_its_last_note(self):
+        self.spaces("add", "A", self.folder("A"))
+        self.assertEqual(self.spaces("last", "A", "Tort/Duty.md")[0], 0)
+        self.assertEqual([s.get("last") for s in self.listing()], [None, "Tort/Duty.md"])
+
+    def test_names_with_odd_characters_and_limits(self):
+        a = self.folder("A")
+        for name in ["Torts/Contract", "it's \"quoted\"", "🙂 Personal", "x" * 200, "  padded  "]:
+            self.assertEqual(self.spaces("add", name, a)[0], 0, name)    # several spaces may share one folder
+        self.assertEqual(self.names()[1:], ["Torts/Contract", "it's \"quoted\"", "🙂 Personal", "x" * 200, "padded"])
+        for bad in ("", "   ", "x" * 201, "a\x07b"):
+            self.assertNotEqual(self.spaces("add", bad, a)[0], 0, repr(bad))
+        code, _out, err = self.spaces("add", "🙂 Personal", a)
+        self.assertNotEqual(code, 0)
+        self.assertIn("already a space", err)
+
+    def test_folders_the_editor_refuses_are_refused_with_its_reason(self):
+        afile = os.path.join(self.home, "afile")
+        open(afile, "w").close()
+        for bad in (self.home, "/", afile, "relative/dir", "bad\x01dir"):
+            code, _out, err = self.spaces("add", "X", bad)
+            self.assertNotEqual(code, 0, bad)
+            self.assertIn("isn't a usable notes folder", err, bad)
+        self.assertEqual(self.names(), ["Law Notes"])
+
+    def test_a_vanished_folder_is_shown_as_missing_not_removed(self):
+        gone = self.folder("Gone")
+        self.spaces("add", "Gone", gone)
+        shutil.rmtree(gone)
+        listing = self.listing()
+        self.assertEqual([(s["name"], s["exists"]) for s in listing], [("Law Notes", False), ("Gone", False)])
+        code, out, _ = self.spaces("tree", "Gone")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {"missing": True, "children": []})
+        os.makedirs(gone)
+        self.assertTrue(self.listing()[1]["exists"])
+
+    def test_a_damaged_file_is_left_alone_and_treated_as_empty(self):
+        cfg = os.path.join(self.home, ".config", "lawnotes")
+        os.makedirs(cfg)
+        path = os.path.join(cfg, "spaces.json")
+        for junk in (b"{not json", b"[1, 2]", b""):
+            with open(path, "wb") as f:
+                f.write(junk)
+            self.assertEqual(self.names(), ["Law Notes"])
+            code, _out, err = self.spaces("add", "A", self.folder("A"))
+            self.assertNotEqual(code, 0)
+            self.assertIn("damaged", err)
+            self.assertNotEqual(self.spaces("select", "Law Notes")[0], 0)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), junk)
+
+    def test_an_unwritable_config_folder_fails_cleanly(self):
+        cfg = os.path.join(self.home, ".config", "lawnotes")
+        os.makedirs(cfg)
+        os.chmod(cfg, 0o500)
+        code, _out, err = self.spaces("add", "A", self.folder("A"))
+        self.assertNotEqual(code, 0)
+        self.assertIn("couldn't save", err)
+        os.chmod(cfg, 0o700)
+        self.assertEqual(self.names(), ["Law Notes"])
+
+    def test_the_editor_names_itself_and_the_window_can_say_so(self):
+        code, out, _ = self.spaces("version")
+        self.assertEqual(code, 0)
+        expected = subprocess.run([sys.executable, os.path.join(base.ROOT, "lawnotes.py"), "--version"],
+                                  capture_output=True, text=True, env=self.env()).stdout.strip()
+        self.assertEqual(out.strip(), expected)
+        self.assertRegex(expected, r"^Law Notes \S+ \(beta\)$")
+
+
+class NotesFolderTests(SpacesCase):
+    def check_first_space(self, case, env):
+        with self.subTest(case=case):
+            first = self.listing(env=env)[0]
+            self.assertEqual(first["folder"], self.where(env))
+            self.assertTrue(first["primary"])
+            self.assertIn(self.home, first["folder"])      # the answer came from the temp HOME
+            self.assertEqual(json.loads(self.spaces("primary", env=env)[1])["source"], case)
+
+    def test_first_space_equals_lawnotes_where_in_every_case(self):
+        cfg = os.path.join(self.home, ".config", "lawnotes")
+        self.check_first_space("environment", self.env(LAWNOTES_DIR=self.folder("FromEnv")))
+        os.makedirs(cfg)
+        with open(os.path.join(cfg, "notes_dir"), "w") as f:
+            f.write(self.folder("Chosen") + "\n")
+        self.check_first_space("record", self.env())
+        os.remove(os.path.join(cfg, "notes_dir"))
+        os.makedirs(os.path.join(self.home, "UCL", "notes"))
+        self.check_first_space("legacy", self.env())
+        os.rmdir(os.path.join(self.home, "UCL", "notes"))
+        self.check_first_space("default", self.env())
+
+    def test_choosing_a_folder_records_it_for_the_command_the_editor_and_the_updater(self):
+        chosen = self.folder("Elsewhere")
+        code, _out, err = self.spaces("set-primary", chosen)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.where(self.env()), chosen)
+        self.assertEqual(self.listing()[0]["folder"], chosen)
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            os.environ.pop("LAWNOTES_DIR", None)
+            self.assertEqual(base.lawnotes.notesdir.resolve(), (chosen, "record"))
+
+    def test_refused_folders_get_the_editors_own_reason(self):
+        afile = os.path.join(self.home, "afile")
+        open(afile, "w").close()
+        for bad in (self.home, "/", afile, "nope/relative", "bad\x02"):
+            with self.subTest(folder=bad):
+                code, out, _err = self.spaces("set-primary", bad)
+                self.assertNotEqual(code, 0)
+                with mock.patch.dict(os.environ, {"HOME": self.home}):
+                    with self.assertRaises(ValueError) as caught:
+                        base.lawnotes.notesdir.record(bad)
+                self.assertEqual(json.loads(out), {"ok": False, "text": str(caught.exception)})
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "lawnotes", "notes_dir")))
+
+    def test_the_environment_still_wins_over_the_record(self):
+        fixed = self.folder("Fixed")
+        env = self.env(LAWNOTES_DIR=fixed)
+        self.assertEqual(self.spaces("set-primary", self.folder("Other"), env=env)[0], 0)
+        self.assertEqual(self.listing(env=env)[0]["folder"], fixed)    # recorded for next time, not used now
+
+
+class TreeTests(SpacesCase):
+    def make_tree(self):
+        root = self.folder("Tree")
+        files = ["Week 10/Intro.md", "Week 2/Intro.md", "Week 2/b note.txt", "Contract/Offer/Postal rule.md",
+                 "top.md", "Duty (conflict 01 Jan 10.00.00).md", ".hidden/Secret.md", ".dot.md", "Contract/.also.md",
+                 "image.png", "Contract/readme.rst", "Week 1/Zeta.md", "Week 1/alpha.md", "Résumé/café.md"]
+        for rel in files:
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("x\n")
+        os.symlink(os.path.join(root, "top.md"), os.path.join(root, "Linked.md"))
+        os.symlink(os.path.join(root, "Week 2"), os.path.join(root, "LinkedFolder"))
+        os.makedirs(os.path.join(root, "Empty folder"))
+        return root
+
+    def test_tree_has_the_notes_the_editor_lists_in_a_natural_order(self):
+        root = self.make_tree()
+        self.assertEqual(self.spaces("add", "Tree", root)[0], 0)
+        code, out, err = self.spaces("tree", "Tree")
+        self.assertEqual(code, 0, err)
+        tree = json.loads(out)
+        notes = []
+
+        def walk(nodes):
+            for n in nodes:
+                if n["kind"] == "note":
+                    notes.append(n["rel"])
+                    self.assertTrue(n["path"].endswith(n["rel"]))
+                else:
+                    walk(n["children"])
+        walk(tree["children"])
+        with mock.patch.object(base.lawnotes, "NOTES_DIR", root):
+            editor = [rel for _m, rel, _p in base.lawnotes.App.list_notes(None)]
+        self.assertEqual(sorted(notes), sorted(editor))
+        for hidden in (".hidden/Secret.md", ".dot.md", "image.png", "Contract/readme.rst"):
+            self.assertNotIn(hidden, notes)
+        self.assertIn("Duty (conflict 01 Jan 10.00.00).md", notes)     # the editor counts conflict copies as notes
+        self.assertIn("Linked.md", notes)                               # a symlinked note is a note
+        kinds = [n["kind"] for n in tree["children"]]
+        self.assertEqual(kinds, sorted(kinds, key=lambda k: k != "folder"))   # folders first
+        folders = [n["name"] for n in tree["children"] if n["kind"] == "folder"]
+        self.assertLess(folders.index("Week 1"), folders.index("Week 2"))
+        self.assertLess(folders.index("Week 2"), folders.index("Week 10"))   # numbers in number order
+        self.assertNotIn("Empty folder", folders)                       # the editor lists notes: only folders holding some
+        week1 = next(n for n in tree["children"] if n["name"] == "Week 1")
+        self.assertEqual([c["name"] for c in week1["children"]], ["alpha", "Zeta"])   # case-insensitive
+
+
+@unittest.skipUnless(have_pty(), "no pseudo-terminals here")
+class SpacesRunTests(SpacesCase):
+    """The editor behind the window, switched between spaces, headless."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.folder("SpaceA")
+        self.b = self.folder("SpaceB")
+        for folder, rel, text in ((self.a, "Tort/Duty.md", "# Alpha duty\n"), (self.a, "Tort/Other.md", "# Alpha other\n"),
+                                  (self.b, "Law/Offer.md", "# Beta offer\n")):
+            os.makedirs(os.path.dirname(os.path.join(folder, rel)), exist_ok=True)
+            with open(os.path.join(folder, rel), "w") as f:
+                f.write(text)
+        self.assertEqual(self.spaces("set-primary", self.a)[0], 0)
+        self.assertEqual(self.spaces("add", "Beta", self.b)[0], 0)
+        self.first = self.listing()[0]["name"]
+        self.assertEqual(self.spaces("last", self.first, "Tort/Duty.md")[0], 0)
+        self.assertEqual(self.spaces("last", "Beta", "Law/Offer.md")[0], 0)
+
+    def read(self, folder, rel):
+        with open(os.path.join(folder, rel)) as f:
+            return f.read()
+
+    def tree_files(self, folder):
+        return sorted(os.path.relpath(os.path.join(r, f), folder) for r, _d, fs in os.walk(folder) for f in fs)
+
+    def run_host(self, script, env=None):
+        r = subprocess.run([EXE, "--repo", base.ROOT, "--spaces-run", "100", "30"], input=script.encode(),
+                           capture_output=True, env=env or self.env(), timeout=90)
+        out = r.stdout.decode().split("\n")
+        end = max(i for i, line in enumerate(out) if line.startswith("space "))
+        info = {}
+        for line in out[end:]:
+            key, _, value = line.partition(" ")
+            info.setdefault(key.rstrip(":"), value)
+        return out[:end], info, r
+
+    def test_a_note_asked_for_through_the_request_file_opens(self):
+        screen, info, r = self.run_host("wait 1500\nopen Tort/Other.md\nwait 2500\n")
+        self.assertIn("# Alpha other", "\n".join(screen), r.stderr.decode())
+        self.assertEqual(info["note"], "Tort/Other.md")      # the sidebar learns the open note from the status bar
+        self.assertEqual(info["space"], self.first)
+
+    def test_switching_saves_the_first_editor_and_starts_the_second_on_the_other_folder(self):
+        before_a, before_b = self.tree_files(self.a), self.tree_files(self.b)
+        screen, info, r = self.run_host("wait 1500\nsend unsaved \nwait 700\nselect Beta\nwait 4000\n")
+        self.assertEqual(info["space"], "Beta", r.stderr.decode())
+        self.assertIn("# Beta offer", "\n".join(screen))
+        self.assertEqual(self.read(self.a, "Tort/Duty.md"), "unsaved # Alpha duty\n")
+        self.assertEqual(self.read(self.b, "Law/Offer.md"), "# Beta offer\n")
+        self.assertEqual(self.tree_files(self.a), before_a)
+        self.assertEqual(self.tree_files(self.b), before_b)
+        self.assertEqual([s["name"] for s in self.listing() if s["selected"]], ["Beta"])
+        self.assertEqual([s.get("last") for s in self.listing()], ["Tort/Duty.md", "Law/Offer.md"])
+
+    def test_spaces_do_not_share_one_version_history(self):
+        self.run_host("wait 1500\nselect Beta\nwait 3000\nquit\nwait 3000\n")
+        names = [os.path.basename(h) for h in glob.glob(os.path.join(self.home, "history*.git"))]
+        self.assertIn("history.git", names)
+        self.assertTrue(any(re.fullmatch(r"history-[0-9a-f]+\.git", n) for n in names), names)
+
+    def test_a_switch_is_refused_while_the_first_editor_has_not_left(self):
+        _screen, info, _r = self.run_host("wait 1500\nselect Beta\nwait 300\n", env=self.env(LAWNOTES_WINDOW_STOP_MS="1"))
+        self.assertIn("hasn't finished saving", info["blocked"])
+        self.assertNotEqual(info["space"], "Beta")      # never a second editor on top of the first
+
+
+class TransparencyTests(unittest.TestCase):
+    @staticmethod
+    def ask(*lines):
+        r = subprocess.run([EXE, "--appearance"], input="\n".join(lines).encode(), capture_output=True, timeout=30)
+        return r.stdout.decode().split()
+
+    def test_opacity_steps_stay_between_sixty_and_ninety_five_percent(self):
+        self.assertEqual(self.ask("more 0.85", "more 0.60", "more 0.65", "less 0.90", "less 0.95", "less 0.60"),
+                         ["0.80", "0.60", "0.60", "0.95", "0.95", "0.65"])
+        down = ["more 0.95", "more 0.90", "more 0.85", "more 0.80", "more 0.75", "more 0.70", "more 0.65", "more 0.60"]
+        self.assertEqual(self.ask(*down), ["0.90", "0.85", "0.80", "0.75", "0.70", "0.65", "0.60", "0.60"])
+        self.assertEqual(self.ask("more 0.12", "less 0.99", "more 0.8300001"), ["0.60", "0.95", "0.80"])
+
+    def test_it_is_opaque_when_off_when_reduce_transparency_is_on_and_in_full_screen(self):
+        self.assertEqual(self.ask("effective off 0.80 reduce=0 full=0", "effective on 0.80 reduce=0 full=0",
+                                  "effective on 0.80 reduce=1 full=0", "effective on 0.80 reduce=0 full=1",
+                                  "effective on 0.10 reduce=0 full=0"),
+                         ["1.00", "0.80", "1.00", "1.00", "0.60"])
+
+    def test_which_cells_count_as_the_plain_background(self):
+        self.assertEqual(self.ask("plain bg=default reverse=0 base=#5f0000",      # the terminal default
+                                  "plain bg=52 reverse=0 base=#5f0000",           # the editor's NERV background, painted explicitly
+                                  "plain bg=#5f0000 reverse=0 base=#5f0000",
+                                  "plain bg=88 reverse=0 base=#5f0000",           # a status bar
+                                  "plain bg=208 reverse=0 base=#5f0000",          # a selection or key hint
+                                  "plain bg=default reverse=1 base=#5f0000",      # reversed: the text colour is its background
+                                  "plain bg=52 reverse=1 base=#5f0000",
+                                  "plain bg=54 reverse=0 base=#5f0087"),          # another theme's own background
+                         ["plain", "plain", "plain", "opaque", "opaque", "opaque", "opaque", "plain"])
 
 
 if __name__ == "__main__":
