@@ -24,6 +24,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var notesBackground = Palette.defaultBackground
     private var transparency = Transparency()
     private var fullScreen = false
+    private lazy var updates = UpdateController(environment: environment)
 
     init(bridge: PythonBridge, startArguments: [String]) {
         self.bridge = bridge
@@ -61,6 +62,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         window?.makeFirstResponder(view)
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
         tellAboutHistoryOnce()
+        updates.start()
         if store.damaged {
             alert("Your list of spaces is damaged", "\(store.path) can't be read, so it is left alone and only your first space is shown. Fix or delete it to add spaces.")
         }
@@ -121,6 +123,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         strip.onTransparent = { [weak self] in self?.toggleTransparency(nil) }
         strip.onSelectTab = { [weak self] in self?.host?.selectTab($0) }
         strip.onCloseTab = { [weak self] in self?.host?.closeTab($0) }
+        strip.onUpdate = { [weak self] in self?.updates.download(nil) }
+        strip.updatePill.menuProvider = { [weak self] in self?.updates.pillMenu() }
+        updates.onChange = { [weak strip] in strip?.setUpdate(version: $0) }
     }
 
     /// The strip is as tall as the system title bar, so the traffic lights sit in it; the tabs start after them.
@@ -543,6 +548,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         let app = submenu("Law Notes")
         add(app, "About Law Notes", #selector(about(_:)))
+        app.addItem(.separator())
+        updates.addMenuItems(to: app)
         app.addItem(.separator())
         add(app, "Notes Folder…", #selector(notesFolder(_:)))
         app.addItem(.separator())

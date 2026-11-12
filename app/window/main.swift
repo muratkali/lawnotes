@@ -10,6 +10,8 @@
 //   window --run COLS ROWS --editor [note]   the same, running the editor exactly as the window would
 //   window --tabs                    headless: the note-tab model, lines on stdin, JSON on stdout
 //   window --devtools                headless: the git the app would use (or none), as JSON
+//   window --update-check CURRENT [MACOS] [--skipped V]   headless: manifest on stdin, "is it newer" as JSON
+//   window --update-due AGE|never [--pref true|false] [--env]   headless: may the quiet check run now
 //   window --repo DIR --spaces ...   headless spaces commands (cli_spaces.swift)
 //
 // Files: model (screen model, no AppKit), keys (pure), pty (the process), view (AppKit), spaces (pure),
@@ -226,10 +228,12 @@ case "--run": await runHeadless(arguments: Array(arguments.dropFirst()))
 case "--appearance": appearanceCommand()
 case "--tabs": tabsCommand()
 case "--devtools": devtoolsCommand()
+case "--update-check": updateCheckCommand(arguments: Array(arguments.dropFirst()))
+case "--update-due": updateDueCommand(arguments: Array(arguments.dropFirst()))
 case "--spaces": spacesCommand(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "--spaces-run": await spacesRun(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "-h", "--help":
-    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]|--editor [note]\n       window --tabs\n       window --appearance\n       window --devtools\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|running\n       window --repo DIR --spaces-run COLS ROWS")
+    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]|--editor [note]\n       window --tabs\n       window --appearance\n       window --devtools\n       window --update-check CURRENT [MACOS] [--skipped V]\n       window --update-due AGE_SECONDS|never [--pref true|false] [--env]\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|running\n       window --repo DIR --spaces-run COLS ROWS")
 default:
     let bridge = requireBridge()
     ProcessInfo.processInfo.processName = "Law Notes"
