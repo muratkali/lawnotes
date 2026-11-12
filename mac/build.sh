@@ -14,6 +14,9 @@ SWIFTC=/usr/bin/swiftc
 CODESIGN=/usr/bin/codesign
 TARGET=arm64-apple-macos12.0
 SIGN_ID=${SIGN_ID:--}
+# 1 (the default) gives the bundled python3.12 the disable-library-validation entitlement; 0 leaves it out.
+# mac/package.sh tries 0 first with a real identity, where the Team IDs match and it may not be needed.
+PYTHON_ENTITLEMENT=${PYTHON_ENTITLEMENT:-1}
 APP_NAME="Law Notes"
 BUNDLE_ID=li.muratka.lawnotes.mac
 
@@ -178,7 +181,8 @@ while IFS= read -r -d '' f; do
     [ "$(od -An -tx1 -N4 "$f" | tr -d ' \n')" = cffaedfe ] || continue
     [ "$f" = "$C/MacOS/$APP_NAME" ] && continue
     case "$f" in
-        */python/bin/python3.12) sign "$f" --entitlements "$SELF/entitlements.plist" ;;
+        */python/bin/python3.12)
+            if [ "$PYTHON_ENTITLEMENT" = 1 ]; then sign "$f" --entitlements "$SELF/entitlements.plist"; else sign "$f"; fi ;;
         *) sign "$f" ;;
     esac
 done < <(find "$C" -type f -print0)
