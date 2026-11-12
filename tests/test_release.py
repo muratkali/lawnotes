@@ -5,6 +5,7 @@ Everything happens in a temporary HOME; the real install, app and notes are neve
 """
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -86,8 +87,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("(beta)", r.stdout)                                    # labelled beta
         self.assertIn(".local/bin", open(os.path.join(self.home, ".zshrc")).read())  # every new shell
         self.assertEqual(self.current(), "v9.0.0")
-        app = os.path.join(self.home, "Applications", "Law Notes.app", "Contents")
+        app = os.path.join(self.home, "Applications", "Law Notes CLI.app", "Contents")
         self.assertIn(".local/bin", open(os.path.join(app, "MacOS", "law-notes")).read())  # PATH for herdr
+        with open(os.path.join(app, "Info.plist"), "rb") as f:
+            info = plistlib.load(f)
+        self.assertEqual((info["CFBundleName"], info["CFBundleDisplayName"]), ("Law Notes CLI", "Law Notes CLI"))
+        self.assertEqual(info["CFBundleIdentifier"], "li.muratka.lawnotes")
         profile = os.path.join(self.share, "Law Notes.terminal")
         run("plutil", "-lint", profile)
         text = open(profile, encoding="utf-8").read()
@@ -95,6 +100,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(f"<string>{window}</string>", text)  # a bare path: Terminal runs it without a shell
         self.assertTrue(os.access(window, os.X_OK))
         self.assertIn('current/lawnotes" --here', open(window).read())
+        self.assertIn("<key>name</key>\n\t<string>Law Notes CLI</string>", text)  # the Terminal window's title
         self.assertIn("<key>$000D</key>", text)  # Shift+Return mapped for the editor
         self.assertIn("<key>$~F702</key>", text)  # Shift+Option+Left/Right select by word
         self.assertIn("<key>$~F703</key>", text)
@@ -103,7 +109,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(self.home, "Law Notes")))   # a fresh Mac gets the neutral folder
         self.assertFalse(os.path.lexists(os.path.join(self.home, "UCL")))
         self.assertEqual(self.lawnotes_cmd("--where").stdout.strip(), os.path.join(self.home, "Law Notes"))
-        self.assertIn("Law Notes", self.lawnotes_cmd("--version").stdout)
+        self.assertIn("Law Notes CLI", self.lawnotes_cmd("--version").stdout)
 
     def fresh_install(self, setup=None, check=True, **env):
         """Run the installer in a new temporary HOME (set up first by setup(home)); (home, result)."""
@@ -153,13 +159,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("Notes: 1 in", out)
         self.assertIn("on this Mac only, not in iCloud Drive", out)
         def foreign_app(h):
-            contents = os.path.join(h, "Applications", "Law Notes.app", "Contents")
+            contents = os.path.join(h, "Applications", "Law Notes CLI.app", "Contents")
             os.makedirs(contents)
             open(os.path.join(contents, "Info.plist"), "w").write(
                 '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key>'
                 '<string>com.example.other</string></dict></plist>')
         out = install(foreign_app)
-        self.assertIn("isn't Law Notes", out)
+        self.assertIn("isn't Law Notes CLI", out)
         self.assertNotIn("Open it from Spotlight", out)
 
     def test_1c_existing_ucl_install_is_untouched(self):
@@ -419,7 +425,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.home, ".config", "lawnotes", "notes_dir")))  # the choice is kept
         self.assertFalse(os.path.exists(self.share))
         self.assertFalse(os.path.lexists(self.lawnotes))
-        self.assertFalse(os.path.exists(os.path.join(self.home, "Applications", "Law Notes.app")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Applications", "Law Notes CLI.app")))
         self.assertTrue(os.path.exists(os.path.join(notes, "Keep.md")))
 
 

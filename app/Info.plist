@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Law Notes</string>
+	<string>Law Notes CLI</string>
 	<key>CFBundleDisplayName</key>
-	<string>Law Notes</string>
+	<string>Law Notes CLI</string>
 	<key>CFBundleIdentifier</key>
 	<string>li.muratka.lawnotes</string>
 	<key>CFBundleExecutable</key>

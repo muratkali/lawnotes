@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-lawnotes — a small terminal editor for law notes.
+lawnotes — a small terminal editor for law notes (Law Notes CLI).
 
-    lawnotes                 open Law Notes (inside herdr: in a "Notes" tab)
+    lawnotes                 open Law Notes CLI (inside herdr: in a "Notes" tab)
     lawnotes Tort/Duty       open or create Tort/Duty.md in your notes folder
     lawnotes --help          all launcher options (update, rollback, uninstall…)
 
@@ -5834,7 +5834,7 @@ def main():
         print(__doc__)
         return
     if args and args[0] in ("-V", "--version"):
-        print(f"Law Notes {VERSION} (beta)")
+        print(f"Law Notes CLI {VERSION} (beta)")
         return
     try:
         path = resolve_note(args[0]) if args and args[0].strip() else None
@@ -5845,7 +5845,7 @@ def main():
         # Run from a script or another app's command box (such as ! in Claude Code): curses can't
         # take the keyboard there, so say so instead of logging it as a crash.
         log("not started: no terminal window")
-        print("Law Notes needs a terminal window. Open it in Terminal, Ghostty or a herdr pane.",
+        print("Law Notes CLI needs a terminal window. Open it in Terminal, Ghostty or a herdr pane.",
               file=sys.stderr)
         sys.exit(1)
     os.makedirs(NOTES_DIR, exist_ok=True)

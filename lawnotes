@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""lawnotes: open the Law Notes editor.
+"""lawnotes: open the Law Notes CLI editor.
 
-    lawnotes [note]            open Law Notes; inside herdr in a "Notes" tab, otherwise here
-    lawnotes --window [note]   in the dedicated Law Notes window (what the app does)
+    lawnotes [note]            open Law Notes CLI; inside herdr in a "Notes" tab, otherwise here
+    lawnotes --window [note]   in the dedicated Law Notes CLI window (what the app does)
     lawnotes --split [note]    in a new herdr pane beside this one
     lawnotes --here [note]     in this terminal
     lawnotes --update          install the newest signed release now
@@ -11,9 +11,9 @@
     lawnotes --abbreviations   edit your abbreviations (CL = Common Law, …)
     lawnotes --where           show which folder your notes are in
     lawnotes --version         show the installed version
-    lawnotes --uninstall      remove Law Notes (your notes stay)
+    lawnotes --uninstall      remove Law Notes CLI (your notes stay)
 
-A note is a name inside the notes folder (Tort/Duty) or a file path. If Law Notes is
+A note is a name inside the notes folder (Tort/Duty) or a file path. If Law Notes CLI is
 already open, the launcher brings that copy forward (and opens the note there) instead
 of starting a second one, so the same note is never edited in two places.
 """
@@ -73,7 +73,15 @@ def request(note):
     os.replace(REQUEST + ".tmp", REQUEST)
 
 
+MAC_APP = "li.muratka.lawnotes.mac"  # the Mac app; its window sets TERM_PROGRAM=LawNotesWindow for the editor
+MAC_TERMINAL = "LawNotesWindow"
+
+
 def bring_forward(info, from_app):
+    if info.get("terminal") == MAC_TERMINAL:  # open in the Mac app, not in any Terminal or herdr pane
+        subprocess.run(["open", "-b", MAC_APP])
+        print("Law Notes is already open in the Mac app — switched to it.")
+        return
     pane = herdr("pane", "get", info["pane"]) if info.get("pane") else None
     if pane:
         herdr("tab", "focus", pane["pane"]["tab_id"])
@@ -109,7 +117,7 @@ def open_split(note):
 
 
 def open_window(note):
-    """The dedicated window: Terminal with the Law Notes profile (dark red, sized for prose)."""
+    """The dedicated window: Terminal with the Law Notes CLI profile (dark red, sized for prose)."""
     profile = os.path.join(ROOT, "Law Notes.terminal") if ROOT else None
     if not profile or not os.path.exists(profile):
         return False
@@ -142,7 +150,7 @@ def main():
         return 0
     if flag in ("--update", "--rollback", "--uninstall"):
         if not INSTALLED:
-            print("This is a development copy; install Law Notes to update it.", file=sys.stderr)
+            print("This is a development copy; install Law Notes CLI to update it.", file=sys.stderr)
             return 1
         return subprocess.run([sys.executable, UPDATER, {"--update": "--now"}.get(flag, flag)]).returncode
     if flag in ("--self-test", "--export"):

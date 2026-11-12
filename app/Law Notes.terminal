@@ -422,7 +422,7 @@
 		<string>[1;3B</string>
 	</dict>
 	<key>name</key>
-	<string>Law Notes</string>
+	<string>Law Notes CLI</string>
 	<key>rowCount</key>
 	<integer>45</integer>
 	<key>shellExitAction</key>

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Law Notes updater: install, update, roll back and uninstall releases.
+"""Law Notes CLI updater: install, update, roll back and uninstall releases.
 
 Layout (ROOT = ~/.local/share/lawnotes):
     repo.git/              bare clone of github.com/muratkali/lawnotes
     versions/vX.Y.Z/       one checkout per release
     current -> versions/vX.Y.Z
     state.json             {"current", "previous", "skip": [rolled back], "failed": [didn't pass]}
-    Law Notes.terminal     the dedicated window's Terminal profile
+    Law Notes.terminal     the dedicated window's Terminal profile (file name unchanged; the profile is named Law Notes CLI)
 
-A release is a signed tag vX.Y.Z. Before Law Notes switches to it, the tag must verify
+A release is a signed tag vX.Y.Z. Before Law Notes CLI switches to it, the tag must verify
 against ~/.config/lawnotes/allowed_signers (written once by the installer and never read
 from downloaded code), and the new version must pass `lawnotes.py --self-test`.
 Otherwise this Mac stays on the version it has and says why.
@@ -47,13 +47,15 @@ VERSIONS = os.path.join(ROOT, "versions")
 CURRENT = os.path.join(ROOT, "current")
 STATE = os.path.join(ROOT, "state.json")
 PROFILE = os.path.join(ROOT, "Law Notes.terminal")
-WINDOW = os.path.join(ROOT, "lawnotes-window")  # what the Law Notes window runs
+WINDOW = os.path.join(ROOT, "lawnotes-window")  # what the Law Notes CLI window runs
 SIGNERS = os.path.expanduser(os.environ.get("LAWNOTES_SIGNERS", "~/.config/lawnotes/allowed_signers"))
 CACHE = os.path.expanduser("~/.cache/lawnotes")
 STAMP = os.path.join(CACHE, "last-update-check")
 MESSAGE = os.path.join(CACHE, "update-message")
 LOCK = os.path.join(CACHE, "update.lock")
-APP = os.path.expanduser(os.environ.get("LAWNOTES_APP", "~/Applications/Law Notes.app"))
+APP = os.path.expanduser(os.environ.get("LAWNOTES_APP", "~/Applications/Law Notes CLI.app"))
+# Up to 1.7.0 the app was called Law Notes.app (same bundle ID): removed once the renamed one is built, if ours
+OLD_APP = os.path.join(os.path.dirname(APP), "Law Notes.app")
 BIN = os.path.expanduser("~/.local/bin/lawnotes")
 NOTES = notesdir.resolve()[0]  # the same answer as the editor and the `lawnotes` command (see notesdir.py)
 ICLOUD = os.path.expanduser("~/Library/Mobile Documents/com~apple~CloudDocs")
@@ -116,7 +118,7 @@ def fetch():
         if not local:
             git("update-ref", f"refs/tags/{tag}", obj)
         elif local != obj:
-            print(f"Law Notes: ignoring {tag}: it was moved on GitHub after this Mac saw it", file=sys.stderr)
+            print(f"Law Notes CLI: ignoring {tag}: it was moved on GitHub after this Mac saw it", file=sys.stderr)
 
 
 def releases():
@@ -181,7 +183,7 @@ def build_profile(path):
         template = f.read()
     # Terminal runs this command without a shell, so it must be a bare path: no quotes or arguments
     with open(WINDOW + ".tmp", "w") as f:
-        f.write('#!/bin/bash\n# Run by the Law Notes window (its Terminal profile\'s command)\n'
+        f.write('#!/bin/bash\n# Run by the Law Notes CLI window (its Terminal profile\'s command)\n'
                 'echo "$(date \'+%F %T\') window started" >> "$HOME/.cache/lawnotes/window.log"\n'
                 f'exec "{os.path.join(CURRENT, "lawnotes")}" --here\n')
     os.chmod(WINDOW + ".tmp", 0o755)
@@ -193,16 +195,42 @@ def build_profile(path):
     os.replace(PROFILE + ".tmp", PROFILE)
 
 
-def build_app(path, tag):
-    """~/Applications/Law Notes.app; only ever replaces an app that is ours."""
-    info_path = os.path.join(APP, "Contents", "Info.plist")
-    if os.path.exists(APP):
-        try:
-            with open(info_path, "rb") as f:
-                if plistlib.load(f).get("CFBundleIdentifier") != BUNDLE_ID:
-                    return False
-        except (OSError, plistlib.InvalidFileException):
+def is_ours(app):
+    """A real folder (not a symlink) whose Info.plist says it is this program's app. Anything else,
+    including an unreadable plist or the Mac app (li.muratka.lawnotes.mac), is not ours."""
+    try:
+        if os.path.islink(app) or not os.path.isdir(app):
             return False
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+            return plistlib.load(f).get("CFBundleIdentifier") == BUNDLE_ID
+    except Exception:  # damaged plist of any kind
+        return False
+
+
+def remove_app(app):
+    """Remove an app of ours. Renamed first: if the folder can't be renamed (read-only parent) nothing
+    is half-deleted. Raises OSError if it can't."""
+    gone = app + ".removing"
+    shutil.rmtree(gone, ignore_errors=True)
+    os.rename(app, gone)
+    if not os.environ.get("LAWNOTES_NO_REGISTER"):
+        subprocess.run([LSREGISTER, "-u", app], capture_output=True)
+    shutil.rmtree(gone, ignore_errors=True)
+
+
+def remove_old_app():
+    """Law Notes.app (the name up to 1.7.0), only if it is ours. Never fails the update."""
+    try:
+        if is_ours(OLD_APP) and os.path.abspath(OLD_APP) != os.path.abspath(APP):
+            remove_app(OLD_APP)
+    except Exception:
+        pass
+
+
+def build_app(path, tag):
+    """~/Applications/Law Notes CLI.app; only ever replaces an app that is ours."""
+    if os.path.lexists(APP) and not is_ours(APP):
+        return False
     new = APP + ".new"
     shutil.rmtree(new, ignore_errors=True)
     os.makedirs(os.path.join(new, "Contents", "MacOS"))
@@ -228,6 +256,7 @@ def build_app(path, tag):
     shutil.rmtree(old, ignore_errors=True)
     if not os.environ.get("LAWNOTES_NO_REGISTER"):
         subprocess.run([LSREGISTER, "-f", APP], capture_output=True)
+    remove_old_app()
     return True
 
 
@@ -306,7 +335,7 @@ def newer(state, retry_failed=False):
 def update(quiet):
     state = load_state()
     if not state.get("current"):
-        raise UpdateError("Law Notes isn't installed here; run the installer")
+        raise UpdateError("Law Notes CLI isn't installed here; run the installer")
     fetch()
     os.makedirs(CACHE, exist_ok=True)
     with open(STAMP, "w"):
@@ -315,7 +344,7 @@ def update(quiet):
     if not candidates:
         if not quiet:
             refresh(state["current"])
-            say(f"Law Notes {state['current']} is the newest release")
+            say(f"Law Notes CLI {state['current']} is the newest release")
         return
     tag = candidates[-1]
     try:
@@ -323,12 +352,12 @@ def update(quiet):
     except UpdateError as e:
         state.setdefault("failed", []).append(tag)
         save_state(state)
-        msg = f"Law Notes {tag} wasn't installed: {e}. Staying on {state['current']}."
+        msg = f"Law Notes CLI {tag} wasn't installed: {e}. Staying on {state['current']}."
         if quiet:
             tell_editor(msg)
         raise UpdateError(msg)
     if quiet:
-        tell_editor(f"Law Notes was updated to {tag} — quit (^Q) and reopen to use it")
+        tell_editor(f"Law Notes CLI was updated to {tag} — quit (^Q) and reopen to use it")
     else:
         say(f"Updated to {tag}")
 
@@ -424,11 +453,11 @@ def install(tag):
     setup_notes(notes)
     herdr = shutil.which("herdr", path=os.path.expanduser("~/.local/bin") + ":/opt/homebrew/bin:/usr/local/bin:"
                          + os.environ.get("PATH", ""))
-    say(f"Installed Law Notes {tag} (beta)")
+    say(f"Installed Law Notes CLI {tag} (beta)")
     if app_built:
-        print("    Open it from Spotlight (⌘Space → Law Notes) or the Dock: a dedicated Law Notes window.")
+        print("    Open it from Spotlight (⌘Space → Law Notes CLI) or the Dock: a dedicated Law Notes CLI window.")
     else:
-        print(f"    Not built: {APP} already exists and isn't Law Notes.")
+        print(f"    Not built: {APP} already exists and isn't Law Notes CLI.")
     print("    Or type `lawnotes` in a terminal" + (" (inside herdr: a Notes tab)." if herdr else "."))
     if not shutil.which("pandoc", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "")):
         print("    For Word export (Option+E), install pandoc: brew install pandoc")
@@ -437,23 +466,19 @@ def install(tag):
 
 
 def uninstall():
-    print("This removes the Law Notes app, the `lawnotes` command and its code:")
-    print(f"    {APP}\n    {BIN}\n    {ROOT}\n    {SIGNERS}")
+    print("This removes the Law Notes CLI app, the `lawnotes` command and its code:")
+    print(f"    {APP}\n    {OLD_APP} (the old name, only if it is this app)\n    {BIN}\n    {ROOT}\n    {SIGNERS}")
     print(f"Your notes ({NOTES}) and their history are NOT touched.")
     if os.path.exists(notesdir.choice_file()):
         print(f"Your choice of notes folder ({notesdir.choice_file()}) is kept, so a reinstall finds your notes.")
-    if sys.stdin.isatty() and input("Remove Law Notes? [y/N] ").strip().lower() != "y":
+    if sys.stdin.isatty() and input("Remove Law Notes CLI? [y/N] ").strip().lower() != "y":
         print("Nothing removed.")
         return
-    if os.path.exists(APP):
-        try:
-            with open(os.path.join(APP, "Contents", "Info.plist"), "rb") as f:
-                ours = plistlib.load(f).get("CFBundleIdentifier") == BUNDLE_ID
-        except (OSError, plistlib.InvalidFileException):
-            ours = False
-        if ours:
-            subprocess.run([LSREGISTER, "-u", APP], capture_output=True)
-            shutil.rmtree(APP)
+    for app in (APP, OLD_APP):  # the Mac app (another bundle ID) is never one of these
+        if is_ours(app):
+            if not os.environ.get("LAWNOTES_NO_REGISTER"):
+                subprocess.run([LSREGISTER, "-u", app], capture_output=True)
+            shutil.rmtree(app)
     if os.path.islink(BIN) and os.path.realpath(BIN).startswith(os.path.realpath(ROOT)):
         os.remove(BIN)
     shutil.rmtree(ROOT, ignore_errors=True)
@@ -463,7 +488,7 @@ def uninstall():
             os.rmdir(os.path.dirname(SIGNERS))  # only if nothing else is in it
         except OSError:
             pass
-    say("Law Notes removed. The PATH line in ~/.zshrc is harmless; delete it if you like.")
+    say("Law Notes CLI removed. The PATH line in ~/.zshrc is harmless; delete it if you like.")
 
 
 def main():
@@ -473,7 +498,7 @@ def main():
     try:
         if cmd == "--status":
             state = load_state()
-            print(f"Law Notes {state.get('current') or 'not installed'}"
+            print(f"Law Notes CLI {state.get('current') or 'not installed'}"
                   + (f" (previous: {state['previous']})" if state.get("previous") else ""))
             return 0
         if cmd == "--uninstall":
@@ -509,9 +534,9 @@ def main():
     except Exception as e:  # never a traceback: say what went wrong in one line
         msg = str(e) if isinstance(e, (UpdateError, OSError)) else f"{type(e).__name__}: {e}"
         if cmd == "--daily":
-            tell_editor(f"Law Notes couldn't check for updates: {msg}")
+            tell_editor(f"Law Notes CLI couldn't check for updates: {msg}")
         else:
-            print(f"Law Notes: {msg}", file=sys.stderr)
+            print(f"Law Notes CLI: {msg}", file=sys.stderr)
         return 1
 
 
