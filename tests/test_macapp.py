@@ -430,7 +430,7 @@ class BundleRunTests(AppCase):
         self.assertIn("self-test: passed", r.stdout)
         r = subprocess.run([self.python, "-B", "-I", os.path.join(self.editor, "lawnotes.py"), "--version"],
                            capture_output=True, text=True, env=self.env(), cwd=self.cwd)
-        self.assertEqual(r.stdout.strip(), "Law Notes %s (beta)" % lawnotes.VERSION)
+        self.assertEqual(r.stdout.strip(), "Law Notes CLI %s (beta)" % lawnotes.VERSION)
 
     def test_bundled_python_imports_everything_the_editor_imports(self):
         import ast
@@ -503,7 +503,7 @@ class BundleRunTests(AppCase):
         self.assertEqual(a[1].splitlines()[:6], b[1].splitlines()[:6], "the editor looked different")
         r = subprocess.run([self.python, "-B", "-I", os.path.join(self.editor, "lawnotes.py"), "--version"],
                            capture_output=True, text=True, env=hostile, cwd=self.cwd)
-        self.assertEqual(r.stdout.strip(), "Law Notes %s (beta)" % lawnotes.VERSION)
+        self.assertEqual(r.stdout.strip(), "Law Notes CLI %s (beta)" % lawnotes.VERSION)
         self.assertFalse(os.path.exists(marker), "a planted module was imported")
 
     def test_the_bundle_is_never_written_to_even_when_it_is_read_only(self):

@@ -364,7 +364,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             .applicationName: "Law Notes (beta)",
             .credits: NSAttributedString(string: "A native window for the Law Notes editor (prototype)."),
         ]
-        // the editor names itself "Law Notes 1.7.0 (beta)"; its version is what this window shows
+        // the editor names itself "Law Notes CLI 1.7.0 (beta)"; only its version number is shown here
         if let line = bridge.version(), let m = line.range(of: #"\d[\w.\-]*"#, options: .regularExpression) {
             options[.applicationVersion] = String(line[m])
             options[.version] = ""

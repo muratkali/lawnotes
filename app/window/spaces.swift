@@ -43,7 +43,7 @@ struct PythonBridge: Sendable {
     /// .pyc files (the bundle is never written to).
     static let flags = ["-B", "-I"]
 
-    /// The editor's own version, as it names itself ("Law Notes 1.7.0 (beta)"), from `lawnotes.py --version`.
+    /// The editor's own version, as it names itself ("Law Notes CLI 1.7.0 (beta)"; the window shows only the number), from `lawnotes.py --version`.
     func version() -> String? {
         guard let data = run(["--version"], script: repo + "/lawnotes.py") else { return nil }
         let line = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)

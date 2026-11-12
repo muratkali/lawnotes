@@ -743,7 +743,7 @@ class SpacesFileTests(SpacesCase):
         expected = subprocess.run([sys.executable, os.path.join(base.ROOT, "lawnotes.py"), "--version"],
                                   capture_output=True, text=True, env=self.env()).stdout.strip()
         self.assertEqual(out.strip(), expected)
-        self.assertRegex(expected, r"^Law Notes \S+ \(beta\)$")
+        self.assertRegex(expected, r"^Law Notes CLI \S+ \(beta\)$")
 
 
 class NotesFolderTests(SpacesCase):
