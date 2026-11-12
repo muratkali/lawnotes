@@ -214,6 +214,7 @@ final class TitleStrip: NSView {
     private let glassButton = StripButton(symbols: ["circle.lefthalf.filled", "circle.lefthalf.fill", "drop"], fallback: "◐", tip: "Transparent Window")
     private let beta = NSTextField(labelWithString: "beta")
     let tabs = TabsBar(frame: .zero)
+    let updatePill = UpdatePill()
 
     /// Space kept clear for the traffic lights.
     var leftInset: CGFloat = 78 { didSet { needsLayout = true } }
@@ -224,6 +225,7 @@ final class TitleStrip: NSView {
     var onTransparent: () -> Void = {}
     var onSelectTab: (String) -> Void = { _ in }
     var onCloseTab: (String) -> Void = { _ in }
+    var onUpdate: () -> Void = {}
     private var tabCount = 0
 
     override init(frame: NSRect) {
@@ -239,6 +241,9 @@ final class TitleStrip: NSView {
         }
         addSubview(tabs)
         addSubview(beta)
+        addSubview(updatePill)
+        updatePill.target = self
+        updatePill.action = #selector(updateClicked)
         tabs.onSelect = { [weak self] path in self?.onSelectTab(path); self?.returnFocus() }
         tabs.onClose = { [weak self] path in self?.onCloseTab(path); self?.returnFocus() }
     }
@@ -282,6 +287,12 @@ final class TitleStrip: NSView {
         right -= 8 + beta.frame.width
         centred(beta, x: right, width: beta.frame.width, height: beta.frame.height)
         right -= 10
+        if !updatePill.isHidden {
+            let pillWidth = updatePill.intrinsicContentSize.width
+            right -= pillWidth
+            centred(updatePill, x: right, width: pillWidth, height: 20)
+            right -= 10
+        }
         let room = max(0, right - x)
         let width = min(room, TabsBar.desiredWidth(count: tabCount))
         centred(tabs, x: x, width: width, height: min(h - 6, 26))
@@ -306,6 +317,12 @@ final class TitleStrip: NSView {
     @objc private func newClicked() { onNewNote(); returnFocus() }
     @objc private func splitClicked() { onSplit(); returnFocus() }
     @objc private func glassClicked() { onTransparent(); returnFocus() }
+    @objc private func updateClicked() { onUpdate(); returnFocus() }
+
+    func setUpdate(version: String?) {
+        updatePill.show(version: version)
+        needsLayout = true
+    }
 }
 
 // MARK: - Surround and card
