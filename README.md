@@ -1,6 +1,6 @@
 # Law Notes (beta)
 
-**Beta:** a small terminal editor for law notes on macOS. It's tested and in daily use, but expect rough edges. Your notes are plain Markdown files, so any other app can open them and nothing is locked in.
+**Beta:** a small terminal editor for law notes on macOS today (a native Mac app is in development). It's tested and in daily use, but expect rough edges. Your notes are plain Markdown files, so any other app can open them and nothing is locked in.
 
 - Highlights case names (*Donoghue v Stevenson*), citations (`[1932] AC 562`) and statutes (`s 2(1)`, *Human Rights Act 1998*).
 - Templates for case briefs, IRAC problem answers, statutes, essay plans and lecture notes.
@@ -26,6 +26,20 @@
 - Right-click for a menu: spelling fixes, copy and paste, formatting, split panes, exam mode.
 
 Press **^G** in the editor to see every shortcut.
+
+## Screenshots
+
+### Case, citation & statute highlighting (`NERV` theme)
+
+![Law Notes editor showing live case name, citation, statute, comment, and highlight colouring in the NERV theme](docs/screenshots/editor-nerv.png)
+
+### Split panes, Case Index & OSCOLA check (`Unit-01` theme)
+
+![Law Notes side-by-side split panes showing Contract/Formation.md beside the Case Index, OSCOLA check, and revision cards in the Unit-01 theme](docs/screenshots/split-case-index.png)
+
+### Essay word-limit mode & footnotes (`Paper` theme)
+
+![Law Notes Essay mode showing a 2,000-word limit, highlights, footnotes, and OSCOLA export status bar in the Paper theme](docs/screenshots/paper-theme.png)
 
 ## Install
 
