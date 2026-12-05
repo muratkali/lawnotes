@@ -133,7 +133,10 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
                 } else if let l = listing {
                     item.children = l.children.map(makeItem)
                     if l.children.isEmpty {
-                        item.children = [SidebarItem(.action(id: "new-note", title: "New Note…", symbol: "square.and.pencil"))]
+                        item.children = [
+                            SidebarItem(.action(id: "new-note", title: "New Note…", symbol: "square.and.pencil")),
+                            SidebarItem(.action(id: "tutorial", title: "Interactive Tutorial", symbol: "questionmark.circle")),
+                        ]
                     }
                 }
             }

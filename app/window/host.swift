@@ -21,6 +21,8 @@ final class EditorHost {
     private var restored = Set<String>()        // spaces whose saved tabs were loaded this session
     private var generation = 0
     private var pending: Space?
+    private var pendingArguments: [String] = []
+    private var persistNextSelection = true
     private var stopTimer: Task<Void, Never>?
 
     var onOutput: () -> Void = {}
@@ -43,15 +45,31 @@ final class EditorHost {
 
     var home: String { environment["HOME"] ?? NSHomeDirectory() }
 
+    static func tutorialFolder(environment: [String: String]) -> String {
+        let home = environment["HOME"] ?? NSHomeDirectory()
+        return home + "/Library/Application Support/lawnotes/tutorial"
+    }
+
+    static func tutorialSpace(environment: [String: String]) -> Space {
+        Space(
+            name: "Interactive Tutorial",
+            folder: tutorialFolder(environment: environment),
+            isPrimary: false,
+            exists: true,
+            last: "Start Here — Tutorial.md"
+        )
+    }
+
     // MARK: starting
 
-    func launch(_ space: Space, extraArguments: [String] = []) {
+    func launch(_ space: Space, extraArguments: [String] = [], persistSelection: Bool = true) {
         guard state == .idle else { return }
         terminal.feed([0x1b, 0x63])               // a clean screen for the next editor
         openNote = nil
         reportSeen = false
         useTabs(of: space)
         var note: [String] = extraArguments
+        let isTutorial = extraArguments.contains("--tutorial") || space.folder == Self.tutorialFolder(environment: environment)
         if note.isEmpty, let last = space.last {
             let path = space.folder + "/" + last
             if FileManager.default.fileExists(atPath: path) { note = [path] }
@@ -73,11 +91,25 @@ final class EditorHost {
             Task { @MainActor [weak self] in
                 for await event in events { self?.handle(event, generation: mine) }
             }
-            try? mutate { try $0.select(space.name) }   // a damaged spaces file just means the choice isn't remembered
+            if persistSelection && !isTutorial {
+                try? mutate { try $0.select(space.name) }   // a damaged spaces file just means the choice isn't remembered
+            }
             onSpaceStarted(space)
         } catch {
             onError("\(error)")
         }
+    }
+
+    func launchTutorial(reset: Bool = false) {
+        let space = Self.tutorialSpace(environment: environment)
+        let args = reset ? ["--tutorial", "--reset"] : ["--tutorial"]
+        launch(space, extraArguments: args, persistSelection: false)
+    }
+
+    func switchToTutorial(reset: Bool = false) {
+        let space = Self.tutorialSpace(environment: environment)
+        let args = reset ? ["--tutorial", "--reset"] : ["--tutorial"]
+        switchTo(space, force: true, extraArguments: args, persistSelection: false)
     }
 
     private func handle(_ event: PTYEvent, generation g: Int) {
@@ -94,8 +126,13 @@ final class EditorHost {
             state = .idle
             if let r = running { remember(r) }
             if let next = pending {
+                let nextArgs = pendingArguments
+                let persist = persistNextSelection
                 pending = nil
-                launch((try? store.space(named: next.name)) ?? next)
+                pendingArguments = []
+                persistNextSelection = true
+                let target = nextArgs.contains("--tutorial") ? next : ((try? store.space(named: next.name)) ?? next)
+                launch(target, extraArguments: nextArgs, persistSelection: persist)
             } else {
                 running = nil
                 onEditorExit()
@@ -106,13 +143,18 @@ final class EditorHost {
     // MARK: switching
 
     /// Ask for another space. The editor in the way is asked to leave first; it saves on the way out.
-    func switchTo(_ target: Space, force: Bool = false) {
+    func switchTo(_ target: Space, force: Bool = false, extraArguments: [String] = [], persistSelection: Bool = true) {
         switch state {
-        case .idle: launch(target)
-        case .stopping: pending = target
+        case .idle: launch(target, extraArguments: extraArguments, persistSelection: persistSelection)
+        case .stopping:
+            pending = target
+            pendingArguments = extraArguments
+            persistNextSelection = persistSelection
         case .running:
             if !force && running == target { return }
             pending = target
+            pendingArguments = extraArguments
+            persistNextSelection = persistSelection
             state = .stopping
             session?.hangUp()
             let timeout = stopTimeout

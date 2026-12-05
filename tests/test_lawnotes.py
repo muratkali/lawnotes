@@ -4483,5 +4483,70 @@ class CommandPaletteTests(unittest.TestCase):
                     pass
 
 
+class TutorialTests(unittest.TestCase):
+    def test_seed_tutorial_isolation_and_reset(self):
+        fake_home = tempfile.mkdtemp(dir=TMP)
+        primary = os.path.join(TMP, "primary-untouched")
+        os.makedirs(primary, exist_ok=True)
+        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            tdir = lawnotes.seed_tutorial()
+            self.assertTrue(tdir.startswith(fake_home))
+            start_note = os.path.join(tdir, "Start Here — Tutorial.md")
+            case_note = os.path.join(tdir, "Tort", "Donoghue v Stevenson.md")
+            self.assertTrue(os.path.isfile(start_note))
+            self.assertTrue(os.path.isfile(case_note))
+            self.assertEqual(os.listdir(primary), [])
+
+            with open(start_note, "a", encoding="utf-8") as fh:
+                fh.write("\nUser scratchpad\n")
+            lawnotes.seed_tutorial(reset=False)
+            with open(start_note, encoding="utf-8") as fh:
+                self.assertIn("User scratchpad", fh.read())
+
+            lawnotes.seed_tutorial(reset=True)
+            with open(start_note, encoding="utf-8") as fh:
+                self.assertNotIn("User scratchpad", fh.read())
+
+    def test_tutorial_tracker_steps_and_completion_banner(self):
+        tracker = lawnotes.TutorialTracker()
+        self.assertEqual(tracker.progress(), (0, 7))
+        self.assertIn("Tutorial [0/7]", tracker.banner())
+        tracker.observe("a", lines=["[[Tort/Donoghue v Stevenson]]"], cy=0, cx=5, edited=True)
+        tracker.observe("\x0c")       # Outline
+        tracker.observe("oscola")
+        tracker.observe("split-right")
+        tracker.observe("palette")
+        tracker.observe("todos")
+        self.assertEqual(tracker.progress(), (7, 7))
+        self.assertIn("Tutorial complete (7/7)", tracker.banner())
+
+    def test_cli_tutorial_session_runs_isolated_and_updates_banner(self):
+        fake_home = tempfile.mkdtemp(dir=TMP)
+        primary = os.path.join(tempfile.mkdtemp(dir=TMP), "primary-empty")
+        os.makedirs(primary, exist_ok=True)
+        env = {"HOME": fake_home, "LAWNOTES_DIR": primary}
+        s = Session("--tutorial", env=env, size=(35, 95))
+        quit_ok = False
+        try:
+            screen = s.out.decode(errors="replace")
+            self.assertIn("Tutorial [0/7]", screen)
+            self.assertIn("Duty of Care", screen)
+            self.assertEqual(os.listdir(primary), [])
+            screen = s.keys(b"x", 0.5)
+            screen = s.repaint(0.5)
+            self.assertIn("Tutorial [1/7]", screen)
+            quit_ok = s.quit()
+            self.assertTrue(quit_ok)
+            self.assertEqual(os.listdir(primary), [])
+        finally:
+            if not quit_ok:
+                try:
+                    if os.waitpid(s.pid, os.WNOHANG)[0] == 0:
+                        os.kill(s.pid, 9)
+                        os.waitpid(s.pid, 0)
+                except ChildProcessError:
+                    pass
+
+
 if __name__ == "__main__":
     unittest.main()

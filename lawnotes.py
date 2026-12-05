@@ -106,6 +106,125 @@ SNAPSHOT_EVERY = 600  # seconds between automatic snapshots while you work
 # Only notes go into history: no PDFs or other files kept in the notes folder.
 HISTORY_EXCLUDE = "*\n!*/\n!*.md\n!*.txt\n.*\n*~\n"
 
+
+def tutorial_dir():
+    return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "lawnotes", "tutorial")
+
+
+def tutorial_history_dir():
+    return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "lawnotes", "history-tutorial.git")
+
+
+TUTORIAL_NOTES = {
+    "Start Here — Tutorial.md": "\n".join([
+        "# Duty of Care — Interactive Tutorial",
+        "",
+        "Welcome to **Law Notes**. Follow the live 7-step banner above to practise each study workflow safely in this isolated sandbox (your main notes are untouched).",
+        "",
+        "## 1. Edit & Autocomplete Cases",
+        "Type a line below (for example: `Lord Atkin stated the neighbour principle in Donoghue`).",
+        "Press `Tab` right after `Donoghue` to autocomplete the full case name and citation.",
+        "",
+        "## 2. Wikilinks & Backlinks",
+        "Place your cursor on [[Tort/Donoghue v Stevenson]] and press `Option+L` to open it, or type `[[` anywhere to link a note.",
+        "",
+        "## 3. Outline, Case Index & OSCOLA",
+        "- Press `^L` for the Outline or `^B` for the Case Index.",
+        "- Spot the intentional OSCOLA slip below, press `Option+K`, and press `f` to fix it:",
+        "  Donoghue v. Stevenson [1932] AC 562",
+        "",
+        "## 4. Split Panes, Command Palette & To-dos",
+        "- Press `Option+D` to split side by side (`Option+W` closes a pane).",
+        "- Press `Option+P` (or `Cmd+K` / `Cmd+Shift+P` in Mac app) for the Command Palette.",
+        "- Press `Option+J` to review open tasks and press `x` on the item below:",
+        "",
+        "- [ ] Fix OSCOLA slip in Donoghue v. Stevenson [1932] AC 562",
+        "- [x] Open the interactive Law Notes tutorial",
+        "",
+    ]),
+    "Tort/Donoghue v Stevenson.md": "\n".join([
+        "# Donoghue v Stevenson",
+        "",
+        "- **Citation:** [1932] AC 562 (HL)",
+        "- **Facts:** Mrs Donoghue drank ginger beer from an opaque bottle containing a decomposed snail bought by a friend.",
+        "- **Issue:** Does a manufacturer owe a duty of care to the ultimate consumer absent contract?",
+        "- **Held:** Yes — Lord Atkin's neighbour principle established negligence liability in tort.",
+        "- **Related:** Caparo Industries plc v Dickman [1990] 2 AC 605; [[Start Here — Tutorial]]",
+        "",
+    ]),
+}
+
+
+def seed_tutorial(reset=False):
+    root = tutorial_dir()
+    os.makedirs(root, exist_ok=True)
+    for rel, content in TUTORIAL_NOTES.items():
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if reset or not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+    return root
+
+
+def activate_tutorial_env(reset=False):
+    global NOTES_DIR, HISTORY_DIR, ABBREV_FILE
+    root = seed_tutorial(reset=reset)
+    NOTES_DIR = root
+    HISTORY_DIR = tutorial_history_dir()
+    ABBREV_FILE = os.path.join(root, ".abbreviations.txt")
+    return os.path.join(root, "Start Here — Tutorial.md")
+
+
+class TutorialTracker:
+    STEPS = [
+        ("edit", "Type in the note to start editing"),
+        ("link", "Follow or type a [[wikilink]] (Option+L or [[)"),
+        ("nav", "Open Outline (^L) or Case Index (^B)"),
+        ("oscola", "Check OSCOLA (Option+K)"),
+        ("split", "Split pane side by side (Option+D)"),
+        ("palette", "Open Command Palette (Option+P / Cmd+K) or Search (^P)"),
+        ("todos", "Open To-dos (Option+J)"),
+    ]
+
+    def __init__(self):
+        self.completed = set()
+        self.dismissed = False
+
+    def mark(self, step_id):
+        if any(s == step_id for s, _ in self.STEPS):
+            self.completed.add(step_id)
+
+    def progress(self):
+        return len(self.completed), len(self.STEPS)
+
+    def observe(self, key, lines=None, cy=0, cx=0, edited=False):
+        if edited:
+            self.mark("edit")
+            if lines and 0 <= cy < len(lines) and "[[" in lines[cy][:cx]:
+                self.mark("link")
+        if key == "links":
+            self.mark("link")
+        elif key in ("\x0c", "\x02"):
+            self.mark("nav")
+        elif key in ("oscola", curses.KEY_F9):
+            self.mark("oscola")
+        elif key in ("split-right", "split-down"):
+            self.mark("split")
+        elif key in ("palette", "\x10"):
+            self.mark("palette")
+        elif key in ("todos", curses.KEY_F10):
+            self.mark("todos")
+
+    def banner(self):
+        done, total = self.progress()
+        if done >= total:
+            return f" Tutorial complete ({done}/{total}) — your main notes stay untouched"
+        for step_id, prompt in self.STEPS:
+            if step_id not in self.completed:
+                return f" Tutorial [{done}/{total}] · Next: {prompt}"
+        return f" Tutorial [{done}/{total}]"
+
 # Legal Latin and terms of art the system dictionary doesn't know.
 LAW_WORDS = set("""
 mens rea actus reus ratio decidendi obiter dicta dictum stare decisis per incuriam res ipsa loquitur
@@ -2667,12 +2786,15 @@ def command_item(key, label=None):
 
 
 class App:
-    def __init__(self, scr):
+    def __init__(self, scr, tutorial=False):
         self.scr = scr
         self.buf = None
         self.pane = Pane()
         self.layout = Layout.leaf(self.pane)
         self.borders, self.resizing = [], None  # pane borders, and the one being dragged
+        self.tutorial = TutorialTracker() if tutorial else None
+        self.top_offset = 0
+        self.tutorial_row = None
         self.top = self.top_seg = 0
         self.want_x = None
         self.rows, self.left, self.wrapw = 20, 0, 80
@@ -3296,7 +3418,19 @@ class App:
             self.put(0, 0, "Window too small"[:W - 1])
             self.refresh()
             return
-        self.borders = self.layout.place(0, 0, H - 1, W)
+        self.top_offset = 0
+        self.tutorial_row = None
+        if self.tutorial and not self.tutorial.dismissed and H >= 6:
+            self.tutorial_row = self.top_offset
+            self.top_offset += 1
+            hide_btn = " [Hide] "
+            banner = self.tutorial.banner()
+            max_left = max(1, W - 1 - len(hide_btn))
+            text = banner[:max_left].ljust(max_left)
+            self.put(self.tutorial_row, 0, text, self.A["bar"])
+            if W - 1 > len(hide_btn):
+                self.put(self.tutorial_row, max_left, hide_btn, self.A["key"])
+        self.borders = self.layout.place(self.top_offset, 0, H - 1 - self.top_offset, W)
         for kind, node, y, x, h in self.borders:  # the line between side-by-side panes
             if kind == "v":
                 look = self.A["key"] if node is self.resizing else self.A["dim"]
@@ -5283,6 +5417,12 @@ class App:
                         (kind == "h" and y == by and bx <= x < bx + size):
                     self.resizing = node  # grabbed a border: drag to resize
                     return self.anchor is not None
+        if self.tutorial and not self.tutorial.dismissed and self.tutorial_row is not None and y == self.tutorial_row:
+            if pressed and not (button & (3 | 32 | 64)):
+                _, W = self.scr.getmaxyx()
+                if x >= max(0, W - 9):
+                    self.tutorial.dismissed = True
+            return self.anchor is not None
         pane = self.pane_at(y, x)
         if pane is None:
             return self.anchor is not None
@@ -5487,7 +5627,12 @@ class App:
         b, pane, had = self.buf, self.pane, self.selection()
         before = (b.version, b.cy, b.cx, self.anchor)
         b.sel_anchor = self.anchor  # kept with any undo step this key makes
+        norm_key = key if key is None or isinstance(key, tuple) else None
         result = self._handle(key)
+        if self.tutorial and self.buf is not None:
+            edited = (self.buf is b and self.buf.version > before[0])
+            obs_key = self._last_norm_key if hasattr(self, "_last_norm_key") else norm_key
+            self.tutorial.observe(obs_key, lines=self.buf.lines, cy=self.buf.cy, cx=self.buf.cx, edited=edited)
         if (had and self.pane is pane and self.buf is b and b.version == before[0]
                 and not self.selection() and key not in ("\x1a", "\x19")):
             b.remember_selection(*before[1:])  # clicked or moved away: ^Z brings the selection back
@@ -5497,6 +5642,7 @@ class App:
 
     def _handle(self, key):
         key = self.normalise(key)
+        self._last_norm_key = key
         if key is None:
             return
         b = self.buf
@@ -5941,11 +6087,20 @@ def main():
     if args and args[0] in ("-V", "--version"):
         print(f"Law Notes CLI {VERSION} (beta)")
         return
-    try:
-        path = resolve_note(args[0]) if args and args[0].strip() else None
-    except ValueError as e:
-        print(f"lawnotes: {e}", file=sys.stderr)
-        sys.exit(2)
+    tutorial_mode = False
+    if args and args[0] == "--tutorial":
+        tutorial_mode = True
+        reset = "--reset" in args[1:]
+        path = activate_tutorial_env(reset=reset)
+    elif os.environ.get("LAWNOTES_TUTORIAL"):
+        tutorial_mode = True
+        path = activate_tutorial_env(reset=os.environ.get("LAWNOTES_TUTORIAL") == "reset")
+    else:
+        try:
+            path = resolve_note(args[0]) if args and args[0].strip() else None
+        except ValueError as e:
+            print(f"lawnotes: {e}", file=sys.stderr)
+            sys.exit(2)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # Run from a script or another app's command box (such as ! in Claude Code): curses can't
         # take the keyboard there, so say so instead of logging it as a crash.
@@ -5957,7 +6112,7 @@ def main():
     locale.setlocale(locale.LC_ALL, "")
     os.environ.setdefault("ESCDELAY", "25")
     try:
-        run_curses(lambda scr: App(scr).run(path))
+        run_curses(lambda scr: App(scr, tutorial=tutorial_mode).run(path))
     except Exception:
         log("CRASH", traceback.format_exc())
         where = "iCloud Drive → Law Notes Logs" if os.path.isdir(ICLOUD_DIR) else LOG_FILE

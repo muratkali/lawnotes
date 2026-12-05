@@ -27,6 +27,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var fullScreen = false
     private let palette = CommandPaletteController()
     private lazy var updates = UpdateController(environment: environment)
+    private static let tutorialSeenKey = "lawnotes.tutorialSeen"
 
     init(bridge: PythonBridge, startArguments: [String]) {
         self.bridge = bridge
@@ -58,7 +59,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         buildWindow(view)
         sidebar.update(spaces: store.spaces, selected: store.selected.name, listing: nil, highlighted: nil)
         shown = store.selected
-        host.launch(store.selected, extraArguments: startArguments)
+        let shouldStartTutorial = !UserDefaults.standard.bool(forKey: Self.tutorialSeenKey)
+            && startArguments.isEmpty
+            && store.spaces.count == 1
+            && (bridge.listing(of: store.selected.folder)?.notePaths.isEmpty == true)
+        if shouldStartTutorial {
+            UserDefaults.standard.set(true, forKey: Self.tutorialSeenKey)
+            host.launchTutorial(reset: false)
+        } else {
+            host.launch(store.selected, extraArguments: startArguments)
+        }
         window?.makeKeyAndOrderFront(nil)
         measureChrome()
         window?.makeFirstResponder(view)
@@ -169,7 +179,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             self?.updateSidebar()
             self?.refreshTree()
         }
-        host.onNoteChanged = { [weak self] in self?.updateSidebar() }
+        host.onNoteChanged = { [weak self] in
+            guard let self else { return }
+            self.updateSidebar()
+            if self.shown?.folder == EditorHost.tutorialFolder(environment: self.environment),
+               self.listing?.notePaths.isEmpty ?? true {
+                self.refreshTree()
+            }
+        }
         host.onTabsChanged = { [weak self] in self?.updateTabs() }
         host.onEditorExit = { [weak self] in self?.editorLeft() }
         host.onSwitchBlocked = { [weak self] message in
@@ -195,6 +212,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         sidebar.onAction = { [weak self] id in
             if id == "new-note" { self?.newNote(nil) }
+            else if id == "tutorial" { self?.openTutorial(nil) }
         }
         sidebar.onAdd = { [weak self] in self?.addSpace(nil) }
         sidebar.onRename = { [weak self] in self?.renameSpace($0) }
@@ -401,6 +419,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         palette.toggle(in: window, returnFocusTo: view, entries: buildPaletteEntries())
     }
 
+    @objc func openTutorial(_ sender: Any?) {
+        UserDefaults.standard.set(true, forKey: Self.tutorialSeenKey)
+        host?.switchToTutorial(reset: false)
+    }
+
+    @objc func resetTutorial(_ sender: Any?) {
+        UserDefaults.standard.set(true, forKey: Self.tutorialSeenKey)
+        host?.switchToTutorial(reset: true)
+    }
+
     private func sendEditor(_ spec: String) {
         guard let chord = parseChord(spec) else { return }
         view?.perform(chord)
@@ -442,6 +470,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             .init(action: PaletteAction(id: "bigger", title: "Bigger Text", category: "View", shortcut: "⌘+", symbol: "plus")) { [weak self] in self?.bigger(nil) },
             .init(action: PaletteAction(id: "smaller", title: "Smaller Text", category: "View", shortcut: "⌘-", symbol: "minus")) { [weak self] in self?.smaller(nil) },
             .init(action: PaletteAction(id: "actual-size", title: "Actual Size", category: "View", shortcut: "⌘0", symbol: "textformat.size")) { [weak self] in self?.actualSize(nil) },
+            .init(action: PaletteAction(id: "tutorial", title: "Interactive Tutorial", category: "Help", shortcut: "", keywords: "onboarding tort donoghue guide", symbol: "questionmark.circle")) { [weak self] in self?.openTutorial(nil) },
+            .init(action: PaletteAction(id: "reset-tutorial", title: "Reset Interactive Tutorial", category: "Help", shortcut: "", keywords: "onboarding reset", symbol: "arrow.counterclockwise")) { [weak self] in self?.resetTutorial(nil) },
             .init(action: PaletteAction(id: "help", title: "Shortcuts & Help", category: "Help", shortcut: "^G", symbol: "questionmark.circle")) { [weak self] in self?.sendEditor("ctrl+g") },
         ]
         if let nodes = listing?.children {
@@ -748,6 +778,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
         let help = submenu("Help")
         add(help, "Law Notes Help", #selector(sendShortcut(_:)), "?", shortcut: "ctrl+g")
+        help.addItem(.separator())
+        add(help, "Interactive Tutorial", #selector(openTutorial(_:)), "")
+        add(help, "Reset Interactive Tutorial", #selector(resetTutorial(_:)), "")
         NSApp.mainMenu = bar
         NSApp.helpMenu = help
     }
