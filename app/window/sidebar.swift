@@ -8,6 +8,7 @@ final class SidebarItem: NSObject {
         case space(Space)
         case folder(TreeNode)
         case note(TreeNode)
+        case action(id: String, title: String, symbol: String)
         case info(String)
     }
     let kind: Kind
@@ -19,6 +20,7 @@ final class SidebarItem: NSObject {
         case .space(let s): return "space:" + s.name
         case .folder(let n): return "folder:" + n.rel
         case .note(let n): return "note:" + n.rel
+        case .action(let id, _, _): return "action:" + id
         case .info(let t): return "info:" + t
         }
     }
@@ -52,6 +54,11 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
 
     var onSelectSpace: (Space) -> Void = { _ in }
     var onOpenNote: (TreeNode) -> Void = { _ in }
+    var onNewNoteInFolder: (TreeNode) -> Void = { _ in }
+    var onRevealNode: (TreeNode) -> Void = { _ in }
+    var onCopyWikilink: (TreeNode) -> Void = { _ in }
+    var onCopyRelPath: (TreeNode) -> Void = { _ in }
+    var onAction: (String) -> Void = { _ in }
     var onAdd: () -> Void = {}
     var onRename: (Space) -> Void = { _ in }
     var onRemove: (Space) -> Void = { _ in }
@@ -125,7 +132,9 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
                     item.children = [SidebarItem(.info("Folder not found"))]
                 } else if let l = listing {
                     item.children = l.children.map(makeItem)
-                    if l.children.isEmpty { item.children = [SidebarItem(.info("No notes yet"))] }
+                    if l.children.isEmpty {
+                        item.children = [SidebarItem(.action(id: "new-note", title: "New Note…", symbol: "square.and.pencil"))]
+                    }
                 }
             }
             return item
@@ -188,8 +197,10 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
     }
     func outlineView(_ outlineView: NSOutlineView, isGroupItem item: Any) -> Bool { false }
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-        if case .info = (item as? SidebarItem)?.kind { return false }
-        return true
+        switch (item as? SidebarItem)?.kind {
+        case .info, .action: return false
+        default: return true
+        }
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
@@ -225,6 +236,7 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
             dim = !s.exists
         case .folder(let n): symbol = "folder"; title = n.name
         case .note(let n): title = n.name
+        case .action(_, let t, let sym): symbol = sym; title = t
         case .info(let t): symbol = "info.circle"; title = t; dim = true
         }
         cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -250,6 +262,7 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
         case .folder:
             if outline.isItemExpanded(item) { outline.collapseItem(item) } else { outline.expandItem(item) }
         case .note(let n): onOpenNote(n)
+        case .action(let id, _, _): onAction(id)
         case .info: break
         }
         select()
@@ -260,19 +273,33 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
         returnFocus()
     }
 
-    // MARK: right-click on a space
+    // MARK: right-click menus
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let row = outline.clickedRow
-        guard row >= 0, let item = outline.item(atRow: row) as? SidebarItem, case .space(let s) = item.kind else { return }
-        func add(_ title: String, _ action: @escaping (Space) -> Void) {
-            let m = ClosureItem(title: title, handler: { action(s) })
-            menu.addItem(m)
+        guard row >= 0, let item = outline.item(atRow: row) as? SidebarItem else { return }
+        switch item.kind {
+        case .space(let s):
+            func add(_ title: String, _ action: @escaping (Space) -> Void) {
+                menu.addItem(ClosureItem(title: title, handler: { [weak self] in action(s); self?.returnFocus() }))
+            }
+            add("Rename…", onRename)
+            if !s.isPrimary { add("Remove from Sidebar", onRemove) }
+            add("Show in Finder", onReveal)
+        case .folder(let n):
+            menu.addItem(ClosureItem(title: "New Note Here…", handler: { [weak self] in self?.onNewNoteInFolder(n); self?.returnFocus() }))
+            menu.addItem(ClosureItem(title: "Show in Finder", handler: { [weak self] in self?.onRevealNode(n); self?.returnFocus() }))
+        case .note(let n):
+            menu.addItem(ClosureItem(title: "Open Note", handler: { [weak self] in self?.onOpenNote(n); self?.returnFocus() }))
+            menu.addItem(.separator())
+            menu.addItem(ClosureItem(title: "Copy [[Wikilink]]", handler: { [weak self] in self?.onCopyWikilink(n); self?.returnFocus() }))
+            menu.addItem(ClosureItem(title: "Copy Relative Path", handler: { [weak self] in self?.onCopyRelPath(n); self?.returnFocus() }))
+            menu.addItem(.separator())
+            menu.addItem(ClosureItem(title: "Show in Finder", handler: { [weak self] in self?.onRevealNode(n); self?.returnFocus() }))
+        case .action, .info:
+            break
         }
-        add("Rename…", onRename)
-        if !s.isPrimary { add("Remove from Sidebar", onRemove) }
-        add("Show in Finder", onReveal)
     }
 }
 

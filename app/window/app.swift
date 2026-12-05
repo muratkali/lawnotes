@@ -62,7 +62,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         measureChrome()
         window?.makeFirstResponder(view)
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
-        tellAboutHistoryOnce()
         updates.start()
         if store.damaged {
             alert("Your list of spaces is damaged", "\(store.path) can't be read, so it is left alone and only your first space is shown. Fix or delete it to add spaces.")
@@ -119,9 +118,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func wireStrip(_ strip: TitleStrip) {
         strip.returnFocus = { [weak self] in self?.window?.makeFirstResponder(self?.view) }
         strip.onToggleSidebar = { [weak self] in self?.toggleSidebar(nil) }
+        strip.onNewTab = { [weak self] in self?.newNote(nil) }
         strip.onNewNote = { [weak self] in self?.newNote(nil) }
         strip.onSplit = { [weak self] in self?.splitSide(nil) }
-        strip.onTransparent = { [weak self] in self?.toggleTransparency(nil) }
         strip.onSelectTab = { [weak self] in self?.host?.selectTab($0) }
         strip.onCloseTab = { [weak self] in self?.host?.closeTab($0) }
         strip.onUpdate = { [weak self] in self?.updates.checkForUpdates(nil) }
@@ -182,6 +181,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         sidebar.onOpenNote = { [weak self] n in
             guard let self, let path = n.path else { return }
             self.host?.requestNote(path: path)
+        }
+        sidebar.onNewNoteInFolder = { [weak self] n in self?.newNoteInFolder(n) }
+        sidebar.onRevealNode = { n in
+            if let path = n.path { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+        }
+        sidebar.onCopyWikilink = { [weak self] n in self?.copyWikilink(n) }
+        sidebar.onCopyRelPath = { n in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(n.rel, forType: .string)
+        }
+        sidebar.onAction = { [weak self] id in
+            if id == "new-note" { self?.newNote(nil) }
         }
         sidebar.onAdd = { [weak self] in self?.addSpace(nil) }
         sidebar.onRename = { [weak self] in self?.renameSpace($0) }
@@ -349,6 +360,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc func nextTab(_ sender: Any?) { host?.showTab(1) }
     @objc func previousTab(_ sender: Any?) { host?.showTab(-1) }
 
+    private func newNoteInFolder(_ folder: TreeNode) {
+        guard let host, let space = shown ?? host.running, host.running?.name == space.name,
+              let raw = ask("New Note in “\(folder.name)”", "Enter a note name:", "") else { return }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains(".."), !name.hasPrefix("/"), !name.hasPrefix(".") else { return }
+        let ext = name.lowercased().hasSuffix(".md") || name.lowercased().hasSuffix(".txt") ? name : name + ".md"
+        let path = space.folder + "/" + folder.rel + "/" + ext
+        guard EditorHost.relative(path, in: space.folder) != nil else {
+            alert("Law Notes", "Could not use that note name.")
+            return
+        }
+        host.requestNote(path: path)
+    }
+
+    private func copyWikilink(_ node: TreeNode) {
+        var rel = node.rel
+        for ext in [".md", ".txt"] where rel.lowercased().hasSuffix(ext) {
+            rel = String(rel.dropLast(ext.count))
+            break
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("[[\(rel)]]", forType: .string)
+    }
+
+    @objc func versionHistory(_ sender: Any?) {
+        tellAboutHistoryOnce()
+        if let c = parseChord("ctrl+r") { view?.perform(c) }
+    }
+
     @objc func sendShortcut(_ sender: NSMenuItem) {
         guard let spec = sender.representedObject as? String, let chord = parseChord(spec) else { return }
         view?.perform(chord)
@@ -404,7 +444,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         chrome?.effect.isHidden = value >= 1
         chrome?.surround.setColour(rgb: surround, opacity: value)
         chrome?.strip.style(dark: dark)
-        chrome?.strip.setTransparent(on: transparency.enabled && !reduceTransparency, available: !reduceTransparency)
         cardHost.setBorder(rgb: hairlineColour(of: notesBackground))
         sidebar.setAppearance(dark: dark)
         window?.backgroundColor = value >= 1 ? NSColor(rgb: surround) : .clear
@@ -590,6 +629,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         edit.addItem(.separator())
         add(edit, "Find…", #selector(sendShortcut(_:)), "f", shortcut: "cmd+f")
         add(edit, "Find Next", #selector(sendShortcut(_:)), "g", shortcut: "cmd+g")
+
+        let notesMenu = submenu("Notes")
+        add(notesMenu, "Insert Template… (^T)", #selector(sendShortcut(_:)), "", [], shortcut: "ctrl+t")
+        add(notesMenu, "Case Index… (^B)", #selector(sendShortcut(_:)), "", [], shortcut: "ctrl+b")
+        add(notesMenu, "Outline… (^L)", #selector(sendShortcut(_:)), "", [], shortcut: "ctrl+l")
+        notesMenu.addItem(.separator())
+        add(notesMenu, "Check OSCOLA… (⌥K)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+k")
+        add(notesMenu, "Open To-dos… (⌥J)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+j")
+        add(notesMenu, "Revision Cards… (⌥C)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+c")
+        add(notesMenu, "Exam / Essay Mode… (⌥X)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+x")
+        notesMenu.addItem(.separator())
+        add(notesMenu, "Find and Replace… (⌥R)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+r")
+        add(notesMenu, "Abbreviations… (⌥A)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+a")
+        add(notesMenu, "Links & Backlinks… (⌥L)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+l")
+        add(notesMenu, "Version History… (^R)", #selector(versionHistory(_:)), "", [])
+        notesMenu.addItem(.separator())
+        add(notesMenu, "Export Word / PDF… (⌥E)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+e")
+        add(notesMenu, "Themes… (⌥T)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+t")
 
         let viewMenu = submenu("View")
         add(viewMenu, "Show or Hide Sidebar", #selector(toggleSidebar(_:)), "s", [.command, .control])

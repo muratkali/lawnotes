@@ -2995,6 +2995,24 @@ class App:
         if now - b.changed_at >= AUTOSAVE_AFTER or now - (b.dirty_since or now) >= AUTOSAVE_MAX:
             self.safe_save()
 
+    def open_draft(self):
+        """Open an in-memory untitled note (written to disk only once edited)."""
+        n = 1
+        while True:
+            name = "Untitled" if n == 1 else f"Untitled {n}"
+            path = note_path(name)
+            if not os.path.exists(path):
+                break
+            n += 1
+        self.buf = Buffer(path)
+        self.buf.lines = ["# Untitled", "", ""]
+        self.buf.cy, self.buf.cx = 2, 0
+        self.top = self.top_seg = 0
+        self.free_view = False
+        self.search = ""
+        self.recovery_path = None
+        self.say("Start typing · ^O opens notes · ^T inserts a template · ^G shows shortcuts", 8)
+
     def open_picker(self, pane=None):
         """The note list (inside a pane when given): open a note or make a new one."""
         notes = self.list_notes()
@@ -3691,6 +3709,7 @@ class App:
         """Filterable list, full screen or inside a pane (the other panes stay in view).
         build(query) -> [(label, value)]. Click an item or press Enter. Returns value or None.
         `enter` is the verb the footer gives for Enter (open, jump, export...); the guide must not repeat it."""
+        self._pick_quit = False
         query, sel, off, pressed_on = "", 0, 0, None
         while True:
             items = build(query)
@@ -3764,6 +3783,8 @@ class App:
                     pressed_on = None
                 continue
             if k in ("\x03", "\x11"):
+                if k == "\x11":
+                    self._pick_quit = True
                 return None
             done = on_key(k, items[sel][1] if items else None) if on_key else False
             if done == "close":
@@ -5571,8 +5592,11 @@ class App:
             if abbreviation_rejects():
                 self.say("Some of your abbreviations aren't used any more: Option+A shows which, and why", 10)
             if not path and not self.open_picker():
-                self.exit_reason = "note list closed before opening a note (Esc or ^Q)"
-                return
+                if REPORT_NOTE and not getattr(self, "_pick_quit", False):
+                    self.open_draft()
+                else:
+                    self.exit_reason = "note list closed before opening a note (Esc or ^Q)"
+                    return
             if time.time() >= self.msg_until:
                 self.say("Tip: ^G shows every shortcut")
             while True:

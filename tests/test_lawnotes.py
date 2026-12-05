@@ -4397,5 +4397,56 @@ class KeyTableTests(unittest.TestCase):
                          [["\x18"], ["\x03"], ["\x16"], ["="], ["*"], ["*", "*"]])
 
 
+class LaunchSafetyTests(unittest.TestCase):
+    def test_report_note_esc_on_empty_folder_opens_draft_instead_of_quitting(self):
+        notes_dir = os.path.join(tempfile.mkdtemp(dir=TMP), "empty-notes")
+        os.makedirs(notes_dir, exist_ok=True)
+        env = {"LAWNOTES_DIR": notes_dir, "LAWNOTES_REPORT_NOTE": "1"}
+        s = Session(env=env, size=(30, 80))
+        quit_ok = False
+        try:
+            screen = s.keys(b"\x1b", 0.6)
+            # Wait past LONE_ESC_QUIET so Esc resolves, then ensure editor stays alive on draft.
+            self.assertEqual(os.waitpid(s.pid, os.WNOHANG), (0, 0))
+            self.assertEqual(os.listdir(notes_dir), [])
+            # Typing dirties the draft and still keeps it in memory until saved or quit.
+            screen = s.keys(b"Hello Contract", 0.4)
+            self.assertEqual(os.listdir(notes_dir), [])
+            self.assertIn("Hello Contract", screen)
+            quit_ok = s.quit()
+            self.assertTrue(quit_ok)
+            # Quitting with edited content saves Untitled.md on disk.
+            self.assertEqual(os.listdir(notes_dir), ["Untitled.md"])
+            with open(os.path.join(notes_dir, "Untitled.md")) as fh:
+                self.assertIn("Hello Contract", fh.read())
+        finally:
+            if not quit_ok:
+                try:
+                    if os.waitpid(s.pid, os.WNOHANG)[0] == 0:
+                        os.kill(s.pid, 9)
+                        os.waitpid(s.pid, 0)
+                except ChildProcessError:
+                    pass
+
+    def test_report_note_ctrl_q_from_empty_picker_quits_cleanly(self):
+        notes_dir = os.path.join(tempfile.mkdtemp(dir=TMP), "empty-notes-quit")
+        os.makedirs(notes_dir, exist_ok=True)
+        env = {"LAWNOTES_DIR": notes_dir, "LAWNOTES_REPORT_NOTE": "1"}
+        s = Session(env=env, size=(30, 80))
+        quit_ok = False
+        try:
+            quit_ok = s.quit()
+            self.assertTrue(quit_ok)
+            self.assertEqual(os.listdir(notes_dir), [])
+        finally:
+            if not quit_ok:
+                try:
+                    if os.waitpid(s.pid, os.WNOHANG)[0] == 0:
+                        os.kill(s.pid, 9)
+                        os.waitpid(s.pid, 0)
+                except ChildProcessError:
+                    pass
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -209,10 +209,9 @@ final class TabsBar: NSView {
 @MainActor
 final class TitleStrip: NSView {
     private let sidebarButton = StripButton(symbols: ["sidebar.left"], fallback: "▌", tip: "Show or Hide Sidebar")
+    private let addTabButton = StripButton(symbols: ["plus"], fallback: "+", tip: "New Tab")
     private let newButton = StripButton(symbols: ["square.and.pencil"], fallback: "+", tip: "New Note")
     private let splitButton = StripButton(symbols: ["rectangle.split.2x1", "square.split.2x1"], fallback: "◫", tip: "Split Side by Side")
-    private let glassButton = StripButton(symbols: ["circle.lefthalf.filled", "circle.lefthalf.fill", "drop"], fallback: "◐", tip: "Transparent Window")
-    private let beta = NSTextField(labelWithString: "beta")
     let tabs = TabsBar(frame: .zero)
     let updatePill = UpdatePill()
 
@@ -220,9 +219,9 @@ final class TitleStrip: NSView {
     var leftInset: CGFloat = 78 { didSet { needsLayout = true } }
     var returnFocus: () -> Void = {}
     var onToggleSidebar: () -> Void = {}
+    var onNewTab: () -> Void = {}
     var onNewNote: () -> Void = {}
     var onSplit: () -> Void = {}
-    var onTransparent: () -> Void = {}
     var onSelectTab: (String) -> Void = { _ in }
     var onCloseTab: (String) -> Void = { _ in }
     var onUpdate: () -> Void = {}
@@ -230,17 +229,13 @@ final class TitleStrip: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        beta.font = .systemFont(ofSize: 10, weight: .medium)
-        beta.textColor = .tertiaryLabelColor
-        beta.toolTip = "Law Notes is in beta"
-        for (button, action) in [(sidebarButton, #selector(sidebarClicked)), (newButton, #selector(newClicked)),
-                                 (splitButton, #selector(splitClicked)), (glassButton, #selector(glassClicked))] {
+        for (button, action) in [(sidebarButton, #selector(sidebarClicked)), (addTabButton, #selector(addTabClicked)),
+                                 (newButton, #selector(newClicked)), (splitButton, #selector(splitClicked))] {
             button.target = self
             button.action = action
             addSubview(button)
         }
         addSubview(tabs)
-        addSubview(beta)
         addSubview(updatePill)
         updatePill.target = self
         updatePill.action = #selector(updateClicked)
@@ -263,12 +258,6 @@ final class TitleStrip: NSView {
         tabs.style(dark: dark)
     }
 
-    func setTransparent(on: Bool, available: Bool) {
-        glassButton.setOn(on)
-        glassButton.isEnabled = available
-        glassButton.toolTip = on ? "Transparent Window: on" : "Transparent Window"
-    }
-
     override func layout() {
         super.layout()
         let h = bounds.height, w = bounds.width
@@ -279,13 +268,10 @@ final class TitleStrip: NSView {
         centred(sidebarButton, x: x, width: 28, height: 24)
         x += 28 + 8
         var right = w - 10
-        for b in [glassButton, splitButton, newButton] {
+        for b in [splitButton, newButton] {
             right -= 28
             centred(b, x: right, width: 28, height: 24)
         }
-        beta.sizeToFit()
-        right -= 8 + beta.frame.width
-        centred(beta, x: right, width: beta.frame.width, height: beta.frame.height)
         right -= 10
         if !updatePill.isHidden {
             let pillWidth = updatePill.intrinsicContentSize.width
@@ -293,9 +279,12 @@ final class TitleStrip: NSView {
             centred(updatePill, x: right, width: pillWidth, height: 20)
             right -= 10
         }
-        let room = max(0, right - x)
+        let addWidth: CGFloat = 24
+        let room = max(0, right - x - addWidth - 4)
         let width = min(room, TabsBar.desiredWidth(count: tabCount))
         centred(tabs, x: x, width: width, height: min(h - 6, 26))
+        let addX = tabs.isHidden ? x : x + width + 4
+        centred(addTabButton, x: addX, width: addWidth, height: 24)
     }
 
     // Empty parts of the strip move the window, and a double-click does what the system's title bar does.
@@ -314,9 +303,9 @@ final class TitleStrip: NSView {
     }
 
     @objc private func sidebarClicked() { onToggleSidebar(); returnFocus() }
+    @objc private func addTabClicked() { onNewTab(); returnFocus() }
     @objc private func newClicked() { onNewNote(); returnFocus() }
     @objc private func splitClicked() { onSplit(); returnFocus() }
-    @objc private func glassClicked() { onTransparent(); returnFocus() }
     @objc private func updateClicked() { onUpdate(); returnFocus() }
 
     func setUpdate(version: String?) {
