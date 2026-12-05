@@ -4448,5 +4448,40 @@ class LaunchSafetyTests(unittest.TestCase):
                     pass
 
 
+class CommandPaletteTests(unittest.TestCase):
+    def test_palette_match_score_ranks_prefix_over_subsequence(self):
+        s_prefix = lawnotes.palette_match_score("os", "OSCOLA check", "Study", "Option+K")
+        s_sub = lawnotes.palette_match_score("os", "Close pane", "Panes", "Option+W")
+        self.assertIsNotNone(s_prefix)
+        self.assertIsNotNone(s_sub)
+        self.assertGreater(s_prefix, s_sub)
+        self.assertIsNone(lawnotes.palette_match_score("zzz", "OSCOLA check", "Study", "Option+K"))
+
+    def test_option_p_opens_palette_filters_and_runs_oscola_check(self):
+        notes_dir = os.path.join(tempfile.mkdtemp(dir=TMP), "palette-notes")
+        os.makedirs(notes_dir, exist_ok=True)
+        note = os.path.join(notes_dir, "Tort.md")
+        with open(note, "w") as fh:
+            fh.write("Donoghue v. Stevenson [1932] AC 562\n")
+        s = Session(note, env={"LAWNOTES_DIR": notes_dir}, size=(35, 90))
+        quit_ok = False
+        try:
+            screen = s.keys(b"\x1bp", 0.6)
+            self.assertIn("Command palette", screen)
+            screen = s.keys(b"oscola\r", 0.6)
+            self.assertIn("Use v, not v.", screen)
+            s.keys(b"\x1b", 0.5)
+            quit_ok = s.quit()
+            self.assertTrue(quit_ok)
+        finally:
+            if not quit_ok:
+                try:
+                    if os.waitpid(s.pid, os.WNOHANG)[0] == 0:
+                        os.kill(s.pid, 9)
+                        os.waitpid(s.pid, 0)
+                except ChildProcessError:
+                    pass
+
+
 if __name__ == "__main__":
     unittest.main()

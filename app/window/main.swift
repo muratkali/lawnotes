@@ -226,12 +226,13 @@ case "--keys": keys()
 case "--run": await runHeadless(arguments: Array(arguments.dropFirst()))
 case "--appearance": appearanceCommand()
 case "--tabs": tabsCommand()
+case "--palette": paletteCommand()
 case "--devtools": devtoolsCommand()
 case "--update-config": updateConfigCommand()
 case "--spaces": spacesCommand(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "--spaces-run": await spacesRun(bridge: requireBridge(), arguments: Array(arguments.dropFirst()))
 case "-h", "--help":
-    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]|--editor [note]\n       window --tabs\n       window --appearance\n       window --devtools\n       window --update-config\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|running\n       window --repo DIR --spaces-run COLS ROWS")
+    print("usage: window --repo DIR [--python PY] [note]\n       window --render COLS ROWS [--attrs] [--chunk N] [--splits STEP]\n       window --keys\n       window --run COLS ROWS <program> [args...]|--editor [note]\n       window --tabs\n       window --palette\n       window --appearance\n       window --devtools\n       window --update-config\n       window --repo DIR --spaces list|primary|check|set-primary|add|rename|remove|select|move|last|tree|running\n       window --repo DIR --spaces-run COLS ROWS")
 default:
     let bridge = requireBridge()
     ProcessInfo.processInfo.processName = "Law Notes"

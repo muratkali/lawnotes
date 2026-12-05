@@ -2484,6 +2484,7 @@ HINTS = [("^G", "Help"), ("^S", "Save"), ("^O", "Open"), ("^P", "Search all"), (
 HELP = [
     ("", "Law Notes is in beta: it's tested and your notes are plain Markdown files, but expect rough edges. If it ever closes unexpectedly, the reason is in iCloud Drive → Law Notes Logs."),
     ("#", "Notes and folders"),
+    ("Option+P", "Command palette: search and run any command, menu action or study tool."),
     ("^O", "Open a note. Type to filter the list; click a note or press Enter to open it."),
     ("^N", "New note. Use Folder/Name to file it in a folder, e.g. Contract/Offer — the folder is created for you."),
     ("[[", "Link to another note: type [[ and pick the note (Enter writes [[Folder/Name]]). [[Folder/Name#Heading]] goes to a heading; [[Folder/Name|other words]] shows other words when exported. A bare [[Name]] works when only one note has that name. Links to notes that don't exist yet are dimmed."),
@@ -2623,9 +2624,40 @@ COMMANDS = [
     Command(("\x17",), "fix_spelling"),
     Command(("\x14",), "insert_template"),
     Command(("\x0c",), "outline"),
+    Command(("palette",), "command_palette", "Command palette…", "Option+P"),
 ]
 COMMAND_BY_KEY = {key: c for c in COMMANDS for key in c.keys}
 CALLS = {key: c for key, c in COMMAND_BY_KEY.items() if c.method}  # the keys _handle just calls a method for
+
+
+def palette_match_score(query, title, category="", shortcut=""):
+    """Score a command palette entry against query (higher is better), or None if no match."""
+    q = " ".join(query.lower().split())
+    if not q:
+        return (0, 0, title.lower())
+    t = title.lower()
+    hay = f"{t} {category.lower()} {shortcut.lower()}"
+    words = q.split()
+    if all(w in hay for w in words):
+        if t.startswith(q):
+            tier = 4
+        elif t.startswith(words[0]):
+            tier = 3
+        elif q in t:
+            tier = 2
+        else:
+            tier = 1
+        return (tier, -len(t), t)
+    if len(words) == 1:
+        pos, gaps = 0, 0
+        for ch in q:
+            idx = t.find(ch, pos)
+            if idx < 0:
+                return None
+            gaps += idx - pos
+            pos = idx + 1
+        return (0, -gaps - len(t), t)
+    return None
 
 
 def command_item(key, label=None):
@@ -3630,7 +3662,7 @@ class App:
             first = self.get_key()
             if first in ("\r", "\n"):
                 return ("key", "shift-enter")  # Option+Enter on terminals using Option as Meta
-            if first in ("b", "f", "e", "d", "D", "w", "o", "h", "t", "c", "r", "l", "a", "j", "k", "x", "\x7f", "\x08"):
+            if first in ("b", "f", "e", "d", "D", "w", "o", "h", "t", "c", "r", "l", "a", "j", "k", "x", "p", "\x7f", "\x08"):
                 return ("alt", first)
             if isinstance(first, int):  # Esc + an arrow curses already decoded: Option+arrow
                 return ("key", OPTION_ARROWS.get(first))
@@ -4773,6 +4805,55 @@ class App:
         if target:
             self.buf.cy, self.buf.cx = target
 
+    def command_palette(self):
+        actions = [
+            ("Open note…", "Notes", "^O", "\x0f"),
+            ("New note…", "Notes", "^N", "\x0e"),
+            ("Save note", "Notes", "^S", "\x13"),
+            ("Search all notes…", "Search", "^P", "\x10"),
+            ("Case index…", "Search", "^B", "\x02"),
+            ("Outline (headings & cases)…", "Search", "^L", "\x0c"),
+            ("Find in note…", "Search", "^F", "\x06"),
+            ("Find and replace…", "Search", "Option+R", "replace"),
+            ("Check OSCOLA…", "Study", "Option+K", "oscola"),
+            ("Open to-dos…", "Study", "Option+J", "todos"),
+            ("Revision cards…", "Study", "Option+C", "cards"),
+            ("Exam / essay timer…", "Study", "Option+X", "exam"),
+            ("Insert template…", "Writing", "^T", "\x14"),
+            ("Notes linking here…", "Writing", "Option+L", "links"),
+            ("Abbreviations…", "Writing", "Option+A", "abbreviations"),
+            ("Spelling & dictionary", "Writing", "^W", "\x17"),
+            ("Highlight word or selection", "Writing", "Option+H", "highlight"),
+            ("Version history…", "Notes", "^R", "\x12"),
+            ("Export Word / PDF…", "Notes", "Option+E", "export"),
+            ("Themes…", "View", "Option+T", "themes"),
+            ("Split side by side", "Panes", "Option+D", "split-right"),
+            ("Split top and bottom", "Panes", "Option+Shift+D", "split-down"),
+            ("Next pane", "Panes", "Option+O", "next-pane"),
+            ("Close pane", "Panes", "Option+W", "close-pane"),
+            ("Help & shortcuts", "Help", "^G", "\x07"),
+            ("Save and quit", "Notes", "^Q", "\x11"),
+        ]
+
+        def build(query):
+            ranked = []
+            for idx, (title, category, shortcut, action_key) in enumerate(actions):
+                score = palette_match_score(query, title, category, shortcut)
+                if score is None:
+                    continue
+                label = f"{category}: {title}" + (f"  [{shortcut}]" if shortcut else "")
+                ranked.append((score if query.strip() else (0, -idx, ""), label, action_key))
+            if query.strip():
+                ranked.sort(key=lambda item: item[0], reverse=True)
+            return [(label, action_key) for _, label, action_key in ranked]
+
+        choice = self.pick("Command palette", build, "No matching commands.", enter="run")
+        if choice is not None:
+            if choice == "\x11":
+                self.queued.append("\x11")
+            else:
+                self._handle(choice)
+
     def insert_template(self):
         choice = self.pick("Insert template", lambda q: [
             (name, lines) for name, lines in TEMPLATES if q.lower() in name.lower()], enter="insert")
@@ -5392,7 +5473,7 @@ class App:
                 return {"b": "word-left", "f": "word-right", "e": "export", "d": "split-right",
                         "D": "split-down", "w": "close-pane", "o": "next-pane", "h": "highlight", "t": "themes",
                         "c": "cards", "r": "replace", "l": "links", "a": "abbreviations", "j": "todos",
-                        "k": "oscola", "x": "exam",
+                        "k": "oscola", "x": "exam", "p": "palette",
                         "\x7f": "delete-word-left", "\x08": "delete-word-left"}[r[1]]
             return r[1]  # a curses key, a name, or None for keys we don't use
         if key == curses.KEY_MOUSE:

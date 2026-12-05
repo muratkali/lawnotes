@@ -1233,5 +1233,22 @@ class CompileTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr[-3000:])
             self.assertEqual(r.stderr.strip(), "", f"warnings {extra}:\n" + r.stderr[-3000:])
 
+
+class PaletteTests(unittest.TestCase):
+    """`window --palette`: pure fuzzy ranking and recency order, headless."""
+
+    @staticmethod
+    def ask(*lines):
+        r = subprocess.run([EXE, "--palette"], input="\n".join(lines).encode(), capture_output=True, timeout=30)
+        assert r.returncode == 0, r.stderr.decode()
+        return [json.loads(line) for line in r.stdout.decode().strip().splitlines() if line.strip()]
+
+    def test_fuzzy_prefix_subsequence_and_recency(self):
+        out = self.ask("query:osc", "query:spsb", "recent:themes,oscola", "query:")
+        self.assertEqual(out[0][0], "oscola")
+        self.assertIn("split-right", out[1])
+        self.assertEqual(out[2][:2], ["themes", "oscola"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var onGridResize: (Int, Int) -> Void = { _, _ in }
     /// Control+Tab and Control+Shift+Tab: show the next or previous note tab (+1 or -1).
     var onTabStep: (Int) -> Void = { _ in }
+    /// Cmd+Shift+P: open or toggle the native command palette.
+    var onCommandPalette: () -> Void = {}
     /// The notes background colour, told whenever it changes (a new theme), so the sidebar can match it.
     var onBackground: (UInt32) -> Void = { _ in }
     private var reportedBackground: UInt32?
@@ -317,7 +319,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        tabStep(event) || super.performKeyEquivalent(with: event)
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "p" {
+            onCommandPalette()
+            return true
+        }
+        return tabStep(event) || super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {

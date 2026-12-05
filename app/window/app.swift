@@ -25,6 +25,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var notesBackground = Palette.defaultBackground
     private var transparency = Transparency()
     private var fullScreen = false
+    private let palette = CommandPaletteController()
     private lazy var updates = UpdateController(environment: environment)
 
     init(bridge: PythonBridge, startArguments: [String]) {
@@ -151,6 +152,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func wire(_ host: EditorHost, _ view: TerminalView) {
         view.onBytes = { [weak host] in host?.session?.send($0) }
         view.onTabStep = { [weak host] in host?.showTab($0) }
+        view.onCommandPalette = { [weak self] in self?.openCommandPalette(nil) }
         view.onGridResize = { [weak host] cols, rows in host?.session?.resize(cols: cols, rows: rows) }
         view.onBackground = { [weak self] rgb in
             self?.notesBackground = rgb
@@ -393,6 +395,75 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         guard let spec = sender.representedObject as? String, let chord = parseChord(spec) else { return }
         view?.perform(chord)
     }
+
+    @objc func openCommandPalette(_ sender: Any?) {
+        guard let window else { return }
+        palette.toggle(in: window, returnFocusTo: view, entries: buildPaletteEntries())
+    }
+
+    private func sendEditor(_ spec: String) {
+        guard let chord = parseChord(spec) else { return }
+        view?.perform(chord)
+    }
+
+    private func buildPaletteEntries() -> [CommandPaletteController.Entry] {
+        var entries: [CommandPaletteController.Entry] = [
+            .init(action: PaletteAction(id: "new-note", title: "New Note…", category: "Notes", shortcut: "⌘N", symbol: "doc.badge.plus")) { [weak self] in self?.newNote(nil) },
+            .init(action: PaletteAction(id: "open-note", title: "Open Note…", category: "Notes", shortcut: "⌘O", symbol: "doc.text")) { [weak self] in self?.sendEditor("cmd+o") },
+            .init(action: PaletteAction(id: "save-note", title: "Save Note", category: "Notes", shortcut: "⌘S", symbol: "checkmark.circle")) { [weak self] in self?.sendEditor("cmd+s") },
+            .init(action: PaletteAction(id: "search-all", title: "Search All Notes…", category: "Search", shortcut: "^P", symbol: "magnifyingglass")) { [weak self] in self?.sendEditor("ctrl+p") },
+            .init(action: PaletteAction(id: "case-index", title: "Case Index…", category: "Search", shortcut: "^B", symbol: "book")) { [weak self] in self?.sendEditor("ctrl+b") },
+            .init(action: PaletteAction(id: "outline", title: "Outline (Headings & Cases)…", category: "Search", shortcut: "^L", symbol: "list.bullet.indent")) { [weak self] in self?.sendEditor("ctrl+l") },
+            .init(action: PaletteAction(id: "find", title: "Find in Note…", category: "Search", shortcut: "⌘F", symbol: "magnifyingglass")) { [weak self] in self?.sendEditor("cmd+f") },
+            .init(action: PaletteAction(id: "replace", title: "Find and Replace…", category: "Search", shortcut: "⌥R", symbol: "arrow.2.squarepath")) { [weak self] in self?.sendEditor("opt+r") },
+            .init(action: PaletteAction(id: "oscola", title: "Check OSCOLA…", category: "Study", shortcut: "⌥K", keywords: "citation slips", symbol: "checkmark.circle")) { [weak self] in self?.sendEditor("opt+k") },
+            .init(action: PaletteAction(id: "todos", title: "Open To-dos…", category: "Study", shortcut: "⌥J", symbol: "checklist")) { [weak self] in self?.sendEditor("opt+j") },
+            .init(action: PaletteAction(id: "cards", title: "Revision Cards…", category: "Study", shortcut: "⌥C", keywords: "flashcards active recall", symbol: "rectangle.stack")) { [weak self] in self?.sendEditor("opt+c") },
+            .init(action: PaletteAction(id: "exam", title: "Exam / Essay Mode…", category: "Study", shortcut: "⌥X", keywords: "timer word limit", symbol: "clock")) { [weak self] in self?.sendEditor("opt+x") },
+            .init(action: PaletteAction(id: "template", title: "Insert Template…", category: "Writing", shortcut: "^T", keywords: "irac brief statute", symbol: "doc.richtext")) { [weak self] in self?.sendEditor("ctrl+t") },
+            .init(action: PaletteAction(id: "links", title: "Links & Backlinks…", category: "Writing", shortcut: "⌥L", symbol: "link")) { [weak self] in self?.sendEditor("opt+l") },
+            .init(action: PaletteAction(id: "abbreviations", title: "Abbreviations…", category: "Writing", shortcut: "⌥A", symbol: "textformat.abc")) { [weak self] in self?.sendEditor("opt+a") },
+            .init(action: PaletteAction(id: "spelling", title: "Spelling & Dictionary", category: "Writing", shortcut: "^W", symbol: "textformat.abc")) { [weak self] in self?.sendEditor("ctrl+w") },
+            .init(action: PaletteAction(id: "highlight", title: "Highlight Word or Selection", category: "Writing", shortcut: "⌥H", symbol: "highlighter")) { [weak self] in self?.sendEditor("opt+h") },
+            .init(action: PaletteAction(id: "history", title: "Version History…", category: "Notes", shortcut: "^R", keywords: "git snapshots", symbol: "arrow.counterclockwise")) { [weak self] in self?.versionHistory(nil) },
+            .init(action: PaletteAction(id: "export", title: "Export Word / PDF…", category: "Notes", shortcut: "⌥E", symbol: "square.and.arrow.up")) { [weak self] in self?.sendEditor("opt+e") },
+            .init(action: PaletteAction(id: "themes", title: "Themes…", category: "View", shortcut: "⌥T", symbol: "paintpalette")) { [weak self] in self?.sendEditor("opt+t") },
+            .init(action: PaletteAction(id: "split-right", title: "Split Side by Side", category: "Panes", shortcut: "⌥D", symbol: "rectangle.split.2x1")) { [weak self] in self?.sendEditor("opt+d") },
+            .init(action: PaletteAction(id: "split-down", title: "Split Top and Bottom", category: "Panes", shortcut: "⌥⇧D", symbol: "rectangle.split.1x2")) { [weak self] in self?.sendEditor("shift+opt+d") },
+            .init(action: PaletteAction(id: "next-pane", title: "Next Pane", category: "Panes", shortcut: "⌥O", symbol: "arrow.right.square")) { [weak self] in self?.sendEditor("opt+o") },
+            .init(action: PaletteAction(id: "close-pane", title: "Close Pane", category: "Panes", shortcut: "⌘W", symbol: "xmark")) { [weak self] in self?.sendEditor("cmd+w") },
+            .init(action: PaletteAction(id: "toggle-sidebar", title: "Toggle Sidebar", category: "View", shortcut: "⌃⌘S", symbol: "sidebar.leading")) { [weak self] in self?.toggleSidebar(nil) },
+            .init(action: PaletteAction(id: "add-space", title: "Add Folder Space…", category: "Spaces", shortcut: "", symbol: "plus.rectangle.on.folder")) { [weak self] in self?.addSpace(nil) },
+            .init(action: PaletteAction(id: "reveal-folder", title: "Open Notes Folder in Finder", category: "Spaces", shortcut: "", symbol: "folder")) { [weak self] in
+                if let folder = self?.shown?.folder ?? self?.host?.running?.folder {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: folder))
+                }
+            },
+            .init(action: PaletteAction(id: "bigger", title: "Bigger Text", category: "View", shortcut: "⌘+", symbol: "plus")) { [weak self] in self?.bigger(nil) },
+            .init(action: PaletteAction(id: "smaller", title: "Smaller Text", category: "View", shortcut: "⌘-", symbol: "minus")) { [weak self] in self?.smaller(nil) },
+            .init(action: PaletteAction(id: "actual-size", title: "Actual Size", category: "View", shortcut: "⌘0", symbol: "textformat.size")) { [weak self] in self?.actualSize(nil) },
+            .init(action: PaletteAction(id: "help", title: "Shortcuts & Help", category: "Help", shortcut: "^G", symbol: "questionmark.circle")) { [weak self] in self?.sendEditor("ctrl+g") },
+        ]
+        if let nodes = listing?.children {
+            var stack = nodes
+            var seen = 0
+            while !stack.isEmpty && seen < 100 {
+                let node = stack.removeFirst()
+                if node.kind == "note", let path = node.path {
+                    seen += 1
+                    entries.append(.init(
+                        action: PaletteAction(id: "note:\(path)", title: node.name, category: "Open Note", shortcut: "", keywords: node.rel, symbol: "doc.text"),
+                        handler: { [weak self] in
+                            self?.host?.requestNote(path: path)
+                        }
+                    ))
+                } else if let children = node.children, !children.isEmpty {
+                    stack.insert(contentsOf: children, at: 0)
+                }
+            }
+        }
+        return entries
+    }
     @objc func quitEditor(_ sender: Any?) {
         guard let view, host?.state == .running else { NSApp.terminate(nil); return }
         view.perform(Chord(key: .char("q"), mods: .command))
@@ -631,6 +702,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         add(edit, "Find Next", #selector(sendShortcut(_:)), "g", shortcut: "cmd+g")
 
         let notesMenu = submenu("Notes")
+        add(notesMenu, "Command Palette…", #selector(openCommandPalette(_:)), "k")
+        notesMenu.addItem(.separator())
         add(notesMenu, "Insert Template… (^T)", #selector(sendShortcut(_:)), "", [], shortcut: "ctrl+t")
         add(notesMenu, "Case Index… (^B)", #selector(sendShortcut(_:)), "", [], shortcut: "ctrl+b")
         add(notesMenu, "Outline… (^L)", #selector(sendShortcut(_:)), "", [], shortcut: "ctrl+l")
