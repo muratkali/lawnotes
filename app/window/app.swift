@@ -17,6 +17,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var listing: Listing?
     private var shown: Space?                      // the space whose notes the sidebar lists
     private var editorExited = false
+    private var awaitingTerminateReply = false
     private var escalation: DispatchWorkItem?
     private var refresh: Task<Void, Never>?
     private var lastRefresh = Date.distantPast
@@ -123,7 +124,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         strip.onTransparent = { [weak self] in self?.toggleTransparency(nil) }
         strip.onSelectTab = { [weak self] in self?.host?.selectTab($0) }
         strip.onCloseTab = { [weak self] in self?.host?.closeTab($0) }
-        strip.onUpdate = { [weak self] in self?.updates.download(nil) }
+        strip.onUpdate = { [weak self] in self?.updates.checkForUpdates(nil) }
         strip.updatePill.menuProvider = { [weak self] in self?.updates.pillMenu() }
         updates.onChange = { [weak strip] in strip?.setUpdate(version: $0) }
     }
@@ -437,20 +438,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     // MARK: closing
 
+    private func finishTermination() {
+        if awaitingTerminateReply {
+            awaitingTerminateReply = false
+            NSApp.reply(toApplicationShouldTerminate: true)
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
+
     private func editorLeft() {
         editorExited = true
         escalation?.cancel()
         window?.delegate = nil
         window?.close()
-        NSApp.terminate(nil)
+        finishTermination()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if editorExited || host == nil || host?.state == .idle { return .terminateNow }
+        awaitingTerminateReply = true
         hangUpEditor()
-        return .terminateCancel
+        return .terminateLater
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -467,7 +478,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             MainActor.assumeIsolated {   // the editor did not leave within 15 seconds
                 self?.host?.kill()
                 self?.editorExited = true
-                NSApp.terminate(nil)
+                self?.finishTermination()
             }
         }
         escalation = work

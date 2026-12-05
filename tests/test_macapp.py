@@ -7,6 +7,7 @@ uv Python they copy from. Nothing here opens a window: every call to the app's e
 Run: python3 -m unittest discover -s tests -v
 Uses only temporary folders; never touches your notes, history, install or ~/Applications.
 """
+import base64
 import hashlib
 import json
 import os
@@ -31,6 +32,9 @@ lawnotes = base.lawnotes
 ROOT = base.ROOT
 # the test world has a temporary HOME; the Python to copy from is in the real one (it is only read)
 UV_PYTHON = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local/share/uv/python/cpython-3.12.13-macos-aarch64-none")
+SPARKLE_DIR = os.environ.get("SPARKLE_FROM") or os.path.join(
+    pwd.getpwuid(os.getuid()).pw_dir, ".local/share/lawnotes-build/sparkle-2.10.1"
+)
 SWIFTC = "/usr/bin/swiftc"
 BUILD_SCRIPT = os.path.join(ROOT, "mac", "build.sh")
 BUILT = {}   # app: path of the built "Law Notes.app", seconds: how long the build took, outdir
@@ -175,6 +179,8 @@ def can_build():
             return tool + " is missing"
     if not os.path.exists(os.path.join(UV_PYTHON, "bin", "python3.12")):
         return "the uv Python is missing"
+    if not os.path.isdir(os.path.join(SPARKLE_DIR, "Sparkle.framework")):
+        return "Sparkle.framework is missing (run mac/fetch-sparkle.sh)"
     return None
 
 
@@ -195,8 +201,9 @@ def build_once():
             raise unittest.SkipTest(why)
         outdir = tempfile.mkdtemp(prefix="macapp-build-", dir=base.TMP)
         started = time.time()
-        r = subprocess.run([BUILD_SCRIPT, outdir, "--python-from", UV_PYTHON], capture_output=True, text=True,
-                           timeout=900, env={"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "TMPDIR": base.TMP})
+        r = subprocess.run([BUILD_SCRIPT, outdir, "--python-from", UV_PYTHON, "--sparkle-from", SPARKLE_DIR],
+                           capture_output=True, text=True, timeout=900,
+                           env={"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "TMPDIR": base.TMP})
         if r.returncode != 0:
             raise AssertionError("mac/build.sh failed:\n" + r.stdout + r.stderr)
         BUILT.update(app=os.path.join(outdir, "Law Notes.app"), seconds=time.time() - started, outdir=outdir)
@@ -311,6 +318,11 @@ class BundleLayoutTests(AppCase):
         self.assertTrue(info["NSHighResolutionCapable"])
         self.assertEqual(info["LSApplicationCategoryType"], "public.app-category.education")
         self.assertEqual(info["CFBundleExecutable"], "Law Notes")
+        self.assertEqual(info["SUFeedURL"], "https://raw.githubusercontent.com/muratkali/lawnotes/main/mac/appcast.xml")
+        self.assertEqual(info["SUScheduledCheckInterval"], 86400)
+        self.assertIs(info["SUEnableAutomaticChecks"], True)
+        self.assertIs(info["SUAllowsAutomaticUpdates"], False)
+        self.assertTrue(os.path.isdir(os.path.join(self.app, "Contents", "Frameworks", "Sparkle.framework")))
         self.assertTrue(os.access(self.exe, os.X_OK))
         self.assertTrue(os.path.isfile(os.path.join(self.app, "Contents", "Resources", info["CFBundleIconFile"] + ".icns")))
         # a real Mach-O, not a launcher script
@@ -347,12 +359,15 @@ class BundleLayoutTests(AppCase):
         licences = os.path.join(self.app, "Contents", "Resources", "licences")
         with open(os.path.join(licences, "Python-LICENSE.txt")) as f:
             self.assertIn("PYTHON SOFTWARE FOUNDATION LICENSE", f.read())
+        if os.path.isfile(os.path.join(SPARKLE_DIR, "LICENSE")):
+            self.assertTrue(os.path.isfile(os.path.join(licences, "Sparkle-LICENSE.txt")))
         self.assertTrue(os.path.exists(os.path.join(licences, "README.txt")))
 
     def test_every_mach_o_is_arm64_signed_with_the_runtime_flag_and_only_python_has_an_entitlement(self):
         files = mach_o_files(self.app)
         names = {os.path.basename(f) for f in files}
-        for expected in ("Law Notes", "python3.12", "libpython3.12.dylib", "spell-helper", "html2pdf"):
+        for expected in ("Law Notes", "python3.12", "libpython3.12.dylib", "spell-helper", "html2pdf",
+                         "Sparkle", "Autoupdate", "Updater", "Downloader", "Installer"):
             self.assertIn(expected, names)
         for path in files:
             rel = os.path.relpath(path, self.app)
@@ -362,13 +377,16 @@ class BundleLayoutTests(AppCase):
             self.assertIn("runtime", info.stderr, rel)
             self.assertIn("Signature=adhoc", info.stderr, rel)
             has = "disable-library-validation" in info.stdout
-            self.assertEqual(has, os.path.basename(path) == "python3.12", rel + " entitlements: " + info.stdout)
+            self.assertEqual(has, os.path.basename(path) in ("python3.12", "Law Notes"),
+                             rel + " entitlements: " + info.stdout)
             self.assertNotIn("allow-", info.stdout, rel)
             # nothing may point back into the folder it was built from, or into anyone's home
             deps = subprocess.run(["/usr/bin/otool", "-L", path], capture_output=True, text=True).stdout.splitlines()[1:]
-            for line in deps:
-                dep = line.split()[0]
+            dep_paths = [line.split()[0] for line in deps]
+            for dep in dep_paths:
                 self.assertTrue(dep.startswith(("/usr/lib/", "/System/", "@rpath/", "@executable_path/")), rel + ": " + dep)
+            if os.path.basename(path) == "Law Notes":
+                self.assertIn("@rpath/Sparkle.framework/Versions/B/Sparkle", dep_paths)
 
     def test_the_bundle_verifies(self):
         r = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", "--verbose=2", self.app],
@@ -383,17 +401,25 @@ class BundleLayoutTests(AppCase):
         alias = os.path.join(self.tmp, "alias")
         os.symlink(ROOT, alias)
         for out in (inside, os.path.join(alias, "deeper", "still"), os.path.join(ROOT, "tests")):
-            r = subprocess.run([BUILD_SCRIPT, out, "--python-from", UV_PYTHON], capture_output=True, text=True)
+            r = subprocess.run([BUILD_SCRIPT, out, "--python-from", UV_PYTHON, "--sparkle-from", SPARKLE_DIR],
+                               capture_output=True, text=True)
             self.assertEqual(r.returncode, 1, out)
             self.assertIn("inside the repository", r.stderr)
         self.assertFalse(os.path.exists(inside))
         self.assertFalse(os.path.exists(os.path.join(ROOT, "deeper")))
 
     def test_the_build_refuses_a_missing_python(self):
-        r = subprocess.run([BUILD_SCRIPT, os.path.join(self.tmp, "o"), "--python-from", self.tmp], capture_output=True,
-                           text=True)
+        r = subprocess.run([BUILD_SCRIPT, os.path.join(self.tmp, "o"), "--python-from", self.tmp,
+                            "--sparkle-from", SPARKLE_DIR], capture_output=True, text=True)
         self.assertEqual(r.returncode, 1)
         self.assertIn("no CPython 3.12", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "o", "Law Notes.app")))
+
+    def test_the_build_refuses_a_missing_sparkle(self):
+        r = subprocess.run([BUILD_SCRIPT, os.path.join(self.tmp, "o"), "--python-from", UV_PYTHON,
+                            "--sparkle-from", self.tmp], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no Sparkle.framework", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "o", "Law Notes.app")))
 
     def test_building_over_an_older_build_replaces_it_and_leaves_only_the_app(self):
@@ -401,13 +427,59 @@ class BundleLayoutTests(AppCase):
         os.makedirs(os.path.join(out, "Law Notes.app", "Contents"))
         with open(os.path.join(out, "Law Notes.app", "Contents", "stale"), "w") as f:
             f.write("an older build")
-        r = subprocess.run([BUILD_SCRIPT, out, "--python-from", UV_PYTHON], capture_output=True, text=True,
+        r = subprocess.run([BUILD_SCRIPT, out, "--python-from", UV_PYTHON, "--sparkle-from", SPARKLE_DIR],
+                           capture_output=True, text=True,
                            env={"PATH": "/usr/bin:/bin", "HOME": self.home, "TMPDIR": base.TMP})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(os.listdir(out), ["Law Notes.app"])
         self.assertFalse(os.path.exists(os.path.join(out, "Law Notes.app", "Contents", "stale")))
         self.assertEqual(subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep",
                                          os.path.join(out, "Law Notes.app")]).returncode, 0)
+
+    def test_update_config_reports_sparkle_state_and_honours_public_key_and_env(self):
+        has_repo_key = os.path.isfile(os.path.join(ROOT, "mac", "sparkle_ed25519.pub"))
+        r = self.run_exe("--update-config")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = json.loads(r.stdout)
+        self.assertEqual(cfg, {
+            "sparkleLinked": True,
+            "bundled": True,
+            "feedURL": "https://raw.githubusercontent.com/muratkali/lawnotes/main/mac/appcast.xml",
+            "hasPublicKey": has_repo_key,
+            "environmentOff": False,
+            "canStart": has_repo_key,
+        })
+        off = self.run_exe("--update-config", env=self.env(LAWNOTES_NO_UPDATE="1"))
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(json.loads(off.stdout)["environmentOff"], True)
+        self.assertEqual(json.loads(off.stdout)["canStart"], False)
+
+        key = base64.b64encode(b"\x11" * 32).decode("ascii")
+        keyed_out = os.path.join(self.tmp, "keyed")
+        build = subprocess.run(
+            [BUILD_SCRIPT, keyed_out, "--python-from", UV_PYTHON, "--sparkle-from", SPARKLE_DIR],
+            capture_output=True, text=True, timeout=900,
+            env={"PATH": "/usr/bin:/bin", "HOME": self.home, "TMPDIR": base.TMP, "SPARKLE_PUBLIC_KEY": key},
+        )
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        keyed_app = os.path.join(keyed_out, "Law Notes.app")
+        with open(os.path.join(keyed_app, "Contents", "Info.plist"), "rb") as f:
+            self.assertEqual(plistlib.load(f)["SUPublicEDKey"], key)
+        keyed_exe = os.path.join(keyed_app, "Contents", "MacOS", "Law Notes")
+        res = subprocess.run([keyed_exe, "--update-config"], capture_output=True, text=True, env=self.env())
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {
+            "sparkleLinked": True,
+            "bundled": True,
+            "feedURL": "https://raw.githubusercontent.com/muratkali/lawnotes/main/mac/appcast.xml",
+            "hasPublicKey": True,
+            "environmentOff": False,
+            "canStart": True,
+        })
+        res_off = subprocess.run([keyed_exe, "--update-config"], capture_output=True, text=True,
+                                 env=self.env(LAWNOTES_NO_UPDATE="1"))
+        self.assertEqual(res_off.returncode, 0, res_off.stderr)
+        self.assertFalse(json.loads(res_off.stdout)["canStart"])
 
     def test_the_source_python_was_not_modified(self):
         # build.sh only reads it: its library still names its own path, and nothing in it was re-signed

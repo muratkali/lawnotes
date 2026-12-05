@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Applied to the bundled python3.12 only, and it is the only entitlement.
+  Applied to the bundled python3.12 and main Law Notes executable only when PYTHON_ENTITLEMENT=1.
 
   Hardened runtime turns on library validation: a process may load only libraries signed by Apple or with
-  its own Team ID. An ad-hoc signature has no Team ID, so python3.12 could not load its own
-  libpython3.12.dylib ("have different Team IDs"; shown by running it without this). With a real Developer ID
-  identity both carry the same Team ID and this entitlement can probably be dropped; test before dropping it.
+  its own Team ID. An ad-hoc signature has no Team ID, so python3.12 could not load libpython3.12.dylib and
+  Law Notes could not load Sparkle.framework ("have different Team IDs"). With a real Developer ID identity
+  all bundled binaries carry the same Team ID and package.sh tests PYTHON_ENTITLEMENT=0 first to drop it.
 -->
 <plist version="1.0">
 <dict>

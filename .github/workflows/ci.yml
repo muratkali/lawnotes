@@ -38,9 +38,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
-      - run: bash -n install.sh release.sh
+      - run: bash -n install.sh release.sh mac/fetch-sparkle.sh mac/build.sh mac/package.sh
       - run: command -v shellcheck || brew install shellcheck
-      - run: shellcheck install.sh release.sh
+      - run: shellcheck install.sh release.sh mac/fetch-sparkle.sh mac/build.sh mac/package.sh
 
   version:
     if: startsWith(github.ref, 'refs/tags/v')

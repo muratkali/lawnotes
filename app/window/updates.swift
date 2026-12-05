@@ -1,29 +1,72 @@
-// The notice about a newer Mac app: a menu, a small pill in the title strip, and nothing else. It never downloads,
-// replaces or runs anything, never opens a window by itself and never takes focus from the editor.
+// In-app updates via Sparkle 2 (when linked into the Mac app bundle); compiles cleanly without Sparkle too.
 import AppKit
 import Foundation
+#if canImport(Sparkle)
+import Sparkle
+#endif
+
+enum UpdateSite {
+    static let feedURL = "https://raw.githubusercontent.com/muratkali/lawnotes/main/mac/appcast.xml"
+    static let downloadPage = URL(string: "https://tryversal.com/lawnotes")!
+}
+
+struct UpdateConfig: Encodable, Equatable {
+    let sparkleLinked: Bool
+    let bundled: Bool
+    let feedURL: String?
+    let hasPublicKey: Bool
+    let environmentOff: Bool
+    let canStart: Bool
+}
+
+func inspectUpdateConfig(bundle: Bundle, environment: [String: String]) -> UpdateConfig {
+    #if canImport(Sparkle)
+    let sparkleLinked = true
+    #else
+    let sparkleLinked = false
+    #endif
+    let bundled = bundle.bundleURL.pathExtension == "app"
+    let rawFeed = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
+    let feedURL = rawFeed.flatMap {
+        let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+    let rawKey = (bundle.object(forInfoDictionaryKey: "SUPublicEDKey") as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasPublicKey = !(rawKey ?? "").isEmpty
+    let rawOff = environment["LAWNOTES_NO_UPDATE"]
+    let environmentOff = rawOff.map { !$0.isEmpty && $0 != "0" } ?? false
+    let canStart = sparkleLinked && bundled && hasPublicKey && feedURL != nil && !environmentOff
+    return UpdateConfig(
+        sparkleLinked: sparkleLinked,
+        bundled: bundled,
+        feedURL: feedURL,
+        hasPublicKey: hasPublicKey,
+        environmentOff: environmentOff,
+        canStart: canStart
+    )
+}
 
 @MainActor
 final class UpdateController: NSObject, NSMenuItemValidation {
-    private let defaults = UserDefaults.standard
-    private let current: String?                  // nil outside a bundle (--repo runs): nothing to compare with
-    private let environmentOff: Bool
-    private var checking = false
+    private let config: UpdateConfig
     private(set) var available: String?
     var onChange: (String?) -> Void = { _ in }
 
+    #if canImport(Sparkle)
+    private var updaterController: SPUStandardUpdaterController?
+    #endif
+
     private let checkItem = NSMenuItem(title: "Check for Updates…", action: nil, keyEquivalent: "")
+    private let installItem = NSMenuItem(title: "Install Update…", action: nil, keyEquivalent: "")
     private let autoItem = NSMenuItem(title: "Check for Updates Automatically", action: nil, keyEquivalent: "")
-    private let downloadItem = NSMenuItem(title: "Download Law Notes…", action: nil, keyEquivalent: "")
-    private let skipItem = NSMenuItem(title: "Skip This Version", action: nil, keyEquivalent: "")
 
     init(environment: [String: String]) {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        current = version.flatMap { parseNumericVersion($0, parts: 3...3) == nil ? nil : $0 }
-        environmentOff = environment["LAWNOTES_NO_UPDATE"] != nil
+        self.config = inspectUpdateConfig(bundle: .main, environment: environment)
         super.init()
-        for (item, action) in [(checkItem, #selector(checkNow(_:))), (autoItem, #selector(toggleAutomatic(_:))),
-                               (downloadItem, #selector(download(_:))), (skipItem, #selector(skip(_:)))] {
+        for (item, action) in [(checkItem, #selector(checkForUpdates(_:))),
+                               (installItem, #selector(checkForUpdates(_:))),
+                               (autoItem, #selector(toggleAutomatic(_:)))] {
             item.action = action
             item.target = self
         }
@@ -31,38 +74,21 @@ final class UpdateController: NSObject, NSMenuItemValidation {
     }
 
     func addMenuItems(to menu: NSMenu) {
-        for item in [checkItem, autoItem, downloadItem, skipItem] { menu.addItem(item) }
+        for item in [checkItem, installItem, autoItem] { menu.addItem(item) }
     }
 
-    // MARK: automatic
-
-    /// A few seconds after launch, and only if a day has passed; the result only moves the pill.
+    /// Start Sparkle only when running inside the signed .app bundle with feed and key configured.
     func start() {
-        guard current != nil else { return }
-        Task {
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
-            await automaticCheck()
-        }
+        #if canImport(Sparkle)
+        guard updaterController == nil,
+              config.sparkleLinked, config.bundled, config.hasPublicKey, config.feedURL != nil else { return }
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: !config.environmentOff,
+            updaterDelegate: self,
+            userDriverDelegate: nil
+        )
+        #endif
     }
-
-    private var preference: Bool? { defaults.object(forKey: "checkForUpdates") as? Bool }
-
-    private func automaticCheck() async {
-        let last = defaults.object(forKey: "lastUpdateCheck") as? Double
-        guard automaticCheckDue(preference: preference, environmentOff: environmentOff,
-                                lastCheck: last.map { Date(timeIntervalSince1970: $0) }, now: Date()) else { return }
-        defaults.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")   // an attempt counts, so offline Macs do not retry at every launch
-        let decision = await decide(skipped: defaults.string(forKey: "skippedUpdateVersion"))
-        if case .newer(let version) = decision { setAvailable(version) }
-    }
-
-    private func decide(skipped: String?) async -> UpdateDecision {
-        guard let current, let data = await fetchManifest() else { return .unusable }
-        let v = ProcessInfo.processInfo.operatingSystemVersion
-        return decideUpdate(manifest: data, current: current, macOS: "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)", skipped: skipped)
-    }
-
-    // MARK: state
 
     private func setAvailable(_ version: String?) {
         available = version
@@ -71,27 +97,29 @@ final class UpdateController: NSObject, NSMenuItemValidation {
     }
 
     private func refreshItems() {
-        downloadItem.title = available.map { "Download Law Notes \($0)…" } ?? "Download Law Notes…"
-        downloadItem.isHidden = available == nil
-        skipItem.isHidden = available == nil
+        installItem.title = available.map { "Install Law Notes \($0)…" } ?? "Install Update…"
+        installItem.isHidden = available == nil
     }
 
-    // MARK: actions
+    @objc func checkForUpdates(_ sender: Any?) {
+        #if canImport(Sparkle)
+        updaterController?.checkForUpdates(sender)
+        #endif
+    }
 
-    @objc func toggleAutomatic(_ sender: Any?) { defaults.set(!(preference ?? true), forKey: "checkForUpdates") }
-
-    @objc func download(_ sender: Any?) { NSWorkspace.shared.open(UpdateSite.downloadPage) }
-
-    @objc func skip(_ sender: Any?) {
-        guard let version = available else { return }
-        defaults.set(version, forKey: "skippedUpdateVersion")
-        setAvailable(nil)
+    @objc func toggleAutomatic(_ sender: Any?) {
+        #if canImport(Sparkle)
+        guard let updater = updaterController?.updater else { return }
+        updater.automaticallyChecksForUpdates.toggle()
+        #endif
     }
 
     /// The pill's right-click menu.
     func pillMenu() -> NSMenu {
         let menu = NSMenu()
-        for (title, action) in [("Download Law Notes \(available ?? "")…", #selector(download(_:))), ("Skip This Version", #selector(skip(_:)))] {
+        let installTitle = available.map { "Install Law Notes \($0)…" } ?? "Install Update…"
+        for (title, action) in [(installTitle, #selector(checkForUpdates(_:))),
+                               ("Check for Updates…", #selector(checkForUpdates(_:)))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
@@ -99,54 +127,51 @@ final class UpdateController: NSObject, NSMenuItemValidation {
         return menu
     }
 
-    @objc func checkNow(_ sender: Any?) {
-        guard !checking else { return }
-        checking = true
-        defaults.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")
-        Task {
-            let decision = await decide(skipped: nil)       // asking by hand ignores "skip"
-            checking = false
-            switch decision {
-            case .newer(let version):
-                setAvailable(version)
-                let a = NSAlert()
-                a.messageText = "Law Notes \(version) is available"
-                a.informativeText = "Open the download page to get it. Law Notes does not download or install anything by itself."
-                a.addButton(withTitle: "Open Download Page")
-                a.addButton(withTitle: "Not Now")
-                a.addButton(withTitle: "Skip This Version")
-                switch a.runModal() {
-                case .alertFirstButtonReturn: download(nil)
-                case .alertThirdButtonReturn: skip(nil)
-                default: break
-                }
-            case .notNewer:
-                let a = NSAlert()
-                a.messageText = "You have the newest version"
-                a.informativeText = "Law Notes \(current ?? "") is the newest version for this Mac."
-                a.runModal()
-            case .unusable:
-                let a = NSAlert()
-                a.messageText = "Couldn't check"
-                a.informativeText = "Law Notes could not find out whether there is a newer version. Check your internet connection and try again later."
-                a.runModal()
-            }
-        }
-    }
-
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        let usable = current != nil && !environmentOff
-        switch item.action {
-        case #selector(toggleAutomatic(_:)):
-            item.state = (preference ?? true) && usable ? .on : .off
-            return usable
-        case #selector(checkNow(_:)): return usable && !checking
-        default: return true
+        #if canImport(Sparkle)
+        guard let updater = updaterController?.updater, !config.environmentOff else {
+            if item.action == #selector(toggleAutomatic(_:)) { item.state = .off }
+            return false
         }
+        switch item.action {
+        case #selector(checkForUpdates(_:)):
+            return updater.canCheckForUpdates
+        case #selector(toggleAutomatic(_:)):
+            item.state = updater.automaticallyChecksForUpdates ? .on : .off
+            return true
+        default:
+            return true
+        }
+        #else
+        if item.action == #selector(toggleAutomatic(_:)) { item.state = .off }
+        return false
+        #endif
     }
 }
 
-/// The small "1.8.0 available" pill. A click opens the download page (the controller decides); right-click offers to skip.
+#if canImport(Sparkle)
+extension UpdateController: SPUUpdaterDelegate {
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        if config.environmentOff {
+            throw NSError(
+                domain: "li.muratka.lawnotes.mac",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Updates are disabled by LAWNOTES_NO_UPDATE."]
+            )
+        }
+    }
+
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        setAvailable(item.displayVersionString)
+    }
+
+    func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
+        setAvailable(nil)
+    }
+}
+#endif
+
+/// The small "1.8.0 available" pill. Clicking opens Sparkle's update sheet; right-click offers the update menu.
 @MainActor
 final class UpdatePill: NSButton {
     var menuProvider: () -> NSMenu? = { nil }
@@ -171,7 +196,7 @@ final class UpdatePill: NSButton {
         let text = "\(version) available"
         attributedTitle = NSAttributedString(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.controlAccentColor])
-        toolTip = "Law Notes \(version) is available. Click to open the download page."
+        toolTip = "Law Notes \(version) is available. Click to install the update."
         layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
         isHidden = false
         sizeToFit()
@@ -186,4 +211,14 @@ final class UpdatePill: NSButton {
         super.layout()
         layer?.cornerRadius = bounds.height / 2
     }
+}
+
+// MARK: - Headless command (never touches the network or the window server)
+
+func updateConfigCommand() {
+    let config = inspectUpdateConfig(bundle: .main, environment: ProcessInfo.processInfo.environment)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let data = (try? encoder.encode(config)) ?? Data("null".utf8)
+    print(String(decoding: data, as: UTF8.self))
 }

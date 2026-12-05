@@ -51,7 +51,7 @@ pub=$(cut -d' ' -f1-2 "$key.pub")
 agent=""
 for sock in "${LAWNOTES_SIGN_AGENT:-}" "$onepassword" "${SSH_AUTH_SOCK:-}"; do
   [ -n "$sock" ] && [ -S "$sock" ] || continue
-  if SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | grep -qF "$pub"; then agent="$sock"; break; fi
+  if grep -qF "$pub" < <(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null); then agent="$sock"; break; fi
 done
 [ -n "$agent" ] || fail "the release key isn't available: is 1Password running and unlocked, with its SSH agent on?"
 export SSH_AUTH_SOCK="$agent"

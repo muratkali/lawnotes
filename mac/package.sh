@@ -1,7 +1,7 @@
 #!/bin/bash
 # Package the Mac app for download: OUTDIR/Law-Notes-X.Y.Z.dmg (and the app it holds, next to it).
 #
-#   SIGN_ID=IDENTITY [NOTARY_PROFILE=lawnotes-notary] mac/package.sh OUTDIR [--dry-run] [--python-from DIR]
+#   SIGN_ID=IDENTITY [NOTARY_PROFILE=lawnotes-notary] mac/package.sh OUTDIR [--dry-run] [--python-from DIR] [--sparkle-from DIR]
 #
 # SIGN_ID is required. "-" makes a local test package: ad-hoc signed, not notarised, no release checks.
 # A real identity is checked, signed, notarised and stapled; nothing is ever pushed, tagged, released or committed.
@@ -15,12 +15,14 @@ GIT=/usr/bin/git
 PYTHON=/usr/bin/python3
 SIGN_ID=${SIGN_ID:-}
 NOTARY_PROFILE=${NOTARY_PROFILE:-lawnotes-notary}
+SPARKLE_FROM=${SPARKLE_FROM:-$HOME/.local/share/lawnotes-build/sparkle-2.10.1}
+SPARKLE_KEY_ACCOUNT=${SPARKLE_KEY_ACCOUNT:-lawnotes}
 TEAM_ID=XTE5VXDJFC
 MIN_MACOS=12.0
 APP_NAME="Law Notes"
 
 die() { echo "package.sh: $*" >&2; exit 1; }
-usage() { echo "usage: SIGN_ID=IDENTITY mac/package.sh OUTDIR [--dry-run] [--python-from DIR]   (SIGN_ID=- for a local test package)" >&2; exit 2; }
+usage() { echo "usage: SIGN_ID=IDENTITY mac/package.sh OUTDIR [--dry-run] [--python-from DIR] [--sparkle-from DIR]   (SIGN_ID=- for a local test package)" >&2; exit 2; }
 
 OUTDIR=""
 DRY=0
@@ -28,7 +30,8 @@ BUILD_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY=1; shift ;;
-        --python-from) [ $# -ge 2 ] || usage; BUILD_ARGS=(--python-from "$2"); shift 2 ;;
+        --python-from) [ $# -ge 2 ] || usage; BUILD_ARGS+=(--python-from "$2"); shift 2 ;;
+        --sparkle-from) [ $# -ge 2 ] || usage; SPARKLE_FROM=$2; BUILD_ARGS+=(--sparkle-from "$2"); shift 2 ;;
         -h|--help|-*) usage ;;
         *) [ -z "$OUTDIR" ] || usage; OUTDIR=$1; shift ;;
     esac
@@ -61,20 +64,14 @@ if [ "$REAL" = 1 ]; then
     remote=$("$GIT" -C "$REPO" rev-parse --verify -q refs/remotes/origin/main || true)
     [ -n "$remote" ] || die "refusing: there is no origin/main to compare with (nothing is fetched here)"
     [ "$head" = "$remote" ] || die "refusing: HEAD is not the local origin/main (compared without fetching; fetch and check by hand)"
-    if [ -f "$REPO/mac/latest.json" ]; then
-        "$PYTHON" -B -I - "$REPO/mac/latest.json" "$VERSION" <<'PY' || die "refusing: mac/latest.json already names $VERSION or newer, or cannot be read"
-import json, re, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        published = json.load(f)["version"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", published):
-        raise ValueError
-except (OSError, ValueError, KeyError, TypeError):
-    sys.exit(1)
-key = lambda v: tuple(map(int, v.split(".")))
-sys.exit(0 if key(published) < key(sys.argv[2]) else 1)
-PY
-    fi
+    [ -f "$REPO/mac/sparkle_ed25519.pub" ] || die "refusing: missing mac/sparkle_ed25519.pub"
+    "$PYTHON" -B -I "$SELF/appcast.py" check-key "$REPO/mac/sparkle_ed25519.pub" >/dev/null \
+        || die "refusing: invalid mac/sparkle_ed25519.pub"
+    [ -f "$REPO/mac/appcast.xml" ] || die "refusing: missing mac/appcast.xml"
+    "$PYTHON" -B -I "$SELF/appcast.py" check "$REPO/mac/appcast.xml" "$VERSION" >/dev/null \
+        || die "refusing: mac/appcast.xml already names $VERSION or newer, or cannot be read"
+    [ "$DRY" = 1 ] || [ -x "$SPARKLE_FROM/bin/sign_update" ] \
+        || die "refusing: missing $SPARKLE_FROM/bin/sign_update (run mac/fetch-sparkle.sh or pass --sparkle-from DIR)"
 fi
 
 # --- helpers -------------------------------------------------------------------------------------------------
@@ -86,7 +83,7 @@ run() {   # run COMMAND...: print it; run it unless this is a dry run
 WORK=""
 MNT=""
 cleanup() {
-    if [ -n "$MNT" ] && [ -d "$MNT" ] && /sbin/mount | grep -q " on $MNT "; then
+    if [ -n "$MNT" ] && [ -d "$MNT" ] && grep -q " on $MNT " < <(/sbin/mount); then
         /usr/bin/hdiutil detach "$MNT" -force >/dev/null 2>&1 || true
     fi
     [ -z "$WORK" ] || rm -rf "$WORK"
@@ -100,11 +97,13 @@ fi
 W=${WORK:-"$OUT/.package.XXXXXX"}
 
 selftest() {   # the bundled Python must start and run the editor's own self-test from the signed bundle
-    local home="$W/home" notes="$W/notes"
+    local home="$W/home" notes="$W/notes" out
     mkdir -p "$home" "$notes"
+    out=$(env -i HOME="$home" LAWNOTES_DIR="$notes" PATH=/usr/bin:/bin \
+        "$APP/Contents/Resources/python/bin/python3.12" -B -I "$APP/Contents/Resources/editor/lawnotes.py" --self-test 2>&1) || return 1
+    grep -q "self-test: passed" <<< "$out"
     env -i HOME="$home" LAWNOTES_DIR="$notes" PATH=/usr/bin:/bin \
-        "$APP/Contents/Resources/python/bin/python3.12" -B -I "$APP/Contents/Resources/editor/lawnotes.py" --self-test 2>&1 \
-        | grep -q "self-test: passed"
+        "$APP/Contents/MacOS/$APP_NAME" --update-config >/dev/null
 }
 
 # --- 2. build, entitlement-less first for a real identity --------------------------------------------------
@@ -147,7 +146,7 @@ if [ "$REAL" = 1 ]; then
     if [ "$DRY" = 1 ]; then
         echo "would check: \"$CODESIGN -dvv $APP\" shows TeamIdentifier=$TEAM_ID"
     else
-        "$CODESIGN" -dvv "$APP" 2>&1 | grep -q "^TeamIdentifier=$TEAM_ID$" || die "the app is not signed by team $TEAM_ID"
+        grep -q "^TeamIdentifier=$TEAM_ID$" < <("$CODESIGN" -dvv "$APP" 2>&1) || die "the app is not signed by team $TEAM_ID"
     fi
 fi
 
@@ -207,6 +206,15 @@ else
     echo "sha256 $(/usr/bin/shasum -a 256 "$DMG" | cut -d' ' -f1)  $DMG ($(du -h "$DMG" | cut -f1))"
 fi
 if [ "$REAL" = 1 ]; then
+    if [ "$DRY" = 1 ]; then
+        printf 'would run: %q --account %q -p %q\n' "$SPARKLE_FROM/bin/sign_update" "$SPARKLE_KEY_ACCOUNT" "$DMG"
+        ED_SIG="<ED_SIGNATURE>"
+    else
+        ED_SIG=$("$SPARKLE_FROM/bin/sign_update" --account "$SPARKLE_KEY_ACCOUNT" -p "$DMG")
+        [ -n "$ED_SIG" ] || die "sign_update produced no signature"
+    fi
+    NOTES_ARG=""
+    [ -f "$REPO/CHANGELOG.md" ] && NOTES_ARG=" --notes-file CHANGELOG.md"
     cat <<EOF
 
 Nothing has been tagged, pushed, released or committed. Next, by hand, in this order:
@@ -214,10 +222,11 @@ Nothing has been tagged, pushed, released or committed. Next, by hand, in this o
 1. Create the GitHub Release. Its tag is mac-v$VERSION, never v$VERSION, so installed command-line copies ignore it:
 gh release create mac-v$VERSION "$DMG" --target main --title "Law Notes $VERSION for Mac" --notes "Law Notes $VERSION for Mac. Apple silicon, macOS $MIN_MACOS or newer."
 
-2. Once the download page serves this file, change the manifest and commit it (the app tells people about a new version only after this):
-printf '{"version": "$VERSION", "minimum_macos": "$MIN_MACOS"}\n' > mac/latest.json
-git add mac/latest.json
-git commit -m "mac/latest.json: $VERSION"
+2. Once the release asset resolves, update and validate the Sparkle appcast and commit it:
+/usr/bin/python3 mac/appcast.py add mac/appcast.xml --version $VERSION --minimum-macos $MIN_MACOS --dmg "$DMG" --ed-signature "$ED_SIG"$NOTES_ARG
+/usr/bin/python3 mac/appcast.py validate mac/appcast.xml
+git add mac/appcast.xml
+git commit -m "mac/appcast.xml: $VERSION"
 EOF
 else
     echo
