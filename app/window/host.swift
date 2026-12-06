@@ -19,6 +19,7 @@ final class EditorHost {
     private(set) var tabs = TabBook()
     private var reportSeen = false              // the editor has reported a note this run: the screen is no longer read
     private var tabsReportSeen = false          // OSC 7770 workspace tabs report has arrived this run
+    private var tabsAssembler = TabsReportAssembler()
     private let sessionDirPath: String
     private var sessionSeq: UInt64 = 0
     private var restored = Set<String>()        // spaces whose saved tabs were loaded this session
@@ -47,6 +48,7 @@ final class EditorHost {
         self.sessionDirPath = homeDir + "/.cache/lawnotes/session-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))"
         terminal.onNoteReport = { [weak self] in self?.noteReported($0) }
         terminal.onTabsReport = { [weak self] in self?.tabsReported($0) }
+        terminal.onOSCTooLong = { [weak self] in self?.tabsAssembler.reset() }
     }
 
     var home: String { environment["HOME"] ?? NSHomeDirectory() }
@@ -74,6 +76,7 @@ final class EditorHost {
         openNote = nil
         reportSeen = false
         tabsReportSeen = false
+        tabsAssembler.reset()
         useTabs(of: space)
         var note: [String] = extraArguments
         let isTutorial = extraArguments.contains("--tutorial") || space.folder == Self.tutorialFolder(environment: environment)
@@ -198,7 +201,7 @@ final class EditorHost {
 
     // MARK: asking the editor for a note, and learning which one it shows
 
-    private func writeSpoolCommand(_ data: Data, to dirPath: String, name: String) -> Bool {
+    nonisolated static func writeSpoolCommand(_ data: Data, to dirPath: String, name: String) -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: dirPath) else { return false }
         let tmpPath = (dirPath as NSString).appendingPathComponent("." + name + ".tmp")
@@ -217,22 +220,21 @@ final class EditorHost {
         guard state == .running else { return }
         sessionSeq += 1
         let seq = sessionSeq
-        let gen = generation
+        let ready = reportSeen || tabsReportSeen
         let dirPath = sessionDirPath
-        let name = String(format: "%012llu-%@.json", seq, String(UUID().uuidString.prefix(8)))
+        let rand = String(UUID().uuidString.prefix(8))
+        let name = ready
+            ? String(format: "fenced-%012llu-%@.json", seq, rand)
+            : String(format: "%012llu-%@.json", seq, rand)
         do {
             var encoded = try JSONSerialization.data(withJSONObject: payload)
             encoded.append(0x0a)
             let packet = encoded
             guard let activeSession = session else { return }
-            activeSession.afterWrites { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.generation == gen, self.state == .running else { return }
-                    guard self.writeSpoolCommand(packet, to: dirPath, name: name) else { return }
-                    if self.reportSeen || self.tabsReportSeen {
-                        self.session?.sendSignal(SIGUSR1)
-                    }
-                }
+            activeSession.sendAfter {
+                guard Self.writeSpoolCommand(packet, to: dirPath, name: name) else { return nil }
+                guard ready else { return nil }
+                return Array("\u{1b}[7770;\(seq)~".utf8)
             }
         } catch {
             onError("couldn't send editor command: \(error.localizedDescription)")
@@ -240,9 +242,10 @@ final class EditorHost {
     }
 
     private func wakeIfQueuedOnReady() {
-        if let items = try? FileManager.default.contentsOfDirectory(atPath: sessionDirPath),
-           items.contains(where: { $0.hasSuffix(".json") && !$0.hasPrefix(".") }) {
-            session?.sendSignal(SIGUSR1)
+        let dirPath = sessionDirPath
+        session?.signalAfterWrites(SIGUSR1) {
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else { return false }
+            return items.contains(where: { $0.hasSuffix(".json") && !$0.hasPrefix(".") && !$0.hasPrefix("fenced-") })
         }
     }
 
@@ -276,7 +279,8 @@ final class EditorHost {
 
     /// The editor reports all open workspace tabs & badges via OSC 7770.
     private func tabsReported(_ data: Data) {
-        guard let report = try? JSONDecoder().decode(TabsReport.self, from: data) else { return }
+        guard let decoded = try? JSONDecoder().decode(TabsReport.self, from: data),
+              let report = tabsAssembler.receive(decoded) else { return }
         let wasReady = reportSeen || tabsReportSeen
         tabsReportSeen = true
         reportSeen = true
@@ -417,23 +421,34 @@ final class EditorHost {
 
     func pinTab(_ idOrPath: String) {
         guard let before = matchedTab(idOrPath) else { return }
+        if state == .running && !before.id.isEmpty {
+            sendSessionCommand(["cmd": "pin_tab", "id": before.id, "pinned": !before.pinned])
+            return
+        }
         tabs.togglePin(idOrPath)
         saveTabs()
         onTabsChanged()
-        if !before.id.isEmpty {
-            sendSessionCommand(["cmd": "pin_tab", "id": before.id, "pinned": !before.pinned])
-        }
     }
 
     func reorderTab(_ idOrPath: String, to destinationIndex: Int) {
         guard let entry = matchedTab(idOrPath) else { return }
+        if state == .running && !entry.id.isEmpty {
+            var simulated = tabs.list.tabs
+            guard let src = simulated.firstIndex(where: { $0.id == entry.id }) else { return }
+            let pinCount = simulated.filter(\.pinned).count
+            let low = entry.pinned ? 0 : pinCount
+            let high = entry.pinned ? max(0, pinCount - 1) : max(pinCount, simulated.count - 1)
+            let clamped = min(max(destinationIndex, low), high)
+            let item = simulated.remove(at: src)
+            simulated.insert(item, at: clamped)
+            if let liveIdx = simulated.filter({ !$0.id.isEmpty }).firstIndex(where: { $0.id == entry.id }) {
+                sendSessionCommand(["cmd": "reorder_tab", "id": entry.id, "index": liveIdx])
+            }
+            return
+        }
         tabs.reorder(idOrPath, to: destinationIndex)
         saveTabs()
         onTabsChanged()
-        if !entry.id.isEmpty,
-           let liveIdx = tabs.list.tabs.filter({ !$0.id.isEmpty }).firstIndex(where: { $0.id == entry.id }) {
-            sendSessionCommand(["cmd": "reorder_tab", "id": entry.id, "index": liveIdx])
-        }
     }
 
     func closeOtherTabs(keeping idOrPath: String) {

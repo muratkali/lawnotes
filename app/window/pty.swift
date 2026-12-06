@@ -100,9 +100,11 @@ final class PTYSession {
             }
         }
         DispatchQueue.global(qos: .userInitiated).async {
+            var info = siginfo_t()
+            while Darwin.waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) < 0 && errno == EINTR {}
+            procGuard.markDead()
             var status: Int32 = 0
             while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            procGuard.markDead()
             usleep(150_000)   // let the last output be read first
             continuation.yield(.exited(status))
             continuation.finish()
@@ -124,6 +126,25 @@ final class PTYSession {
 
     func afterWrites(_ block: @escaping @Sendable () -> Void) {
         writes.async(execute: block)
+    }
+
+    func sendAfter(_ prep: @escaping @Sendable () -> [UInt8]?) {
+        let fd = master
+        writes.async {
+            guard let bytes = prep(), !bytes.isEmpty else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + offset, bytes.count - offset) }
+                if n > 0 { offset += n } else if n < 0 && (errno == EINTR || errno == EAGAIN) { continue } else { break }
+            }
+        }
+    }
+
+    func signalAfterWrites(_ sig: Int32, when predicate: @escaping @Sendable () -> Bool) {
+        let proc = guardProc
+        writes.async {
+            if predicate() { proc.sendSignal(sig) }
+        }
     }
 
     func resize(cols: Int, rows: Int) {

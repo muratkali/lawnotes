@@ -1203,6 +1203,40 @@ class TabModelTests(unittest.TestCase):
         self.assertTrue(by_path["/n/B.md"]["pinned"])
         self.assertEqual(by_path["/n/A.md"]["id"], "new-1")
 
+        # Duplicate-id / partial close safeguard: Dormant(B) before Live(t1, A) must close only B or preserve A once
+        rep_live_a = json.dumps({"active": "t1", "tabs": [
+            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        rep_live_empty = json.dumps({"active": "", "tabs": []})
+        s_slot = self.ask(f"report {rep_base}", "detach", f"report {rep_live_a}", f"report {rep_live_empty}")
+        # B stayed dormant and was not mistakenly matched by live report; closing live empty keeps dormant B only
+        self.assertEqual([t["path"] for t in s_slot["tabs"]], ["/n/B.md"])
+
+        # Confirmed live reorder overrides prior strip order
+        rep_reordered = json.dumps({"active": "t2", "tabs": [
+            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
+            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "a"},
+        ]})
+        s_ord = self.ask(f"report {rep_base}", f"report {rep_reordered}")
+        self.assertEqual([t["path"] for t in s_ord["tabs"]], ["/n/B.md", "/n/A.md"])
+
+        # Multi-part TabsReport chunk reassembly (`gen`, `part`, `total`)
+        chunk0 = json.dumps({"gen": 9, "part": 0, "total": 2, "active": "t2", "tabs": [
+            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "a"},
+        ]})
+        chunk1 = json.dumps({"gen": 9, "part": 1, "total": 2, "active": "t2", "tabs": [
+            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
+        ]})
+        s_chunked = self.ask(f"report {chunk0}", f"report {chunk1}")
+        self.assertEqual([t["path"] for t in s_chunked["tabs"]], ["/n/A.md", "/n/B.md"])
+        self.assertEqual(self.active(s_chunked), ["/n/B.md"])
+
+    def test_oversized_osc_frame_increments_osc_too_long_count(self):
+        oversize = b"\x1b]7770;" + (b"x" * 70000) + b"\x07"
+        r = subprocess.run([EXE, "--render", "20", "5", "--osc"], input=oversize, capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        self.assertIn("O 1", r.stdout.decode())
+
 
 class ColourHelperTests(unittest.TestCase):
     @staticmethod
@@ -1362,9 +1396,25 @@ class TabsHostTests(SpacesCase):
         self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())
         self.assertEqual([t["active"] for t in info["tabs"]], [False, True], info["tabs"])
         # Typed keys before/around queued switch must never get dropped or corrupt tabs
-        other_text = open(os.path.join(self.a, "Tort", "Other.md")).read()
-        duty_text = open(os.path.join(self.a, "Tort", "Duty.md")).read()
+        with open(os.path.join(self.a, "Tort", "Other.md"), encoding="utf-8") as fh:
+            other_text = fh.read()
+        with open(os.path.join(self.a, "Tort", "Duty.md"), encoding="utf-8") as fh:
+            duty_text = fh.read()
         self.assertIn("RAPIDKEY", other_text + duty_text)
+
+    def test_inband_fence_orders_typing_before_and_after_tab_switch(self):
+        # Fresh SpaceA starts on Tort/Duty.md; in-band fence strictly separates typing BEFORE and AFTER switching to Tort/Other.md
+        _screen, info, r = self.run_host(
+            "wait 1500\nsend BEFORE_SWITCH \ntab Tort/Other.md\nsend AFTER_SWITCH \nwait 1500\nkey ctrl+s\nwait 400\ntab Tort/Duty.md\nwait 800\nkey ctrl+s\nwait 400\n"
+        )
+        self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
+        with open(os.path.join(self.a, "Tort", "Other.md"), encoding="utf-8") as fh:
+            other_after = fh.read()
+        with open(os.path.join(self.a, "Tort", "Duty.md"), encoding="utf-8") as fh:
+            duty_after = fh.read()
+        self.assertIn("BEFORE_SWITCH", duty_after)
+        self.assertNotIn("AFTER_SWITCH", duty_after)
+        self.assertIn("AFTER_SWITCH", other_after)
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

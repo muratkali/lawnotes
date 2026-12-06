@@ -27,6 +27,54 @@ struct ReportedTab: Codable, Equatable, Sendable {
 struct TabsReport: Codable, Equatable, Sendable {
     var active: String
     var tabs: [ReportedTab]
+    var gen: Int? = nil
+    var part: Int? = nil
+    var total: Int? = nil
+}
+
+struct TabsReportAssembler: Sendable {
+    private var currentGen: Int? = nil
+    private var totalParts = 0
+    private var activeID = ""
+    private var chunks: [Int: [ReportedTab]] = [:]
+
+    mutating func reset() {
+        currentGen = nil
+        totalParts = 0
+        activeID = ""
+        chunks.removeAll()
+    }
+
+    mutating func receive(_ report: TabsReport) -> TabsReport? {
+        guard let gen = report.gen, let part = report.part, let total = report.total else {
+            reset()
+            return report
+        }
+        guard total > 0, total <= 64, part >= 0, part < total else {
+            reset()
+            return nil
+        }
+        if currentGen != gen || totalParts != total {
+            currentGen = gen
+            totalParts = total
+            activeID = report.active
+            chunks.removeAll()
+        }
+        if report.active != activeID {
+            reset()
+            return nil
+        }
+        chunks[part] = report.tabs
+        guard chunks.count == total else { return nil }
+        var merged: [ReportedTab] = []
+        for idx in 0..<total {
+            guard let partTabs = chunks[idx] else { return nil }
+            merged.append(contentsOf: partTabs)
+        }
+        let out = TabsReport(active: activeID, tabs: merged)
+        reset()
+        return out
+    }
 }
 
 struct TabEntry: Equatable, Sendable {
@@ -134,6 +182,7 @@ struct TabBook: Sendable {
     }
 
     /// Reconcile a full OSC 7770 workspace-tab report from Python while preserving dormant restored tabs and order.
+    /// Live tabs always appear in Python's confirmed order with each ID matched at most once.
     /// Returns live IDs whose saved dormant pinned state should be synced back to Python.
     @discardableResult
     mutating func applyReport(_ report: TabsReport) -> [String] {
@@ -159,45 +208,64 @@ struct TabBook: Sendable {
                     preview: r.preview
                 )
             }
-            var usedIDs = Set<String>()
+            var dormantPinned = Set(l.tabs.filter { $0.id.isEmpty && $0.pinned }.map(\.key))
+            for i in reportEntries.indices where !reportEntries[i].pinned {
+                if dormantPinned.remove(reportEntries[i].key) != nil {
+                    reportEntries[i].pinned = true
+                    pinsToSync.append(reportEntries[i].id)
+                }
+            }
+
+            enum Slot { case dormant(TabEntry), liveSlot }
             var byID = [String: TabEntry]()
-            var byKey = [String: [TabEntry]]()
+            var idsByKey = [String: [String]]()
             for entry in reportEntries {
                 byID[entry.id] = entry
-                byKey[entry.key, default: []].append(entry)
+                idsByKey[entry.key, default: []].append(entry.id)
             }
             let liveKeys = Set(reportEntries.map(\.key))
-            var combined: [TabEntry] = []
+            var unclaimedIDs = Set(reportEntries.map(\.id))
+            var slots: [Slot] = []
             var seenDormantKeys = Set<String>()
 
             for old in l.tabs {
                 if old.id.isEmpty {
-                    if var matched = byKey[old.key]?.first(where: { !usedIDs.contains($0.id) }) {
-                        usedIDs.insert(matched.id)
-                        if old.pinned && !matched.pinned {
-                            matched.pinned = true
-                            pinsToSync.append(matched.id)
-                        }
-                        combined.append(matched)
+                    if let matchedID = idsByKey[old.key]?.first(where: { unclaimedIDs.contains($0) }) {
+                        unclaimedIDs.remove(matchedID)
+                        slots.append(.liveSlot)
                     } else if !liveKeys.contains(old.key), seenDormantKeys.insert(old.key).inserted {
-                        combined.append(old)
+                        slots.append(.dormant(old))
                     }
-                } else if let matched = byID[old.id] {
-                    usedIDs.insert(matched.id)
+                } else if unclaimedIDs.remove(old.id) != nil, let matched = byID[old.id] {
                     if old.key != matched.key, matched.paneCount > 1,
                        !liveKeys.contains(old.key), seenDormantKeys.insert(old.key).inserted {
-                        combined.append(TabEntry(path: old.path, key: old.key, pinned: old.pinned))
+                        slots.append(.dormant(TabEntry(path: old.path, key: old.key, pinned: old.pinned)))
                     }
-                    combined.append(matched)
+                    slots.append(.liveSlot)
                 }
             }
-            for entry in reportEntries where !usedIDs.contains(entry.id) {
-                combined.append(entry)
-                usedIDs.insert(entry.id)
+
+            var liveCursor = 0
+            var combined: [TabEntry] = []
+            for slot in slots {
+                switch slot {
+                case .dormant(let entry):
+                    combined.append(entry)
+                case .liveSlot:
+                    if liveCursor < reportEntries.count {
+                        combined.append(reportEntries[liveCursor])
+                        liveCursor += 1
+                    }
+                }
             }
-            reportEntries = combined.filter(\.pinned) + combined.filter { !$0.pinned }
-            l.tabs = reportEntries
-            if !report.active.isEmpty, let activeEntry = reportEntries.first(where: { $0.id == report.active }) {
+            while liveCursor < reportEntries.count {
+                combined.append(reportEntries[liveCursor])
+                liveCursor += 1
+            }
+
+            let finalTabs = combined.filter(\.pinned) + combined.filter { !$0.pinned }
+            l.tabs = finalTabs
+            if !report.active.isEmpty, let activeEntry = finalTabs.first(where: { $0.id == report.active }) {
                 l.touch(activeEntry.key, id: activeEntry.id)
             } else {
                 l.activeID = nil
@@ -404,6 +472,7 @@ private func jsonLine(_ value: Any) -> String {
 func tabsCommand() {
     var book = TabBook()
     book.use("main")
+    var assembler = TabsReportAssembler()
     var gone = Set<String>()
     var requests: [String] = []
     func show() {
@@ -424,7 +493,10 @@ func tabsCommand() {
         case "detach": book.detachLiveIDs()
         case "open": book.reported(rest)
         case "report":
-            if let r = try? JSONDecoder().decode(TabsReport.self, from: Data(rest.utf8)) { book.applyReport(r) }
+            if let r = try? JSONDecoder().decode(TabsReport.self, from: Data(rest.utf8)),
+               let full = assembler.receive(r) {
+                book.applyReport(full)
+            }
         case "active": book.activate(rest)
         case "pin": book.togglePin(rest)
         case "reorder":

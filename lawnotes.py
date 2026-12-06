@@ -177,6 +177,34 @@ def _check_tutorial_target(root_real, rel):
     return target
 
 
+def _tutorial_path_safe(path, root=None):
+    root = NOTES_DIR if root is None else root
+    if not path or not root or os.path.islink(root):
+        return False
+    root_abs = os.path.abspath(root)
+    root_real = os.path.realpath(root)
+    target_abs = os.path.abspath(path)
+    target_real = os.path.realpath(path)
+    if not (target_real == root_real or target_real.startswith(root_real + os.sep)):
+        return False
+    if target_abs == root_abs or target_abs.startswith(root_abs + os.sep):
+        base, rel = root_abs, os.path.relpath(target_abs, root_abs)
+    elif target_abs == root_real or target_abs.startswith(root_real + os.sep):
+        base, rel = root_real, os.path.relpath(target_abs, root_real)
+    else:
+        return False
+    if rel == ".":
+        return not os.path.islink(base)
+    cur = base
+    for part in rel.split(os.sep):
+        if part in ("", ".", ".."):
+            return False
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+    return True
+
+
 def seed_tutorial(reset=False):
     root = tutorial_dir()
     if os.path.islink(root):
@@ -198,8 +226,15 @@ def seed_tutorial(reset=False):
 def activate_tutorial_env(reset=False):
     global NOTES_DIR, HISTORY_DIR, ABBREV_FILE, THEMES_DIR, SETTINGS_FILE, REVISION_FILE, POSITIONS_FILE, TUTORIAL_MODE
     root = seed_tutorial(reset=reset)
+    hist = tutorial_history_dir()
+    hist_parent = os.path.dirname(hist)
+    default_real_hist = os.path.realpath(os.path.expanduser("~/Library/Application Support/lawnotes/history.git"))
+    if (os.path.islink(hist_parent) or os.path.islink(hist)
+            or not _tutorial_path_safe(hist, hist_parent)
+            or os.path.realpath(hist) == default_real_hist):
+        raise ValueError("tutorial history path escapes sandbox")
     NOTES_DIR = root
-    HISTORY_DIR = tutorial_history_dir()
+    HISTORY_DIR = hist
     ABBREV_FILE = os.path.join(root, ".abbreviations.txt")
     THEMES_DIR = os.path.join(root, ".themes")
     SETTINGS_FILE = os.path.join(root, ".settings.json")
@@ -478,14 +513,19 @@ def load_theme(name):
     """(palette, problems) for a theme; NERV if it can't be read."""
     if name in THEMES:
         return THEMES[name], []
+    path = theme_path(name)
+    if TUTORIAL_MODE and not _tutorial_path_safe(path, NOTES_DIR):
+        return THEMES[DEFAULT_THEME], [f"theme “{name}” unavailable in tutorial mode, using {DEFAULT_THEME}"]
     try:
-        with open(theme_path(name), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return parse_theme(f.read())
     except OSError:
         return THEMES[DEFAULT_THEME], [f"theme “{name}” not found, using {DEFAULT_THEME}"]
 
 
 def load_settings():
+    if TUTORIAL_MODE and not _tutorial_path_safe(SETTINGS_FILE, NOTES_DIR):
+        return {}
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             settings = json.load(f)
@@ -495,10 +535,13 @@ def load_settings():
 
 
 def save_setting(key, value):
+    tmp = os.path.join(NOTES_DIR, ".settings.json.saving~")
+    if TUTORIAL_MODE and (not _tutorial_path_safe(SETTINGS_FILE, NOTES_DIR)
+                          or not _tutorial_path_safe(tmp, NOTES_DIR)):
+        raise PermissionError("Tutorial settings path escapes sandbox")
     settings = load_settings()
     settings[key] = value
     os.makedirs(NOTES_DIR, exist_ok=True)
-    tmp = os.path.join(NOTES_DIR, ".settings.json.saving~")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2)
     os.replace(tmp, SETTINGS_FILE)
@@ -689,33 +732,37 @@ def oscola_issues(lines):
     return sorted(issues, key=lambda issue: (issue[0], issue[1]))
 
 
-def _code_line_mask(lines):
-    """Return a list[bool] marking lines inside fenced (``` or ~~~) or indented code blocks."""
-    open_re = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+def _code_and_fn_fence_masks(lines):
+    """Return (code_mask, fn_fence_mask) marking code blocks and fences indented inside footnote defs."""
+    open_re = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
     cont_open_re = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
     close_re = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
-    fn_start_re = re.compile(r"^[ \t]{0,3}\[\^\d+\]:")
-    mask = [False] * len(lines)
+    fn_start_re = re.compile(r"^[ ]{0,3}\[\^\d+\]:")
+    list_re = re.compile(r"^[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+")
+    fn_list_re = re.compile(r"^[ ]{4,7}(?:[-+*]|\d{1,9}[.)])[ \t]+")
+    nested_list_re = re.compile(r"^[ ]+(?:[-+*]|\d{1,9}[.)])[ \t]+")
+
+    n = len(lines)
+    mask = [False] * n
+    fn_fence_mask = [False] * n
     fence = None  # (char, length, inside_fn_cont)
     in_fn_def = False
+    fn_in_list = False
+    in_list = False
     in_indented_code = False
     prev_blank = True
 
     for i, line in enumerate(lines):
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+
         if fence is not None:
             mask[i] = True
+            if fence[2]:
+                fn_fence_mask[i] = True
             cm = close_re.match(line)
             if cm and cm.group(1)[0] == fence[0] and len(cm.group(1)) >= fence[1]:
                 fence = None
-            prev_blank = False
-            continue
-
-        fm = (cont_open_re if in_fn_def else open_re).match(line)
-        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
-            mask[i] = True
-            fence = (fm.group(1)[0], len(fm.group(1)), in_fn_def)
-            if not in_fn_def:
-                in_indented_code = False
             prev_blank = False
             continue
 
@@ -724,23 +771,92 @@ def _code_line_mask(lines):
             prev_blank = True
             continue
 
-        if fn_start_re.match(line):
-            in_fn_def = True
-            in_indented_code = False
-            prev_blank = False
-        elif line.startswith("    ") or line.startswith("\t"):
-            if in_fn_def:
-                mask[i] = False
-            elif in_indented_code or prev_blank:
+        if in_fn_def and indent >= 4:
+            fm = cont_open_re.match(line)
+            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+                mask[i] = True
+                fn_fence_mask[i] = True
+                fence = (fm.group(1)[0], len(fm.group(1)), True)
+                in_indented_code = False
+                prev_blank = False
+                continue
+            if fn_list_re.match(expanded):
+                fn_in_list = True
+                in_indented_code = False
+                prev_blank = False
+                continue
+            code_thresh = 12 if fn_in_list else 8
+            is_list_item = fn_in_list and bool(nested_list_re.match(expanded))
+            if in_indented_code:
+                if indent >= code_thresh:
+                    mask[i] = True
+                else:
+                    in_indented_code = False
+            elif prev_blank and indent >= code_thresh and not is_list_item:
                 in_indented_code = True
                 mask[i] = True
             prev_blank = False
-        else:
-            in_fn_def = False
+            continue
+
+        in_fn_def = False
+        fn_in_list = False
+
+        fm = open_re.match(line)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            mask[i] = True
+            fence = (fm.group(1)[0], len(fm.group(1)), False)
+            in_indented_code = False
+            in_list = False
+            prev_blank = False
+            continue
+
+        if fn_start_re.match(line):
+            in_fn_def = True
+            fn_in_list = False
+            in_list = False
             in_indented_code = False
             prev_blank = False
+            continue
 
-    return mask
+        if list_re.match(line):
+            in_list = True
+            in_indented_code = False
+            prev_blank = False
+            continue
+
+        if in_list:
+            if in_indented_code:
+                if indent >= 8:
+                    mask[i] = True
+                elif indent >= 4:
+                    in_indented_code = False
+                else:
+                    in_indented_code = False
+                    in_list = False
+            elif prev_blank:
+                if indent >= 8 and not nested_list_re.match(expanded):
+                    in_indented_code = True
+                    mask[i] = True
+                elif indent < 4:
+                    in_list = False
+            prev_blank = False
+        else:
+            if in_indented_code:
+                if indent >= 4:
+                    mask[i] = True
+                else:
+                    in_indented_code = False
+            elif prev_blank and indent >= 4:
+                in_indented_code = True
+                mask[i] = True
+            prev_blank = False
+
+    return mask, fn_fence_mask
+
+
+def _code_line_mask(lines):
+    """Return a list[bool] marking lines inside fenced (``` or ~~~) or indented code blocks."""
+    return _code_and_fn_fence_masks(lines)[0]
 
 
 def _mask_footnote_text(line):
@@ -758,22 +874,47 @@ def _mask_footnote_text(line):
     return "".join(clean)
 
 
-def _rewrite_footnote_spans(line, clean, mapping, offset=0, defs_known=True):
-    """Rewrite [^N] and (n X) outside masked regions using right-to-left non-overlapping spans."""
-    fn_ref = re.compile(r"\[\^(\d+)\](?!:)")
-    cross_ref = re.compile(r"(\(\s*n\s+)(\d+)(\s*\))", re.I)
+_FN_REF_RE = re.compile(r"\[\^(\d+)\](?!:)")
+_PAREN_CROSS_RE = re.compile(
+    r"\(\s*(?:see\s+)?n\.?\s+(\d+)(?=\s*(?:[,;.)]|above|below|ante|post|at\b|p\.|pp\.|para))",
+    re.I,
+)
+_PROSE_CROSS_RE = re.compile(r"\b(?:footnote|fn\.?|note)\s+(\d+)\b", re.I)
+_AMBIGUOUS_REF_RE = re.compile(
+    r"(?:\b(?:footnotes|notes|fns?\.?|nn\.?)\s+\d+\s*(?:[-–—,]|and\b|&)"
+    r"|\b(?:footnote|fn\.?|note)\s+\d+\s*(?:[-–—]\s*\d+|(?:and|&)\s+\d+))",
+    re.I,
+)
+
+
+def _iter_footnote_refs(clean, offset=0):
+    """Yield non-overlapping (start, end, num, kind) spans in clean[offset:] relative to offset."""
+    sub = clean[offset:]
+    raw = []
+    for m in _FN_REF_RE.finditer(sub):
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "defref"))
+    for m in _PAREN_CROSS_RE.finditer(sub):
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross"))
+    for m in _PROSE_CROSS_RE.finditer(sub):
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross"))
+    raw.sort(key=lambda item: (item[0], item[1]))
+    out = []
+    last_end = -1
+    for item in raw:
+        if item[0] < last_end:
+            continue
+        out.append(item)
+        last_end = item[1]
+    return out
+
+
+def _rewrite_footnote_spans(line, clean, mapping, offset=0):
+    """Rewrite all recognized footnote refs outside masked regions using mapping."""
     sub = line[offset:]
-    sub_clean = clean[offset:]
     spans = []
-    for m in fn_ref.finditer(sub_clean):
-        num = int(m.group(1))
+    for s, e, num, _ in _iter_footnote_refs(clean, offset=offset):
         if num in mapping:
-            spans.append((m.start(1), m.end(1), str(mapping[num])))
-    for m in cross_ref.finditer(sub_clean):
-        num = int(m.group(2))
-        if num in mapping and (not defs_known or num in mapping):
-            spans.append((m.start(2), m.end(2), str(mapping[num])))
-    spans.sort(key=lambda item: item[0])
+            spans.append((s, e, str(mapping[num])))
     out = sub
     for s, e, rep in reversed(spans):
         out = out[:s] + rep + out[e:]
@@ -781,13 +922,11 @@ def _rewrite_footnote_spans(line, clean, mapping, offset=0, defs_known=True):
 
 
 def renumber_footnotes_checked(lines):
-    """Safely renumber [^N] refs, complete [^N]: blocks, and (n X) refs; return (lines, mapping, error)."""
+    """Safely renumber [^N] refs, complete [^N]: blocks, and cross-refs; return (lines, mapping, error)."""
     fn_def = re.compile(r"^([ \t]{0,3}\[\^)(\d+)(\]:)")
-    fn_ref = re.compile(r"\[\^(\d+)\](?!:)")
-    cross_ref = re.compile(r"(\(\s*n\s+)(\d+)(\s*\))", re.I)
     ibid_re = re.compile(r"\bibid\.?\b", re.I)
 
-    code_mask = _code_line_mask(lines)
+    code_mask, fn_fence_mask = _code_and_fn_fence_masks(lines)
     # Segment lines into ("def", old_num, line_indices) and ("line", idx) entries.
     segments = []
     i = 0
@@ -802,8 +941,7 @@ def renumber_footnotes_checked(lines):
                 j = i + 1
                 while j < n_lines:
                     if code_mask[j]:
-                        # Code blocks inside continuation keep moving with definition only if indented or fenced after indented continuation
-                        if lines[j].startswith(("    ", "\t")) or len(blk) > 1:
+                        if lines[j].startswith(("    ", "\t")) or fn_fence_mask[j]:
                             blk.append(j)
                             j += 1
                             continue
@@ -812,7 +950,7 @@ def renumber_footnotes_checked(lines):
                         k = j
                         while k < n_lines and not lines[k].strip():
                             k += 1
-                        if k < n_lines and not code_mask[k] and lines[k].startswith(("    ", "\t")):
+                        if k < n_lines and (lines[k].startswith(("    ", "\t")) or fn_fence_mask[k]):
                             blk.extend(range(j, k + 1))
                             j = k + 1
                             continue
@@ -835,21 +973,27 @@ def renumber_footnotes_checked(lines):
     def_bodies = {}
     body_refs = set()
     all_cross_refs = set()
+    ambiguous_refs = []
+
+    def _scan_clean(clean, offset=0):
+        amb = _AMBIGUOUS_REF_RE.search(clean[offset:])
+        if amb:
+            ambiguous_refs.append(amb.group(0).strip())
+        for _, _, num, kind in _iter_footnote_refs(clean, offset=offset):
+            if kind == "defref":
+                body_refs.add(num)
+                if num not in seen_ref:
+                    seen_ref.add(num)
+                    ref_order.append(num)
+            else:
+                all_cross_refs.add(num)
 
     for seg in segments:
         if seg[0] == "line":
             idx = seg[1]
             if code_mask[idx]:
                 continue
-            clean = _mask_footnote_text(lines[idx])
-            for rm in fn_ref.finditer(clean):
-                num = int(rm.group(1))
-                body_refs.add(num)
-                if num not in seen_ref:
-                    seen_ref.add(num)
-                    ref_order.append(num)
-            for cm in cross_ref.finditer(clean):
-                all_cross_refs.add(int(cm.group(2)))
+            _scan_clean(_mask_footnote_text(lines[idx]))
         else:
             _, old_num, blk = seg
             if old_num in seen_def:
@@ -863,18 +1007,12 @@ def renumber_footnotes_checked(lines):
                 clean = _mask_footnote_text(lines[li])
                 if bi == 0:
                     dm = fn_def.match(clean)
-                    clean_part = clean[dm.end(3):] if dm else clean
+                    offset = dm.end(3) if dm else 0
+                    clean_part = clean[offset:]
                 else:
                     clean_part = clean
                 body_parts.append(clean_part)
-                for rm in fn_ref.finditer(clean_part):
-                    num = int(rm.group(1))
-                    body_refs.add(num)
-                    if num not in seen_ref:
-                        seen_ref.add(num)
-                        ref_order.append(num)
-                for cm in cross_ref.finditer(clean_part):
-                    all_cross_refs.add(int(cm.group(2)))
+                _scan_clean(clean_part)
             def_bodies[old_num] = "\n".join(body_parts)
 
     ordered = ref_order + [n for n in def_order if n not in seen_ref]
@@ -885,6 +1023,8 @@ def renumber_footnotes_checked(lines):
     changed = any(old != new for old, new in mapping.items())
     defs_in_order = (def_order == sorted(def_order))
     if changed or not defs_in_order:
+        if ambiguous_refs:
+            return list(lines), {}, f"Cannot renumber: ambiguous multi-footnote reference “{ambiguous_refs[0]}”"
         for num in sorted(body_refs):
             if num not in seen_def:
                 return list(lines), {}, f"Cannot renumber: unresolved footnote reference [^{num}]"
@@ -966,7 +1106,7 @@ def renumber_footnotes_checked(lines):
 
 
 def renumber_footnotes(lines):
-    """Renumber [^N] refs, [^N]: defs, and (n X) cross-references sequentially; return (lines, mapping)."""
+    """Renumber [^N] refs, [^N]: defs, and cross-references sequentially; return (lines, mapping)."""
     out, mapping, err = renumber_footnotes_checked(lines)
     if err:
         return list(lines), {}
@@ -1418,6 +1558,8 @@ class Buffer:
         self.disk_mtime = None    # file's mtime when we last read or wrote it
         self.note = None          # message to show after opening (e.g. encoding)
         self.recovery_path = None
+        self.save_failed = False
+        self.last_save_try = 0.0
         self.undo_stack, self.redo_stack = [], []  # (lines, cy, cx, selection anchor)
         self.sel_anchor = None  # the editing pane's selection anchor, kept with each undo step
         self._last_kind, self._last_time = None, 0.0
@@ -1441,6 +1583,8 @@ class Buffer:
         saved elsewhere (another pane or app); in that case ours goes to a conflict copy.
         Returns a message when that happened. Raises OSError if the write fails."""
         note = None
+        if TUTORIAL_MODE and (os.path.islink(self.path) or not _tutorial_path_safe(self.path, NOTES_DIR)):
+            raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
         target = os.path.realpath(self.path)  # write through symlinks
         try:
             st = os.stat(target)
@@ -1449,6 +1593,8 @@ class Buffer:
         if st and st.st_mtime_ns != self.disk_mtime:
             base, ext = os.path.splitext(self.path)
             self.path = target = f"{base} (conflict {datetime.datetime.now():%d %b %H.%M.%S}){ext}"
+            if TUTORIAL_MODE and not _tutorial_path_safe(target, NOTES_DIR):
+                raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
             note = f"This note was changed elsewhere — your version is saved as “{os.path.basename(target)}”"
             st = None
         folder = os.path.dirname(target)
@@ -2372,15 +2518,20 @@ def write_export(name, fmt, render):
                 records = {}
         except (OSError, ValueError, UnicodeError):
             records = {}
-        safe_name = pack_folder_name(str(name)).replace("..", "").strip(" .") or "Export"
-        safe_name = safe_name.replace(os.sep, " ").replace("/", " ").strip() or "Export"
+        safe_name = pack_folder_name(str(name)).replace("\x00", "")
+        safe_name = safe_name.replace(os.sep, " ").replace("/", " ").strip()
+        safe_name = os.path.basename(safe_name).strip()
+        if not safe_name or safe_name in (".", "..") or safe_name.startswith("."):
+            safe_name = "Export"
         export_root = os.path.abspath(EXPORT_DIR)
+        export_real = os.path.realpath(EXPORT_DIR)
         number = 1
         reason = None
         while True:
             filename = safe_name + (f" ({number})" if number > 1 else "") + "." + fmt
             out = os.path.abspath(os.path.join(export_root, filename))
-            if os.path.dirname(out) != export_root:
+            out_real = os.path.realpath(out)
+            if os.path.dirname(out) != export_root or not (out_real.startswith(export_real + os.sep)):
                 raise ExportError("invalid export filename")
             try:
                 old = os.lstat(out)
@@ -2604,8 +2755,11 @@ def export_revision_pack(folder, notes, fmt, tables=False, when=None, details=Fa
 def load_abbreviations(path=None):
     """The built-in abbreviations plus yours ("SHORT = Long form" lines; yours win)."""
     out = dict(DEFAULT_ABBREVIATIONS)
+    target = path or ABBREV_FILE
+    if TUTORIAL_MODE and not _tutorial_path_safe(target, NOTES_DIR):
+        return out
     try:
-        with open(path or ABBREV_FILE, encoding="utf-8") as f:
+        with open(target, encoding="utf-8") as f:
             for line in f:
                 short, sep, long = line.partition("=")
                 if sep and short.strip() and not short.strip().startswith("#") and not abbreviation_problem(short.strip()):
@@ -2636,8 +2790,11 @@ SUGGESTION_LINE = re.compile(r"# [A-Za-z][A-Za-z0-9]* = .*")
 def abbreviation_rejects(path=None):
     """["AC (why)", …] for lines in your list that can't be abbreviations, so aren't used."""
     out = []
+    target = path or ABBREV_FILE
+    if TUTORIAL_MODE and not _tutorial_path_safe(target, NOTES_DIR):
+        return out
     try:
-        with open(path or ABBREV_FILE, encoding="utf-8") as f:
+        with open(target, encoding="utf-8") as f:
             for line in f:
                 short, sep, _ = line.partition("=")
                 short = short.strip()
@@ -2859,6 +3016,8 @@ def merge_progress(*stores):
 def read_progress(path, strict=False):
     """The cards in a progress file; {} if there is none. An unreadable one (half-synced, damaged)
     is also {}, or None when strict, so saving can leave it alone."""
+    if TUTORIAL_MODE and not _tutorial_path_safe(path, NOTES_DIR):
+        return None if strict else {}
     try:
         with open(path, encoding="utf-8") as f:
             cards = json.load(f).get("cards")
@@ -2882,7 +3041,10 @@ def progress_copies():
     except OSError:
         return []
     pattern = re.compile(re.escape(base[:-5]) + r" (?:[2-9]|[1-9][0-9]+)\.json")
-    return [os.path.join(folder, n) for n in sorted(names) if pattern.fullmatch(n)]
+    out = [os.path.join(folder, n) for n in sorted(names) if pattern.fullmatch(n)]
+    if TUTORIAL_MODE:
+        out = [p for p in out if _tutorial_path_safe(p, NOTES_DIR)]
+    return out
 
 
 def load_progress():
@@ -2892,6 +3054,10 @@ def load_progress():
 def save_progress(updates):
     """Merge updates into the progress on disk (read again: another Mac may have written it since)
     and write it so it's never half-written. Returns the merged progress; raises OSError."""
+    tmp = REVISION_FILE + ".saving~"
+    if TUTORIAL_MODE and (not _tutorial_path_safe(REVISION_FILE, NOTES_DIR)
+                          or not _tutorial_path_safe(tmp, NOTES_DIR)):
+        raise PermissionError("Tutorial progress path escapes sandbox")
     current = read_progress(REVISION_FILE, strict=True)
     if current is None:
         raise OSError(errno.EIO, "your saved progress couldn't be read (iCloud may still be syncing it), "
@@ -2900,7 +3066,6 @@ def save_progress(updates):
     copies = {p: cards for p, cards in copies.items() if cards is not None}  # unreadable: kept, not merged
     merged = merge_progress(current, *copies.values(), updates)
     os.makedirs(os.path.dirname(REVISION_FILE), exist_ok=True)
-    tmp = REVISION_FILE + ".saving~"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"version": 1, "cards": merged}, f, indent=1, sort_keys=True, ensure_ascii=False)
@@ -2984,13 +3149,30 @@ class History:
         self.last = 0.0
         self.lock = threading.Lock()
 
+    def _tutorial_history_safe(self):
+        if os.path.islink(NOTES_DIR):
+            return False
+        hist_parent = os.path.dirname(HISTORY_DIR)
+        default_real_hist = os.path.realpath(os.path.expanduser("~/Library/Application Support/lawnotes/history.git"))
+        if (os.path.islink(hist_parent) or os.path.islink(HISTORY_DIR)
+                or not _tutorial_path_safe(HISTORY_DIR, hist_parent)
+                or os.path.realpath(HISTORY_DIR) == default_real_hist):
+            return False
+        if not _tutorial_path_safe(os.path.join(HISTORY_DIR, "info", "exclude"), HISTORY_DIR):
+            return False
+        return True
+
     def git(self, *args):
+        if (self.isolated or TUTORIAL_MODE) and not self._tutorial_history_safe():
+            raise PermissionError("tutorial history path escapes sandbox")
         return subprocess.run(
             [self.git_exe, f"--git-dir={HISTORY_DIR}", f"--work-tree={os.path.realpath(NOTES_DIR)}", "-c", "user.name=lawnotes",
              "-c", "user.email=lawnotes@localhost", "-c", "core.quotepath=off", "-c", "commit.gpgsign=false", *args],
             capture_output=True, timeout=60)
 
     def _ensure(self):
+        if (self.isolated or TUTORIAL_MODE) and not self._tutorial_history_safe():
+            raise PermissionError("tutorial history path escapes sandbox")
         if not os.path.exists(os.path.join(HISTORY_DIR, "HEAD")):
             os.makedirs(os.path.dirname(HISTORY_DIR), exist_ok=True)
             subprocess.run([self.git_exe, "init", "-q", "--bare", HISTORY_DIR], check=True, capture_output=True, timeout=30)
@@ -3464,12 +3646,44 @@ class App:
         self._ensure_tabs()
         self.tabs[self.tab_index].resizing = value
 
+    @property
+    def save_failed(self):
+        b = getattr(self, "buf", None)
+        if b is not None:
+            return getattr(b, "save_failed", False)
+        return getattr(self, "_save_failed", False)
+
+    @save_failed.setter
+    def save_failed(self, value):
+        val = bool(value)
+        self._save_failed = val
+        b = getattr(self, "buf", None)
+        if b is not None:
+            b.save_failed = val
+
+    @property
+    def last_save_try(self):
+        b = getattr(self, "buf", None)
+        if b is not None:
+            return getattr(b, "last_save_try", 0.0)
+        return getattr(self, "_last_save_try", 0.0)
+
+    @last_save_try.setter
+    def last_save_try(self, value):
+        val = float(value)
+        self._last_save_try = val
+        b = getattr(self, "buf", None)
+        if b is not None:
+            b.last_save_try = val
+
     def __init__(self, scr, tutorial=False):
         self.scr = scr
         self.buf = None
         self._tab_seq = 0
         self._inbox_signal = False
         self._reported_tabs = None
+        self._tabs_report_gen = 0
+        self._deferred_nav_cmds = None
         self._oscola_cache = {}
         self.tab_row = None
         self._tab_clicks = []
@@ -3483,7 +3697,7 @@ class App:
         self.want_x = None
         self.rows, self.left, self.wrapw = 20, 0, 80
         self.msg, self.msg_until = "", 0.0
-        self.save_failed, self.last_save_try, self.recovery_path = False, 0.0, None
+        self._save_failed, self._last_save_try, self.recovery_path = False, 0.0, None
         self.search = ""
         self.clip, self.cutting = [], False
         self._hl = {}
@@ -3642,12 +3856,20 @@ class App:
 
     # Files
     def list_notes(self):
+        in_tut = self.tutorial_mode or TUTORIAL_MODE
+        if in_tut and os.path.islink(NOTES_DIR):
+            return []
         found = []
         for root, dirs, files in os.walk(NOTES_DIR):
-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            if in_tut:
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(root, d)))
+            else:
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
             for f in files:
                 if f.endswith(NOTE_EXTS) and not f.startswith("."):
                     p = os.path.join(root, f)
+                    if in_tut and (os.path.islink(p) or not _tutorial_path_safe(p, NOTES_DIR)):
+                        continue
                     found.append((os.path.getmtime(p), os.path.relpath(p, NOTES_DIR), p))
         found.sort(reverse=True)
         return found
@@ -3656,6 +3878,11 @@ class App:
         """Note where the cursor is in the open note, for next time (at most 300 notes)."""
         b = self.buf
         if not b:
+            return
+        if (self.tutorial_mode or TUTORIAL_MODE) and (
+            not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR)
+            or not _tutorial_path_safe(POSITIONS_FILE + ".tmp", NOTES_DIR)
+        ):
             return
         try:
             with open(POSITIONS_FILE) as f:
@@ -3667,7 +3894,7 @@ class App:
         positions[key] = [b.cy, b.cx]
         positions = dict(list(positions.items())[-300:])
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
+            os.makedirs(os.path.dirname(POSITIONS_FILE), exist_ok=True)
             with open(POSITIONS_FILE + ".tmp", "w") as f:
                 json.dump(positions, f)
             os.replace(POSITIONS_FILE + ".tmp", POSITIONS_FILE)
@@ -3675,6 +3902,8 @@ class App:
             pass
 
     def recall_position(self):
+        if (self.tutorial_mode or TUTORIAL_MODE) and not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR):
+            return
         try:
             with open(POSITIONS_FILE) as f:
                 cy, cx = json.load(f)[os.path.realpath(self.buf.path)]
@@ -3685,6 +3914,9 @@ class App:
             pass
 
     def open(self, path, create=True):
+        if (self.tutorial_mode or TUTORIAL_MODE) and not _tutorial_path_safe(path, NOTES_DIR):
+            self.say("Tutorial mode only opens notes inside the tutorial folder", 6)
+            return False
         if not create and not os.path.isfile(path):
             return False
         leaving = not (self.buf and os.path.realpath(self.buf.path) == os.path.realpath(path))
@@ -3732,11 +3964,13 @@ class App:
         b = self.buf
         if not b:
             return True
-        self.last_save_try = time.time()
+        b.last_save_try = time.time()
+        self._last_save_try = b.last_save_try
         try:
             note = b.save()
         except OSError as e:
-            self.save_failed = True
+            b.save_failed = True
+            self._save_failed = True
             self.say(f"SAVE FAILED ({e.strerror or e}) — {self.write_recovery()}", 3600)
             return False
         if os.path.realpath(b.path) == os.path.realpath(ABBREV_FILE):
@@ -3751,9 +3985,10 @@ class App:
             self.say(note, 12)
         elif theme_ok:
             self.say(f"Theme “{self.theme}” updated ✓")
-        elif theme_ok is None and (self.save_failed or announce):
+        elif theme_ok is None and (b.save_failed or announce):
             self.say("Saved ✓")
-        self.save_failed = False
+        b.save_failed = False
+        self._save_failed = False
         b.recovery_path = None
         self.recovery_path = None
         self._cases = (0.0, None, None)
@@ -3822,6 +4057,13 @@ class App:
             self._cases = (0.0, None, None)
             self.say("This note changed on another Mac or in another app — reloaded", 8)
 
+    SESSION_MAX_FILE_BYTES = 64 * 1024
+    SESSION_MAX_FILES_PER_PASS = 64
+    SESSION_MAX_CMDS_PER_PASS = 64
+    SESSION_FENCE_STALE_SECS = 5.0
+    _SESSION_FENCED_RE = re.compile(r"^fenced-(\d+)-.+\.json$")
+    _SESSION_SEQ_RE = re.compile(r"^(\d+)(?:-|\.)")
+
     def _run_session_cmd(self, cmd):
         if not isinstance(cmd, dict):
             return
@@ -3829,13 +4071,21 @@ class App:
         if not isinstance(name, str):
             return
         raw_id = cmd.get("id")
-        cmd_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        if raw_id is not None and not (isinstance(raw_id, str) and raw_id):
+            return
         raw_idx = cmd.get("index")
-        cmd_idx = raw_idx if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)) else None
+        if raw_idx is not None and not (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)):
+            return
         raw_path = cmd.get("path")
-        cmd_path = raw_path if isinstance(raw_path, str) and raw_path else None
+        if raw_path is not None and not (isinstance(raw_path, str) and raw_path):
+            return
         raw_line = cmd.get("line")
-        cmd_line = raw_line if (isinstance(raw_line, int) and not isinstance(raw_line, bool)) else None
+        if raw_line is not None and not (isinstance(raw_line, int) and not isinstance(raw_line, bool)):
+            return
+        raw_pinned = cmd.get("pinned")
+        if raw_pinned is not None and not isinstance(raw_pinned, bool):
+            return
+        cmd_id, cmd_idx, cmd_path, cmd_line = raw_id, raw_idx, raw_path, raw_line
         target = cmd_id if cmd_id is not None else (cmd_idx if cmd_idx is not None else cmd_path)
 
         if name == "open":
@@ -3846,7 +4096,7 @@ class App:
             if not path:
                 return
             if cmd.get("new_tab"):
-                self.new_tab(path, pinned=bool(cmd.get("pinned", False)))
+                self.new_tab(path, pinned=bool(raw_pinned))
                 return
             idx = self._resolve_tab(path)
             if idx is not None and not cmd.get("in_active"):
@@ -3854,24 +4104,26 @@ class App:
                 return
             self.goto(path, cmd_line, create=allow_create)
             if "pinned" in cmd and self.buf and os.path.realpath(self.buf.path) == os.path.realpath(path):
-                self.pin_tab(self.tab_index, pinned=bool(cmd.get("pinned")))
+                self.pin_tab(self.tab_index, pinned=bool(raw_pinned))
         elif name == "new_tab":
             if cmd_path is not None:
                 path = session_note_path(cmd_path, allow_create=True, tutorial=self.tutorial_mode)
                 if not path:
                     return
-                self.new_tab(path, pinned=bool(cmd.get("pinned", False)))
+                self.new_tab(path, pinned=bool(raw_pinned))
             else:
-                self.new_tab(None, pinned=bool(cmd.get("pinned", False)))
+                self.new_tab(None, pinned=bool(raw_pinned))
         elif name == "switch_tab":
-            self.switch_tab(target)
+            if target is not None:
+                self.switch_tab(target)
         elif name == "close_tab":
             self.close_tab(target)
         elif name == "pin_tab":
-            self.pin_tab(target, pinned=cmd.get("pinned"))
+            self.pin_tab(target, pinned=raw_pinned)
         elif name == "reorder_tab":
-            if target is not None and cmd_idx is not None:
-                self.reorder_tab(target, cmd_idx)
+            src_target = cmd_id if cmd_id is not None else cmd_path
+            if src_target is not None and cmd_idx is not None:
+                self.reorder_tab(src_target, cmd_idx)
         elif name == "close_others":
             self.close_other_tabs(target)
         elif name == "duplicate_tab":
@@ -3885,21 +4137,45 @@ class App:
         elif name == "export_attack_sheet":
             self.export_attack_sheet()
 
-    def _read_session_chunks(self):
+    def _read_session_chunks(self, max_seq=None):
         if not SESSION_FILE:
             return []
         chunks = []
         if os.path.isdir(SESSION_FILE):
             try:
-                names = sorted(n for n in os.listdir(SESSION_FILE) if n.endswith(".json") and not n.startswith("."))
+                names = [n for n in os.listdir(SESSION_FILE) if n.endswith(".json") and not n.startswith(".")]
             except OSError:
                 return []
+            eligible = []
+            now = time.time()
             for name in names:
+                m = self._SESSION_FENCED_RE.match(name)
+                if m:
+                    seq = int(m.group(1))
+                    if max_seq is not None and seq <= max_seq:
+                        eligible.append(((seq, 1, name), name))
+                    elif max_seq is None:
+                        fpath = os.path.join(SESSION_FILE, name)
+                        try:
+                            if now - os.stat(fpath).st_mtime > self.SESSION_FENCE_STALE_SECS:
+                                os.remove(fpath)
+                                log(f"session cmd stale fenced file dropped: {name}")
+                        except OSError:
+                            pass
+                else:
+                    sm = self._SESSION_SEQ_RE.match(name)
+                    seq = int(sm.group(1)) if sm else -1
+                    eligible.append(((seq, 0, name), name))
+            eligible.sort(key=lambda item: item[0])
+            if len(eligible) > self.SESSION_MAX_FILES_PER_PASS:
+                eligible = eligible[:self.SESSION_MAX_FILES_PER_PASS]
+                self._inbox_signal = True
+            for _, name in eligible:
                 fpath = os.path.join(SESSION_FILE, name)
                 raw = b""
                 try:
                     with open(fpath, "rb") as f:
-                        raw = f.read()
+                        raw = f.read(self.SESSION_MAX_FILE_BYTES + 1)
                 except OSError:
                     continue
                 finally:
@@ -3907,6 +4183,9 @@ class App:
                         os.remove(fpath)
                     except OSError:
                         pass
+                if len(raw) > self.SESSION_MAX_FILE_BYTES:
+                    log(f"session cmd oversized ({name}: >{self.SESSION_MAX_FILE_BYTES} bytes)")
+                    continue
                 try:
                     chunks.append(raw.decode("utf-8"))
                 except UnicodeDecodeError as e:
@@ -3920,7 +4199,7 @@ class App:
         raw = b""
         try:
             with open(taking, "rb") as f:
-                raw = f.read()
+                raw = f.read(self.SESSION_MAX_FILE_BYTES + 1)
         except OSError:
             return []
         finally:
@@ -3928,19 +4207,17 @@ class App:
                 os.remove(taking)
             except OSError:
                 pass
+        if len(raw) > self.SESSION_MAX_FILE_BYTES:
+            log(f"session cmd oversized (>{self.SESSION_MAX_FILE_BYTES} bytes)")
+            return []
         try:
             return [raw.decode("utf-8")]
         except UnicodeDecodeError as e:
             log(f"session cmd bad utf-8: {e}")
             return []
 
-    def _consume_session_file(self, discard=False):
-        chunks = self._read_session_chunks()
-        if not chunks:
-            return False
-        self._reported_tabs = None
-        if discard:
-            return True
+    def _parse_session_chunks(self, chunks):
+        out = []
         for text in chunks:
             stripped = text.strip()
             if not stripped:
@@ -3953,7 +4230,9 @@ class App:
                     parsed_cmds = cmds_val if isinstance(cmds_val, list) else [parsed]
                 elif isinstance(parsed, list):
                     parsed_cmds = parsed
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError) as e:
+                if isinstance(e, RecursionError):
+                    log(f"session cmd nested json rejected: {e}")
                 parsed_cmds = None
             if parsed_cmds is None:
                 parsed_cmds = []
@@ -3963,14 +4242,43 @@ class App:
                         continue
                     try:
                         parsed_cmds.append(json.loads(line))
-                    except (ValueError, TypeError) as e:
+                    except (ValueError, TypeError, RecursionError) as e:
                         log(f"session cmd bad json: {e}")
             for item in parsed_cmds:
-                try:
-                    self._run_session_cmd(item)
-                except Exception as e:
-                    log(f"session cmd failed: {type(e).__name__}: {e}")
+                out.append(item)
+                if len(out) >= self.SESSION_MAX_CMDS_PER_PASS:
+                    log(f"session cmd pass truncated at {self.SESSION_MAX_CMDS_PER_PASS}")
+                    return out
+        return out
+
+    def _consume_session_file(self, discard=False, max_seq=None):
+        chunks = self._read_session_chunks(max_seq=max_seq)
+        if not chunks:
+            return False
+        self._reported_tabs = None
+        if discard:
+            return True
+        for item in self._parse_session_chunks(chunks):
+            try:
+                self._run_session_cmd(item)
+            except Exception as e:
+                log(f"session cmd failed: {type(e).__name__}: {e}")
         return True
+
+    def _drain_modal_inbox(self, allow_nav=False, max_seq=None):
+        chunks = self._read_session_chunks(max_seq=max_seq)
+        if not chunks:
+            return []
+        self._reported_tabs = None
+        if not allow_nav:
+            if REPORT_TABS:
+                self.report_tabs(note=False)
+            return []
+        cmds = self._parse_session_chunks(chunks)
+        nav = [c for c in cmds if isinstance(c, dict) and c.get("cmd") in ("open", "new_tab", "switch_tab")]
+        if not nav and REPORT_TABS:
+            self.report_tabs(note=False)
+        return nav
 
     def check_inbox(self):
         """Requests from the launcher ("open this note") and host-window session commands."""
@@ -3999,9 +4307,9 @@ class App:
 
     def autosave(self):
         b, now = self.buf, time.time()
-        if not b.dirty:
+        if not b or not b.dirty:
             return
-        if self.save_failed and now - self.last_save_try < 10:
+        if b.save_failed and now - b.last_save_try < 10:
             return  # retry a failing save every 10 s, not every keystroke
         if now - b.changed_at >= AUTOSAVE_AFTER or now - (b.dirty_since or now) >= AUTOSAVE_MAX:
             self.safe_save()
@@ -4024,7 +4332,7 @@ class App:
         self.recovery_path = getattr(self.buf, "recovery_path", None)
         self.say("Start typing · ^O opens notes · ^T inserts a template · ^G shows shortcuts", 8)
 
-    def open_picker(self, pane=None):
+    def open_picker(self, pane=None, defer_nav=False):
         """The note list (inside a pane when given): open a note or make a new one."""
         notes = self.list_notes()
 
@@ -4046,9 +4354,17 @@ class App:
                            "No notes yet. Type a name and press Enter.",
                            guide="New note or folder: type Folder/Name to make it, e.g. Contract/Offer "
                                  "makes the Contract folder (Contract/Offer/Postal rule nests deeper).",
-                           pane=pane, enter="open")
+                           pane=pane, enter="open", allow_nav=(pane is None))
         if choice is None:
             return False
+        if isinstance(choice, tuple) and choice[0] == "_session_nav":
+            nav_cmds = choice[1]
+            if defer_nav:
+                self._deferred_nav_cmds = nav_cmds
+                return False
+            for cmd in nav_cmds:
+                self._run_session_cmd(cmd)
+            return self.buf is not None
         action, arg = choice
         if action == "new":
             try:
@@ -4209,21 +4525,42 @@ class App:
             for item in items:
                 item["preview"] = ""
             payload = _encode_tabs(items)
-        if len(payload.encode("utf-8")) > max_bytes:
-            trimmed = list(items)
-            while len(trimmed) > 1 and len(_encode_tabs(trimmed).encode("utf-8")) > max_bytes:
-                drop_idx = next((i for i, it in enumerate(trimmed) if it["id"] != active_id and not it["pinned"]), None)
-                if drop_idx is None:
-                    drop_idx = next((i for i, it in enumerate(trimmed) if it["id"] != active_id), None)
-                if drop_idx is None:
-                    break
-                trimmed.pop(drop_idx)
-            payload = _encode_tabs(trimmed)
+        if len(payload.encode("utf-8")) <= max_bytes:
+            if payload == self._reported_tabs:
+                return
+            self._reported_tabs = payload
+            sys.stdout.write("\x1b]7770;" + payload + "\x07")
+            sys.stdout.flush()
+            return
         if payload == self._reported_tabs:
             return
-        self._reported_tabs = payload
-        sys.stdout.write("\x1b]7770;" + payload + "\x07")
+        next_gen = getattr(self, "_tabs_report_gen", 0) + 1
+
+        def _encode_chunk(chunk_items, part_idx, total_cnt):
+            return json.dumps(
+                {"active": active_id, "gen": next_gen, "part": part_idx, "total": total_cnt, "tabs": chunk_items},
+                separators=(",", ":"), sort_keys=True,
+            )
+
+        chunks = []
+        cur = []
+        n_items = len(items)
+        for item in items:
+            candidate = cur + [item]
+            if cur and len(_encode_chunk(candidate, n_items, n_items).encode("utf-8")) > max_bytes:
+                chunks.append(cur)
+                cur = [item]
+            else:
+                cur = candidate
+        if cur:
+            chunks.append(cur)
+        self._tabs_report_gen = next_gen
+        total = len(chunks)
+        for part_idx, chunk in enumerate(chunks):
+            frame = _encode_chunk(chunk, part_idx, total)
+            sys.stdout.write("\x1b]7770;" + frame + "\x07")
         sys.stdout.flush()
+        self._reported_tabs = payload
 
     def refresh(self, note=True):
         """Send the screen as one synchronised update, so the terminal never shows a half-drawn
@@ -4312,18 +4649,28 @@ class App:
 
     def _trim_tabs(self):
         active_tab = self.tabs[self.tab_index]
+        closed = []
         while len(self.tabs) > self.MAX_TABS:
             candidates = [t for t in self.tabs if t is not active_tab and not t.pinned and not self._tab_dirty(t)]
             if not candidates:
                 break
             victim = min(candidates, key=lambda t: t.last_used)
+            vb = victim.pane.buf
+            if vb is not None:
+                closed.append(os.path.splitext(os.path.basename(vb.path))[0])
+                with self.viewing(victim.pane):
+                    self.remember_position()
             self.tabs.remove(victim)
         self.tab_index = self.tabs.index(active_tab)
+        if closed and time.time() >= self.msg_until:
+            shown = ", ".join(closed[:2]) + (f" (+{len(closed) - 2} more)" if len(closed) > 2 else "")
+            self.say(f"Tab limit ({self.MAX_TABS}) reached — closed {shown}", 5)
 
     def switch_tab(self, ref):
         idx = self._resolve_tab(ref)
         if idx is None or idx == self.tab_index:
             return False
+        self.save_if_dirty()
         self.store_view()
         self.tab_index = idx
         self.tabs[idx].last_used = time.monotonic()
@@ -4336,6 +4683,14 @@ class App:
         return False
 
     def new_tab(self, path=None, pinned=False):
+        if path and len(self.tabs) == 1 and self.buf is None and self.tabs[0].pane.buf is None:
+            self.goto(path, None, create=True)
+            if self.buf is not None:
+                self.tabs[0].pinned = bool(pinned)
+                return True
+            return False
+        if self.buf is not None:
+            self.save_if_dirty()
         self.store_view()
         prev_tab = self.tabs[self.tab_index]
         tab = self._make_tab(pinned=pinned)
@@ -4352,12 +4707,18 @@ class App:
             if self.buf is not None:
                 self._trim_tabs()
                 return True
-        elif self.open_picker():
+        elif self.open_picker(defer_nav=True):
             self._trim_tabs()
             return True
         self.tabs.remove(tab)
         self.tab_index = self.tabs.index(prev_tab)
         self.load_view(self.tabs[self.tab_index].pane)
+        nav_cmds = getattr(self, "_deferred_nav_cmds", None)
+        if nav_cmds:
+            self._deferred_nav_cmds = None
+            for cmd in nav_cmds:
+                self._run_session_cmd(cmd)
+            return True
         return False
 
     def close_tab(self, ref=None):
@@ -4935,6 +5296,8 @@ class App:
                     break
             if seq == "[200~":
                 return ("paste", self.read_paste())
+            if seq.startswith("[7770;") and seq.endswith("~") and seq[6:-1].isdigit():
+                return ("inbox", int(seq[6:-1]))
             if seq.startswith("[<") and sgr_mouse(seq[2:]):  # SGR mouse report
                 return ("mouse", sgr_mouse(seq[2:]))
             if seq not in CSI_KEYS:
@@ -4972,8 +5335,7 @@ class App:
             k = self.get_key()
             if self._inbox_signal or k is None:
                 self._inbox_signal = False
-                if self._consume_session_file(discard=True) and REPORT_TABS:
-                    self.report_tabs(note=False)
+                self._drain_modal_inbox(allow_nav=False)
             if k is None:
                 continue
             if k in ENTER:
@@ -4982,6 +5344,9 @@ class App:
                 r = self.read_escape()
                 if r is None:
                     return None
+                if r[0] == "inbox":
+                    self._drain_modal_inbox(allow_nav=False, max_seq=r[1])
+                    continue
                 if r[0] == "paste":
                     text += clean_text(r[1]).split("\n")[0]
             elif k in ("\x03", "\x07", "\x11"):
@@ -4991,13 +5356,18 @@ class App:
             elif isinstance(k, str) and k.isprintable():
                 text += k
 
-    def pick(self, title, build, empty_hint="", guide="", pane=None, on_key=None, enter="choose"):
+    def pick(self, title, build, empty_hint="", guide="", pane=None, on_key=None, enter="choose", allow_nav=False):
         """Filterable list, full screen or inside a pane (the other panes stay in view).
         build(query) -> [(label, value)]. Click an item or press Enter. Returns value or None.
         `enter` is the verb the footer gives for Enter (open, jump, export...); the guide must not repeat it."""
         self._pick_quit = False
         query, sel, off, pressed_on = "", 0, 0, None
         while True:
+            if allow_nav and (self._inbox_signal or SESSION_FILE):
+                self._inbox_signal = False
+                nav = self._drain_modal_inbox(allow_nav=True)
+                if nav:
+                    return ("_session_nav", nav)
             items = build(query)
             sel = max(0, min(sel, len(items) - 1))
             if pane:
@@ -5035,8 +5405,9 @@ class App:
             k = self.get_key()
             if self._inbox_signal or k is None:
                 self._inbox_signal = False
-                if self._consume_session_file(discard=True) and REPORT_TABS:
-                    self.report_tabs(note=False)
+                nav = self._drain_modal_inbox(allow_nav=allow_nav)
+                if nav:
+                    return ("_session_nav", nav)
             if k is None or k == curses.KEY_RESIZE:
                 continue
             if k in ENTER:
@@ -5048,6 +5419,11 @@ class App:
                 r = self.read_escape()
                 if r is None:
                     return None
+                if r[0] == "inbox":
+                    nav = self._drain_modal_inbox(allow_nav=allow_nav, max_seq=r[1])
+                    if nav:
+                        return ("_session_nav", nav)
+                    continue
                 if r[0] == "paste":
                     query, sel = query + clean_text(r[1]).split("\n")[0], 0
                 if r[0] == "mouse":
@@ -5299,10 +5675,16 @@ class App:
             self.put(H - 1, 1, (more + "any other key closes help")[:W - 2], self.A["dim"])
             self.refresh(note=False)
             k = self.get_key()
+            if self._inbox_signal or k is None:
+                self._inbox_signal = False
+                self._drain_modal_inbox(allow_nav=False)
             if k is None or k == curses.KEY_RESIZE:
                 continue
             if k == "\x1b":
                 r = self.read_escape()
+                if r and r[0] == "inbox":
+                    self._drain_modal_inbox(allow_nav=False, max_seq=r[1])
+                    continue
                 if r and r[0] == "key" and r[1] in (curses.KEY_UP, curses.KEY_DOWN):
                     k = r[1]
                 else:
@@ -5336,10 +5718,12 @@ class App:
         seen_real = set()
         for _, rel, path in self.list_notes():
             rk = os.path.realpath(path)
+            if rk in seen_real:
+                continue
             seen_real.add(rk)
             if only is not None and path not in only:
                 continue
-            b = live.pop(rk, None)
+            b = live.get(rk)
             if b is not None:
                 out.append((path, rel, b.lines))
             else:
@@ -5352,7 +5736,8 @@ class App:
                 continue
             b = live.get(rk)
             if b is not None and (only is None or b.path in only):
-                out.insert(0, (b.path, os.path.basename(b.path), b.lines))
+                rel = os.path.relpath(b.path, NOTES_DIR) if inside_notes(b.path) else os.path.basename(b.path)
+                out.insert(0, (b.path, rel, b.lines))
         return out
 
     def goto(self, path, line=None, col=0, create=True):
@@ -5738,9 +6123,15 @@ class App:
             top = self.draw_card(card, shown, top, f"{name} · {done + 1} of {done + len(queue)}",
                                  card["id"] not in progress)
             key = self.get_key()
+            if self._inbox_signal or key is None:
+                self._inbox_signal = False
+                self._drain_modal_inbox(allow_nav=False)
             if key is None or key == curses.KEY_RESIZE:
                 continue
             key = self.normalise(key)
+            if isinstance(key, tuple) and key[0] == "inbox":
+                self._drain_modal_inbox(allow_nav=False, max_seq=key[1])
+                continue
             if key in ("esc", "\x03", "\x07", "\x11"):
                 break
             if not shown:
@@ -6119,11 +6510,17 @@ class App:
             self.put(H - 1, 1, question[:W - 2], self.A["h"])
             self.refresh()
             k = self.get_key()
+            if self._inbox_signal or k is None:
+                self._inbox_signal = False
+                self._drain_modal_inbox(allow_nav=False)
             if k is None or k == curses.KEY_RESIZE:
                 continue
             if k == "\x1b":
-                if self.read_escape() is None:
+                r = self.read_escape()
+                if r is None:
                     return None
+                if r[0] == "inbox":
+                    self._drain_modal_inbox(allow_nav=False, max_seq=r[1])
                 continue  # a click or a paste: not an answer
             if k in ("\x03", "\x07", "\x11"):
                 return None
@@ -6416,6 +6813,9 @@ class App:
         """Option+A: your list of abbreviations in a pane beside the note (below it when the pane is
         narrow), ending with suggestions from the shorthand your notes already use. With a phrase
         selected, a new line for it waits for you to type its short form. Saving it applies it."""
+        if (self.tutorial_mode or TUTORIAL_MODE) and not _tutorial_path_safe(ABBREV_FILE, NOTES_DIR):
+            self.say("Tutorial mode cannot edit abbreviations outside the tutorial folder", 6)
+            return
         phrase = self.selected_text().strip() if self.selection() else ""
         if "\n" in phrase or len(phrase) > 80:
             phrase = ""
@@ -6487,17 +6887,46 @@ class App:
     def folder_notes(self, folder):
         """[(name, lines), ...] for every note in folder, by name.
         A note open in a pane is taken as it is on screen, including edits not saved yet."""
-        open_lines = {os.path.realpath(b.path): b.lines for _, b in self.buffers()}
+        live = {}
+        order_live = []
+        if self.buf:
+            rk = os.path.realpath(self.buf.path)
+            live[rk] = self.buf
+            order_live.append(rk)
+        for _, b in self.buffers():
+            rk = os.path.realpath(b.path)
+            if rk not in live:
+                live[rk] = b
+                order_live.append(rk)
         notes = []
+        seen_real = set()
         for name, path in notes_in_folder(self.list_notes(), folder):
-            lines = open_lines.get(os.path.realpath(path))
-            if lines is None:
+            rk = os.path.realpath(path)
+            if rk in seen_real:
+                continue
+            seen_real.add(rk)
+            b = live.get(rk)
+            if b is not None:
+                lines = b.lines
+            else:
                 try:
                     lines = read_note(path)[0]
                 except OSError:
                     continue
             notes.append((name, lines))
-        return notes
+        folder_norm = folder.replace(os.sep, "/").strip("/")
+        prefix = folder_norm + "/"
+        for rk in order_live:
+            if rk in seen_real:
+                continue
+            b = live[rk]
+            if not inside_notes(b.path) or os.path.basename(b.path).startswith("."):
+                continue
+            rel = os.path.relpath(b.path, NOTES_DIR).replace(os.sep, "/")
+            if rel.startswith(prefix):
+                seen_real.add(rk)
+                notes.append((pack_note_name(rel, folder_norm), b.lines))
+        return sorted(notes, key=lambda it: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", it[0])])
 
     def _write_markdown_export(self, name, content, label):
         self.safe_save()
@@ -6838,9 +7267,15 @@ class App:
                 pass
             self.refresh()
             key = self.get_key()
+            if self._inbox_signal or key is None:
+                self._inbox_signal = False
+                self._drain_modal_inbox(allow_nav=False)
             if key is None or key == curses.KEY_RESIZE:
                 continue
             key = self.normalise(key)
+            if isinstance(key, tuple) and key[0] == "inbox":
+                self._drain_modal_inbox(allow_nav=False, max_seq=key[1])
+                continue
             if key in ("esc", "\x03", "\x07", "\x11"):
                 return
             if key == curses.KEY_UP:
@@ -6917,7 +7352,7 @@ class App:
             r = self.read_escape()
             if r is None:
                 return "esc"
-            if r[0] in ("paste", "mouse"):
+            if r[0] in ("paste", "mouse", "inbox"):
                 return r
             if r[0] == "alt":
                 return {"b": "word-left", "f": "word-right", "e": "export", "d": "split-right",
@@ -6955,6 +7390,9 @@ class App:
         self._last_norm_key = key
         if key is None:
             return
+        if isinstance(key, tuple) and key[0] == "inbox":
+            self._consume_session_file(max_seq=key[1])
+            return "inbox"
         b = self.buf
         self.flash = None
         if not (isinstance(key, tuple) and key[0] == "mouse" and key[1][0] & 64):
@@ -7146,21 +7584,7 @@ class App:
             if time.time() >= self.msg_until:
                 self.say("Tip: ^G shows every shortcut")
 
-            def drain_pending_keys():
-                for _ in range(500):
-                    self.scr.timeout(0)
-                    pending = self.get_key()
-                    self.scr.timeout(1000)
-                    if pending is None:
-                        return False
-                    if self.handle(pending) == "quit":
-                        return True
-                return False
-
             while True:
-                if self._inbox_signal and drain_pending_keys():
-                    self.exit_reason = "quit with ^Q"
-                    break
                 self.check_inbox()
                 if self.speller:
                     self.speller.poll()
@@ -7180,8 +7604,11 @@ class App:
                 # Apply everything already typed before redrawing, so fast typing never queues
                 quit = False
                 for _ in range(500):
-                    if self.handle(key) == "quit":
+                    res = self.handle(key)
+                    if res == "quit":
                         quit = True
+                        break
+                    if res == "inbox":
                         break
                     self.scr.timeout(0)
                     key = self.get_key()
@@ -7191,9 +7618,10 @@ class App:
                 if quit:
                     self.exit_reason = "quit with ^Q"
                     break
-                for pane, _ in self.buffers():
-                    with self.viewing(pane):
-                        self.autosave()
+                for pane, b in self.buffers():
+                    if b.dirty:
+                        with self.viewing(pane):
+                            self.autosave()
         finally:
             for pane, b in self.buffers():
                 with self.viewing(pane):
@@ -7254,7 +7682,7 @@ def note_path(name):
     path = os.path.normpath(os.path.join(NOTES_DIR, name.strip().strip("/")))
     if not path.endswith(NOTE_EXTS):
         path += ".md"
-    if not inside_notes(path):
+    if not inside_notes(path) or (TUTORIAL_MODE and not _tutorial_path_safe(path, NOTES_DIR)):
         raise ValueError(f"“{name}” would be outside the notes folder")
     parts = os.path.relpath(path, NOTES_DIR).split(os.sep)
     if any(part.startswith(".") for part in parts):
@@ -7317,7 +7745,7 @@ def session_note_path(raw_path, allow_create=False, tutorial=False):
         log(f"ignored invalid session path {raw_path!r}: {e}")
         return None
     if tutorial or TUTORIAL_MODE:
-        if inside_notes(path):
+        if _tutorial_path_safe(path, NOTES_DIR):
             return path
         log("ignored session path outside tutorial sandbox: " + repr(path))
         return None

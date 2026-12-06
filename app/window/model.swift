@@ -96,6 +96,8 @@ final class Terminal {
     /// none is shown. Everything else in an OSC is swallowed.
     var onNoteReport: ((String) -> Void)?
     var onTabsReport: ((Data) -> Void)?
+    var onOSCTooLong: (() -> Void)?
+    private(set) var oscTooLongCount = 0
 
     private var stash: [Cell] = []   // the main screen while the alternate one is shown
     private var pen = Pen()
@@ -161,8 +163,17 @@ final class Terminal {
 
     private func endString(complete: Bool) {
         state = .ground
-        defer { inOSC = false; oscBytes = []; oscTooLong = false }
-        if complete, inOSC, !oscTooLong { oscCommand(oscBytes) }
+        let wasOSC = inOSC
+        let tooLong = oscTooLong
+        let body = oscBytes
+        inOSC = false; oscBytes = []; oscTooLong = false
+        guard complete, wasOSC else { return }
+        if tooLong {
+            oscTooLongCount += 1
+            onOSCTooLong?()
+            return
+        }
+        oscCommand(body)
     }
 
     /// `7;file://HOST/percent-encoded/path`, `7;` for "no note", or `7770;<json>` for workspace tabs.
