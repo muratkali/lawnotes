@@ -1,8 +1,8 @@
 # Law Notes CLI (beta)
 
-There are two ways to use Law Notes. The **Mac app** is a normal download (coming soon). **Law Notes CLI**, this repo's `curl` install below, runs in Terminal. They open the same notes folder and look the same inside; only one copy of the editor runs at a time, and the `lawnotes` command brings the open one forward, whichever it is.
+There are two ways to use Law Notes. The **Mac app** is a normal download (Law Notes 1.7.0 for Mac shipped on 5 Dec 2026, release mac-v1.7.0). **Law Notes CLI**, this repo's `curl` install below, runs in Terminal. They open the same notes folder and look the same inside; only one copy of the editor runs at a time, and the `lawnotes` command brings the open one forward, whichever it is.
 
-**Beta:** a small terminal editor for law notes on macOS today (a native Mac app is in development). It's tested and in daily use, but expect rough edges. Your notes are plain Markdown files, so any other app can open them and nothing is locked in.
+**Beta:** a small terminal editor for law notes on macOS today. It's tested and in daily use, but expect rough edges. Your notes are plain Markdown files, so any other app can open them and nothing is locked in.
 
 - Highlights case names (*Donoghue v Stevenson*), citations (`[1932] AC 562`) and statutes (`s 2(1)`, *Human Rights Act 1998*).
 - Templates for case briefs, IRAC problem answers, statutes, essay plans and lecture notes.
@@ -183,3 +183,7 @@ CI runs the tests on macOS with the system Python (what a fresh Mac has) and a c
 4. Run `lawnotes --update` on one Mac and open a note before the others update themselves.
 
 Versions follow semver: patch for fixes, minor for features, major for changes to the notes layout or history store.
+
+## Licence
+
+Law Notes is open source under the GNU General Public License v3.0. See LICENSE. Copyright (C) 2026 Ali Muratkali.
