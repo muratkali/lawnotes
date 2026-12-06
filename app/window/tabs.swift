@@ -387,10 +387,19 @@ struct TabBook: Sendable {
                 l.stamps[k] = l.tabs.count
             }
         }
-        while l.tabs.count > Self.cap { l.stamps[l.tabs.removeFirst().key] = nil }
+        let activeKey = active.map(Self.key)
+        while l.tabs.count > Self.cap {
+            if let dropIdx = l.tabs.firstIndex(where: { !$0.pinned && $0.key != activeKey }) {
+                l.stamps[l.tabs.remove(at: dropIdx).key] = nil
+            } else if let dropIdx = l.tabs.firstIndex(where: { !$0.pinned }) {
+                l.stamps[l.tabs.remove(at: dropIdx).key] = nil
+            } else {
+                break
+            }
+        }
         l.tabs = l.tabs.filter(\.pinned) + l.tabs.filter { !$0.pinned }
         l.clock = l.tabs.count
-        if let a = active.map(Self.key), l.index(of: a) != nil { l.touch(a) }
+        if let a = activeKey, l.index(of: a) != nil { l.touch(a) }
         lists[space] = l
     }
 
@@ -465,9 +474,15 @@ private func jsonLine(_ value: Any) -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
+struct TabLoadPayload: Decodable {
+    struct Entry: Decodable { let path: String; let pinned: Bool? }
+    let entries: [Entry]
+    let active: String?
+}
+
 /// Lines on stdin: `space NAME`, `open PATH` (the editor reports a note), `active PATH`, `close PATH`, `click PATH`
 /// (the user picks a tab: only a request), `next` / `prev`, `exists PATH 0|1` (then a rescan: notes that are gone
-/// are pruned), `show`. Each `show`, and the end, prints the current list as JSON; `requests` are the notes the
+/// are pruned), `load JSON`, `show`. Each `show`, and the end, prints the current list as JSON; `requests` are the notes the
 /// editor would be asked to show.
 func tabsCommand() {
     var book = TabBook()
@@ -514,6 +529,11 @@ func tabsCommand() {
             let path = String(rest.dropLast(2))
             if flag == "0" { gone.insert(path) } else { gone.remove(path) }
             for space in book.lists.keys { book.prune(space: space) { !gone.contains($0) } }
+        case "load":
+            if let p = try? JSONDecoder().decode(TabLoadPayload.self, from: Data(rest.utf8)) {
+                book.load(space: book.current, entries: p.entries.map { ($0.path, $0.pinned ?? false) },
+                          active: p.active) { !gone.contains($0) }
+            }
         case "show": show()
         default: break
         }

@@ -1231,6 +1231,17 @@ class TabModelTests(unittest.TestCase):
         self.assertEqual([t["path"] for t in s_chunked["tabs"]], ["/n/A.md", "/n/B.md"])
         self.assertEqual(self.active(s_chunked), ["/n/B.md"])
 
+    def test_load_preserves_pinned_and_active_tabs_over_cap(self):
+        entries = [{"path": f"/n/N{i:02d}.md", "pinned": (i < 2)} for i in range(14)]
+        payload = json.dumps({"entries": entries, "active": "/n/N13.md"})
+        s = self.ask(f"load {payload}")
+        paths = [t["path"] for t in s["tabs"]]
+        self.assertEqual(len(paths), 12)
+        self.assertIn("/n/N00.md", paths)
+        self.assertIn("/n/N01.md", paths)
+        self.assertIn("/n/N13.md", paths)
+        self.assertEqual(self.active(s), ["/n/N13.md"])
+
     def test_oversized_osc_frame_increments_osc_too_long_count(self):
         oversize = b"\x1b]7770;" + (b"x" * 70000) + b"\x07"
         r = subprocess.run([EXE, "--render", "20", "5", "--osc"], input=oversize, capture_output=True, timeout=30)
@@ -1415,6 +1426,44 @@ class TabsHostTests(SpacesCase):
         self.assertIn("BEFORE_SWITCH", duty_after)
         self.assertNotIn("AFTER_SWITCH", duty_after)
         self.assertIn("AFTER_SWITCH", other_after)
+
+    def test_mixed_live_and_dormant_reorder_persists_across_refresh(self):
+        # First launch creates 3 saved tabs: Duty, Other, Contract (active: Contract)
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\nopen Contract.md\nwait 1500\n")
+        # Next launch restores Duty & Other as dormant and Contract as live; move live Contract across dormant tabs to index 0
+        _screen, info, r = self.run_host("wait 1500\nreordertab Contract.md 0\nwait 1500\n")
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Contract", "Duty", "Other"], r.stderr.decode())
+        with open(os.path.join(self.home, ".config", "lawnotes", "spaces.json")) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["spaces"][0]["tabs"], ["Contract.md", "Tort/Duty.md", "Tort/Other.md"])
+
+    def test_tutorial_does_not_overwrite_user_space_literally_named_interactive_tutorial(self):
+        tut_named_dir = self.folder("UserTut")
+        with open(os.path.join(tut_named_dir, "UserTut.md"), "w") as f:
+            f.write("# User Space Note\n")
+        self.assertEqual(self.spaces("add", "Interactive Tutorial", tut_named_dir)[0], 0)
+        self.assertEqual(self.spaces("last", "Interactive Tutorial", "UserTut.md")[0], 0)
+        self.run_host("wait 1200\nselect Interactive Tutorial\nwait 1500\ntutorial\nwait 1500\nquit\nwait 1000\n")
+        with open(os.path.join(self.home, ".config", "lawnotes", "spaces.json")) as f:
+            saved = json.load(f)
+        user_spaces = [s for s in saved["spaces"] if s.get("name") == "Interactive Tutorial"]
+        self.assertEqual(len(user_spaces), 1)
+        self.assertEqual(user_spaces[0].get("last"), "UserTut.md")
+        self.assertEqual(user_spaces[0].get("tabs"), ["UserTut.md"])
+
+    def test_delayed_fenced_tab_switch_routes_typing_after_delay(self):
+        _screen, info, r = self.run_host(
+            "wait 1500\nsend BEFORE_DELAY \ntab Tort/Other.md\nwait 1200\nsend AFTER_DELAY \nwait 1200\nkey ctrl+s\nwait 400\n"
+            "tab Tort/Duty.md\nwait 1000\nkey ctrl+s\nwait 400\n"
+        )
+        self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
+        with open(os.path.join(self.a, "Tort", "Other.md"), encoding="utf-8") as fh:
+            other_after = fh.read()
+        with open(os.path.join(self.a, "Tort", "Duty.md"), encoding="utf-8") as fh:
+            duty_after = fh.read()
+        self.assertIn("BEFORE_DELAY", duty_after)
+        self.assertNotIn("AFTER_DELAY", duty_after)
+        self.assertIn("AFTER_DELAY", other_after)
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

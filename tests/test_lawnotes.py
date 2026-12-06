@@ -5610,6 +5610,222 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ALIVE", r.stdout)
 
+    def test_footnote_nested_list_indentation_and_prose_crossref_precision(self):
+        lines = [
+            "Practice Note 2 and Guidance Note 7 explain Note 1: key points.",
+            "We received a note 3 days ago; see footnote 4, which explains more.",
+            "Compare (note 4), note 4 above, and see footnote 4 and note 2.",
+            "- Top[^4]",
+            "",
+            "       7-space prose inside 2-space bullet[^2]",
+            "        8-space code inside 2-space bullet[^99]",
+            "  - Sub[^4]",
+            "",
+            "         9-space prose inside 4-space nested bullet[^2]",
+            "          10-space code inside 4-space nested bullet[^88]",
+            "",
+            "[^4]: Main authority",
+            "[^2]: Supporting authority",
+        ]
+        out, mapping, err = lawnotes.renumber_footnotes_checked(lines)
+        self.assertIsNone(err, err)
+        self.assertEqual(mapping, {4: 1, 2: 2})
+        self.assertEqual(out[0], lines[0])
+        self.assertEqual(out[1], "We received a note 3 days ago; see footnote 1, which explains more.")
+        self.assertEqual(out[2], "Compare (note 1), note 1 above, and see footnote 1 and note 2.")
+        self.assertEqual(out[5], "       7-space prose inside 2-space bullet[^2]")
+        self.assertEqual(out[6], "        8-space code inside 2-space bullet[^99]")
+        self.assertEqual(out[7], "  - Sub[^1]")
+        self.assertEqual(out[9], "         9-space prose inside 4-space nested bullet[^2]")
+        self.assertEqual(out[10], "          10-space code inside 4-space nested bullet[^88]")
+
+        _, _, err_unres = lawnotes.renumber_footnotes_checked(
+            ["See footnote 9 and compare note 4.", "Text[^4]", "[^4]: Auth"]
+        )
+        self.assertIn("footnote 9", err_unres)
+
+    def test_tutorial_symlink_app_support_saving_abbrev_and_conflict_guards(self):
+        outside_dir = tempfile.mkdtemp(dir=TMP)
+        outside_file = os.path.join(outside_dir, "sentinel.txt")
+        with open(outside_file, "w", encoding="utf-8") as fh:
+            fh.write("SENTINEL")
+
+        fake_home = tempfile.mkdtemp(dir=TMP)
+        app_support = os.path.join(fake_home, "Library", "Application Support")
+        os.makedirs(app_support, exist_ok=True)
+        os.symlink(outside_dir, os.path.join(app_support, "lawnotes"))
+        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            with self.assertRaises((PermissionError, ValueError)):
+                lawnotes.seed_tutorial()
+        self.assertEqual(os.listdir(outside_dir), ["sentinel.txt"])
+
+        tut_root = tempfile.mkdtemp(dir=TMP)
+        note_path = os.path.join(tut_root, "Note.md")
+        with open(note_path, "w", encoding="utf-8") as fh:
+            fh.write("# Original\n")
+        outside_note = os.path.join(outside_dir, "victim.md")
+        with open(outside_note, "w", encoding="utf-8") as fh:
+            fh.write("SAFE")
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", tut_root), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", True):
+            buf = lawnotes.Buffer(note_path)
+            buf.lines = ["# Modified"]
+            # Modify file on disk so conflict_path triggers, then plant a symlink at conflict_path
+            time.sleep(0.02)
+            with open(note_path, "w", encoding="utf-8") as fh:
+                fh.write("# External Edit\n")
+            fixed_now = lawnotes.datetime.datetime(2026, 12, 6, 12, 34, 56)
+            conflict_link = os.path.join(
+                tut_root, f"Note (conflict {fixed_now:%d %b %H.%M.%S}).md"
+            )
+            os.symlink(outside_note, conflict_link)
+            orig_path = buf.path
+            fake_dt = mock.MagicMock(wraps=lawnotes.datetime.datetime)
+            fake_dt.now.return_value = fixed_now
+            with mock.patch.object(lawnotes.datetime, "datetime", fake_dt):
+                with self.assertRaises(PermissionError):
+                    buf.save()
+            self.assertEqual(buf.path, orig_path)
+            with open(outside_note, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "SAFE")
+
+            abbrev_link = os.path.join(tut_root, ".abbrev")
+            os.symlink(outside_file, abbrev_link)
+            app = self._make_app(tut_root)
+            with mock.patch.object(lawnotes, "ABBREV_FILE", abbrev_link), \
+                 mock.patch.object(app, "open", return_value=False):
+                app.edit_abbreviations()
+            with open(outside_file, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "SENTINEL")
+
+    def test_session_inbox_fenced_retention_null_reject_fifo_multifile_rollback_picker_unicode_and_64_osc(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        outside_dir = tempfile.mkdtemp(dir=TMP)
+        outside_secret = os.path.join(outside_dir, "secret.md")
+        with open(outside_secret, "w", encoding="utf-8") as fh:
+            fh.write("SECRET\n")
+        sub_dir = os.path.join(notes_dir, "SubDir")
+        os.makedirs(sub_dir, exist_ok=True)
+        n1 = os.path.join(notes_dir, "A.md")
+        n2 = os.path.join(notes_dir, "B.md")
+        n3 = os.path.join(notes_dir, "C.md")
+        locked = os.path.join(notes_dir, "Locked.md")
+        super_note = os.path.join(notes_dir, "Case\u00b2Note.md")
+        for p in (n1, n2, n3, locked, super_note):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(f"# {os.path.basename(p)}\n")
+
+        spool = tempfile.mkdtemp(dir=TMP)
+        app = self._make_app(notes_dir)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "SESSION_FILE", spool):
+            app.open(n1)
+            # Slow editor >10s backdated fenced file is NOT dropped without max_seq
+            fenced = os.path.join(spool, "fenced-000000000005-slow.json")
+            with open(fenced, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "new_tab", "path": n2}) + "\n")
+            old_ts = time.time() - 30.0
+            os.utime(fenced, (old_ts, old_ts))
+            self.assertFalse(app._consume_session_file())
+            self.assertTrue(os.path.exists(fenced))
+            # Explicit null id must NOT close the active tab
+            with open(os.path.join(spool, "0001-null.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "close_tab", "id": None}) + "\n")
+            app._consume_session_file()
+            self.assertEqual(len(app.tabs), 1)
+            self.assertTrue(os.path.exists(fenced))
+            app._consume_session_file(max_seq=5)
+            self.assertEqual(len(app.tabs), 2)
+            self.assertFalse(os.path.exists(fenced))
+
+            # Symlink and FIFO inside spool dir are skipped safely without blocking
+            os.symlink(outside_secret, os.path.join(spool, "0002-link.json"))
+            fifo_path = os.path.join(spool, "0003-fifo.json")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(fifo_path)
+            app._consume_session_file()
+            self.assertEqual(len(app.tabs), 2)
+
+            # Non-destructive SESSION_MAX_CMDS_PER_PASS leaves remaining files on disk with _inbox_signal
+            with open(os.path.join(spool, "0004-p1.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "new_tab", "path": n3}) + "\n")
+            with open(os.path.join(spool, "0005-p2.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "switch_tab", "index": 0}) + "\n")
+            with mock.patch.object(app, "SESSION_MAX_CMDS_PER_PASS", 1):
+                app._consume_session_file()
+                self.assertEqual(len(app.tabs), 3)
+                self.assertTrue(app._inbox_signal)
+                self.assertTrue(os.path.exists(os.path.join(spool, "0005-p2.json")))
+                app._consume_session_file()
+                self.assertEqual(app.tab_index, 0)
+                self.assertFalse(os.path.exists(os.path.join(spool, "0005-p2.json")))
+
+            # Directory or chmod 000 target rolls back cleanly in new_tab
+            prev_idx = app.tab_index
+            self.assertFalse(app.new_tab(sub_dir))
+            self.assertEqual(len(app.tabs), 3)
+            self.assertEqual(app.tab_index, prev_idx)
+            os.chmod(locked, 0o000)
+            try:
+                if os.geteuid() != 0:
+                    self.assertFalse(app.new_tab(locked))
+                    self.assertEqual(len(app.tabs), 3)
+                    self.assertEqual(app.tab_index, prev_idx)
+            finally:
+                os.chmod(locked, 0o600)
+
+            # Queued [new_tab(None), open(target)] executes open(target) without wedging nested picker
+            with open(os.path.join(spool, "0006-nested.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps([{"cmd": "new_tab"}, {"cmd": "open", "path": n3}]) + "\n")
+            app_nested = self._make_app(notes_dir)
+            with mock.patch.object(app_nested, "draw"), \
+                 mock.patch.object(app_nested, "get_key", return_value=None):
+                self.assertTrue(app_nested.open_picker(defer_nav=False))
+            self.assertEqual(os.path.realpath(app_nested.buf.path), os.path.realpath(n3))
+
+            # Natural sort handles non-ASCII digits like Superscript 2 ('²') cleanly
+            self.assertIsInstance(lawnotes.notes_in_folder(app.list_notes(), ""), list)
+            sub_super = os.path.join(notes_dir, "Folder", "Case\u00b2Note.md")
+            os.makedirs(os.path.dirname(sub_super), exist_ok=True)
+            with open(sub_super, "w", encoding="utf-8") as fh:
+                fh.write("# Super\n")
+            listed = app.list_notes()
+            self.assertEqual([n for n, _ in lawnotes.notes_in_folder(listed, "Folder")], ["Case\u00b2Note"])
+            self.assertEqual([n for n, _ in app.folder_notes("Folder")], ["Case\u00b2Note"])
+
+            # Refused session path in tutorial mode leaves buf None (picker fallback runs cleanly)
+            self.assertIsNone(lawnotes.session_note_path(outside_secret, allow_create=True, tutorial=True))
+
+            # >64-chunk OSC 7770 cap keeps active + pinned tabs within MAX_OSC_PARTS
+            big_app = self._make_app(notes_dir)
+            big_dir = os.path.join(notes_dir, "A" * 200, "B" * 200)
+            os.makedirs(big_dir, exist_ok=True)
+            big_tabs = []
+            for idx in range(20):
+                tp = os.path.join(big_dir, f"Note_{idx:02d}_" + ("x" * 200) + ".md")
+                with open(tp, "w", encoding="utf-8") as fh:
+                    fh.write(f"# {idx}\n" + ("word " * 80))
+                t = big_app._make_tab(pinned=(idx == 0))
+                t.pane.buf = lawnotes.Buffer(tp)
+                big_tabs.append(t)
+            big_app.tabs = big_tabs
+            big_app.tab_index = 18
+            big_app.pane = big_tabs[18].pane
+            big_app.buf = big_tabs[18].pane.buf
+            big_app.MAX_OSC_PARTS = 1
+            buf_out = io.StringIO()
+            with mock.patch("sys.stdout", buf_out):
+                big_app.report_tabs()
+            frames = [
+                json.loads(part.split("\x07", 1)[0])
+                for part in buf_out.getvalue().split("\x1b]7770;")[1:]
+            ]
+            self.assertLessEqual(len(frames), 1)
+            emitted_ids = {it["id"] for fr in frames for it in fr["tabs"]}
+            self.assertIn(big_tabs[0].id, emitted_ids)
+            self.assertIn(big_tabs[18].id, emitted_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

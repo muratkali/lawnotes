@@ -160,6 +160,33 @@ TUTORIAL_NOTES = {
 }
 
 
+def _atomic_write_text(target, text, prefix=".saving-", suffix=".tmp", mode=None, fsync=True,
+                       tutorial=False, root=None):
+    root = NOTES_DIR if root is None else root
+    if tutorial and (os.path.islink(target) or not _tutorial_path_safe(target, root)):
+        raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
+    folder = os.path.dirname(target)
+    os.makedirs(folder, exist_ok=True)
+    if tutorial and (os.path.islink(folder) or not _tutorial_path_safe(folder, root)):
+        raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            if fsync:
+                os.fsync(f.fileno())
+        if tutorial and (os.path.islink(target) or not _tutorial_path_safe(tmp, root) or not _tutorial_path_safe(target, root)):
+            raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
+        if mode is not None:
+            os.chmod(tmp, mode & 0o7777)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
 def _check_tutorial_target(root_real, rel):
     cur = root_real
     parts = [p for p in rel.replace("\\", "/").split("/") if p]
@@ -205,11 +232,32 @@ def _tutorial_path_safe(path, root=None):
     return True
 
 
-def seed_tutorial(reset=False):
+def _validate_tutorial_roots(check_history=False):
     root = tutorial_dir()
-    if os.path.islink(root):
+    app_dir = os.path.dirname(root)
+    if os.path.islink(app_dir) or os.path.islink(root):
         raise ValueError("tutorial root cannot be a symlink")
+    if os.path.exists(app_dir) and not os.path.isdir(app_dir):
+        raise ValueError("tutorial root escapes sandbox")
+    if not _tutorial_path_safe(root, app_dir):
+        raise ValueError("tutorial root escapes sandbox")
+    hist = None
+    if check_history:
+        hist = tutorial_history_dir()
+        hist_parent = os.path.dirname(hist)
+        default_real_hist = os.path.realpath(os.path.expanduser("~/Library/Application Support/lawnotes/history.git"))
+        if (os.path.islink(hist_parent) or os.path.islink(hist)
+                or not _tutorial_path_safe(hist, hist_parent)
+                or os.path.realpath(hist) == default_real_hist):
+            raise ValueError("tutorial history path escapes sandbox")
+    return root, hist
+
+
+def seed_tutorial(reset=False):
+    root, _ = _validate_tutorial_roots(check_history=False)
     os.makedirs(root, exist_ok=True)
+    if os.path.islink(root) or os.path.islink(os.path.dirname(root)):
+        raise ValueError("tutorial root cannot be a symlink")
     root_real = os.path.realpath(root)
     for rel, content in TUTORIAL_NOTES.items():
         path = _check_tutorial_target(root_real, rel)
@@ -225,14 +273,9 @@ def seed_tutorial(reset=False):
 
 def activate_tutorial_env(reset=False):
     global NOTES_DIR, HISTORY_DIR, ABBREV_FILE, THEMES_DIR, SETTINGS_FILE, REVISION_FILE, POSITIONS_FILE, TUTORIAL_MODE
+    _validate_tutorial_roots(check_history=True)
     root = seed_tutorial(reset=reset)
-    hist = tutorial_history_dir()
-    hist_parent = os.path.dirname(hist)
-    default_real_hist = os.path.realpath(os.path.expanduser("~/Library/Application Support/lawnotes/history.git"))
-    if (os.path.islink(hist_parent) or os.path.islink(hist)
-            or not _tutorial_path_safe(hist, hist_parent)
-            or os.path.realpath(hist) == default_real_hist):
-        raise ValueError("tutorial history path escapes sandbox")
+    _, hist = _validate_tutorial_roots(check_history=True)
     NOTES_DIR = root
     HISTORY_DIR = hist
     ABBREV_FILE = os.path.join(root, ".abbreviations.txt")
@@ -535,16 +578,16 @@ def load_settings():
 
 
 def save_setting(key, value):
-    tmp = os.path.join(NOTES_DIR, ".settings.json.saving~")
-    if TUTORIAL_MODE and (not _tutorial_path_safe(SETTINGS_FILE, NOTES_DIR)
-                          or not _tutorial_path_safe(tmp, NOTES_DIR)):
-        raise PermissionError("Tutorial settings path escapes sandbox")
     settings = load_settings()
     settings[key] = value
-    os.makedirs(NOTES_DIR, exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(settings, f, indent=2)
-    os.replace(tmp, SETTINGS_FILE)
+    _atomic_write_text(
+        SETTINGS_FILE,
+        json.dumps(settings, indent=2),
+        prefix=".settings-",
+        suffix=".saving~",
+        fsync=False,
+        tutorial=TUTORIAL_MODE,
+    )
 
 
 # --- Legal highlighting ------------------------------------------------------
@@ -734,21 +777,25 @@ def oscola_issues(lines):
 
 def _code_and_fn_fence_masks(lines):
     """Return (code_mask, fn_fence_mask) marking code blocks and fences indented inside footnote defs."""
-    open_re = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-    cont_open_re = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+    open_re = re.compile(r"^[ ]*(?:`{3,}|~{3,})")
+    fence_re = re.compile(r"^[ ]*(`{3,}|~{3,})(.*)$")
     close_re = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
     fn_start_re = re.compile(r"^[ ]{0,3}\[\^\d+\]:")
-    list_re = re.compile(r"^[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+")
-    fn_list_re = re.compile(r"^[ ]{4,7}(?:[-+*]|\d{1,9}[.)])[ \t]+")
-    nested_list_re = re.compile(r"^[ ]+(?:[-+*]|\d{1,9}[.)])[ \t]+")
+    list_item_re = re.compile(r"^([ ]*(?:[-+*]|\d{1,9}[.)]))([ ]+)")
+
+    def _list_content_col(expanded_line):
+        lm = list_item_re.match(expanded_line)
+        if not lm:
+            return None
+        return lm.end(1) + 1 if len(lm.group(2)) >= 5 else lm.end()
 
     n = len(lines)
     mask = [False] * n
     fn_fence_mask = [False] * n
     fence = None  # (char, length, inside_fn_cont)
     in_fn_def = False
-    fn_in_list = False
-    in_list = False
+    fn_list_stack = []
+    list_stack = []
     in_indented_code = False
     prev_blank = True
 
@@ -772,84 +819,80 @@ def _code_and_fn_fence_masks(lines):
             continue
 
         if in_fn_def and indent >= 4:
-            fm = cont_open_re.match(line)
-            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
-                mask[i] = True
-                fn_fence_mask[i] = True
-                fence = (fm.group(1)[0], len(fm.group(1)), True)
-                in_indented_code = False
-                prev_blank = False
-                continue
-            if fn_list_re.match(expanded):
-                fn_in_list = True
-                in_indented_code = False
-                prev_blank = False
-                continue
-            code_thresh = 12 if fn_in_list else 8
-            is_list_item = fn_in_list and bool(nested_list_re.match(expanded))
+            if prev_blank:
+                while fn_list_stack and indent < fn_list_stack[-1]:
+                    fn_list_stack.pop()
+            code_thresh = (fn_list_stack[-1] + 4) if fn_list_stack else 8
             if in_indented_code:
                 if indent >= code_thresh:
                     mask[i] = True
-                else:
-                    in_indented_code = False
-            elif prev_blank and indent >= code_thresh and not is_list_item:
+                    prev_blank = False
+                    continue
+                in_indented_code = False
+            if indent < code_thresh:
+                fm = fence_re.match(line)
+                if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+                    mask[i] = True
+                    fn_fence_mask[i] = True
+                    fence = (fm.group(1)[0], len(fm.group(1)), True)
+                    prev_blank = False
+                    continue
+                col = _list_content_col(expanded)
+                if col is not None:
+                    while fn_list_stack and indent < fn_list_stack[-1]:
+                        fn_list_stack.pop()
+                    fn_list_stack.append(col)
+                    prev_blank = False
+                    continue
+            if prev_blank and indent >= code_thresh:
                 in_indented_code = True
                 mask[i] = True
             prev_blank = False
             continue
 
         in_fn_def = False
-        fn_in_list = False
-
-        fm = open_re.match(line)
-        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
-            mask[i] = True
-            fence = (fm.group(1)[0], len(fm.group(1)), False)
-            in_indented_code = False
-            in_list = False
-            prev_blank = False
-            continue
+        fn_list_stack.clear()
 
         if fn_start_re.match(line):
+            if in_indented_code:
+                in_indented_code = False
             in_fn_def = True
-            fn_in_list = False
-            in_list = False
-            in_indented_code = False
+            list_stack.clear()
             prev_blank = False
             continue
 
-        if list_re.match(line):
-            in_list = True
-            in_indented_code = False
-            prev_blank = False
-            continue
+        if prev_blank:
+            while list_stack and indent < list_stack[-1]:
+                list_stack.pop()
+        code_thresh = (list_stack[-1] + 4) if list_stack else 4
 
-        if in_list:
-            if in_indented_code:
-                if indent >= 8:
-                    mask[i] = True
-                elif indent >= 4:
-                    in_indented_code = False
-                else:
-                    in_indented_code = False
-                    in_list = False
-            elif prev_blank:
-                if indent >= 8 and not nested_list_re.match(expanded):
-                    in_indented_code = True
-                    mask[i] = True
-                elif indent < 4:
-                    in_list = False
-            prev_blank = False
-        else:
-            if in_indented_code:
-                if indent >= 4:
-                    mask[i] = True
-                else:
-                    in_indented_code = False
-            elif prev_blank and indent >= 4:
-                in_indented_code = True
+        if in_indented_code:
+            if indent >= code_thresh:
                 mask[i] = True
-            prev_blank = False
+                prev_blank = False
+                continue
+            in_indented_code = False
+
+        if indent < code_thresh:
+            fm = fence_re.match(line) if open_re.match(expanded) else None
+            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+                mask[i] = True
+                fence = (fm.group(1)[0], len(fm.group(1)), False)
+                list_stack.clear()
+                prev_blank = False
+                continue
+            col = _list_content_col(expanded)
+            if col is not None:
+                while list_stack and indent < list_stack[-1]:
+                    list_stack.pop()
+                list_stack.append(col)
+                prev_blank = False
+                continue
+
+        if prev_blank and indent >= code_thresh:
+            in_indented_code = True
+            mask[i] = True
+        prev_blank = False
 
     return mask, fn_fence_mask
 
@@ -879,31 +922,45 @@ _PAREN_CROSS_RE = re.compile(
     r"\(\s*(?:see\s+)?n\.?\s+(\d+)(?=\s*(?:[,;.)]|above|below|ante|post|at\b|p\.|pp\.|para))",
     re.I,
 )
-_PROSE_CROSS_RE = re.compile(r"\b(?:footnote|fn\.?|note)\s+(\d+)\b", re.I)
+_FN_PROSE_RE = re.compile(r"\b(?:footnote|fn\.?)\s+(\d+)\b", re.I)
+_CUE_NOTE_RE = re.compile(
+    r"(?:\(\s*|\b(?:see|cf\.?|above|below|supra|infra|in|at|per)\s+"
+    r"(?:(?:footnote|fn\.?)\s+\d+\s+(?:and|or)\s+)?)note\s+(\d+)\b(?!\s*:)",
+    re.I,
+)
+_LOC_NOTE_RE = re.compile(r"\bnote\s+(\d+)\s+(?:above|below|supra|infra|ante|post)\b", re.I)
+_CAP_PREFIX_RE = re.compile(r"\b[A-Z][A-Za-z'-]*\s+$")
 _AMBIGUOUS_REF_RE = re.compile(
-    r"(?:\b(?:footnotes|notes|fns?\.?|nn\.?)\s+\d+\s*(?:[-–—,]|and\b|&)"
-    r"|\b(?:footnote|fn\.?|note)\s+\d+\s*(?:[-–—]\s*\d+|(?:and|&)\s+\d+))",
+    r"(?:\b(?:footnotes?|fns?\.?|nn\.?)\s+\d+\s*(?:[-–—,]\s*\d+|(?:and|&)\s+\d+)"
+    r"|(?:\(\s*|\b(?:see|cf\.?|above|below|supra|infra|in|at|per)\s+)notes?\s+\d+\s*(?:[-–—,]\s*\d+|(?:and|&)\s+\d+)"
+    r"|\bnotes?\s+\d+\s*(?:[-–—]\s*\d+|(?:and|&)\s+\d+)\s+(?:above|below|supra|infra|ante|post)\b)",
     re.I,
 )
 
 
-def _iter_footnote_refs(clean, offset=0):
-    """Yield non-overlapping (start, end, num, kind) spans in clean[offset:] relative to offset."""
+def _iter_footnote_refs(clean, offset=0, with_text=False):
+    """Yield non-overlapping (start, end, num, kind[, text]) spans in clean[offset:] relative to offset."""
     sub = clean[offset:]
     raw = []
     for m in _FN_REF_RE.finditer(sub):
-        raw.append((m.start(1), m.end(1), int(m.group(1)), "defref"))
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "defref", m.group(0)))
     for m in _PAREN_CROSS_RE.finditer(sub):
-        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross"))
-    for m in _PROSE_CROSS_RE.finditer(sub):
-        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross"))
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross", m.group(0).lstrip("( ").strip()))
+    for m in _FN_PROSE_RE.finditer(sub):
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross", m.group(0).strip()))
+    for m in _CUE_NOTE_RE.finditer(sub):
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross", m.group(0).lstrip("( ").strip()))
+    for m in _LOC_NOTE_RE.finditer(sub):
+        if _CAP_PREFIX_RE.search(sub[:m.start()]):
+            continue
+        raw.append((m.start(1), m.end(1), int(m.group(1)), "cross", m.group(0).strip()))
     raw.sort(key=lambda item: (item[0], item[1]))
     out = []
     last_end = -1
     for item in raw:
         if item[0] < last_end:
             continue
-        out.append(item)
+        out.append(item if with_text else item[:4])
         last_end = item[1]
     return out
 
@@ -972,21 +1029,21 @@ def renumber_footnotes_checked(lines):
     seen_ref = set()
     def_bodies = {}
     body_refs = set()
-    all_cross_refs = set()
+    all_cross_refs = {}
     ambiguous_refs = []
 
     def _scan_clean(clean, offset=0):
         amb = _AMBIGUOUS_REF_RE.search(clean[offset:])
         if amb:
             ambiguous_refs.append(amb.group(0).strip())
-        for _, _, num, kind in _iter_footnote_refs(clean, offset=offset):
+        for _, _, num, kind, ref_text in _iter_footnote_refs(clean, offset=offset, with_text=True):
             if kind == "defref":
                 body_refs.add(num)
                 if num not in seen_ref:
                     seen_ref.add(num)
                     ref_order.append(num)
-            else:
-                all_cross_refs.add(num)
+            elif num not in all_cross_refs:
+                all_cross_refs[num] = ref_text
 
     for seg in segments:
         if seg[0] == "line":
@@ -1030,7 +1087,7 @@ def renumber_footnotes_checked(lines):
                 return list(lines), {}, f"Cannot renumber: unresolved footnote reference [^{num}]"
         for num in sorted(all_cross_refs):
             if num not in seen_def:
-                return list(lines), {}, f"Cannot renumber: unresolved cross-reference (n {num})"
+                return list(lines), {}, f"Cannot renumber: unresolved cross-reference “{all_cross_refs[num]}”"
         for old_num, body_txt in def_bodies.items():
             if ibid_re.search(body_txt):
                 new_num = mapping[old_num]
@@ -1585,35 +1642,28 @@ class Buffer:
         note = None
         if TUTORIAL_MODE and (os.path.islink(self.path) or not _tutorial_path_safe(self.path, NOTES_DIR)):
             raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
-        target = os.path.realpath(self.path)  # write through symlinks
+        target = self.path if TUTORIAL_MODE else os.path.realpath(self.path)  # write through symlinks outside tutorial
         try:
             st = os.stat(target)
         except FileNotFoundError:
             st = None
         if st and st.st_mtime_ns != self.disk_mtime:
             base, ext = os.path.splitext(self.path)
-            self.path = target = f"{base} (conflict {datetime.datetime.now():%d %b %H.%M.%S}){ext}"
-            if TUTORIAL_MODE and not _tutorial_path_safe(target, NOTES_DIR):
+            conflict_path = f"{base} (conflict {datetime.datetime.now():%d %b %H.%M.%S}){ext}"
+            if TUTORIAL_MODE and (os.path.islink(conflict_path) or not _tutorial_path_safe(conflict_path, NOTES_DIR)):
                 raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
+            self.path = target = conflict_path
             note = f"This note was changed elsewhere — your version is saved as “{os.path.basename(target)}”"
             st = None
-        folder = os.path.dirname(target)
-        os.makedirs(folder, exist_ok=True)
-        tmp = os.path.join(folder, f".{os.path.basename(target)}.saving~")
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write("\n".join(self.lines) + "\n")
-                f.flush()
-                os.fsync(f.fileno())  # on disk before it replaces the old version
-            if st:
-                os.chmod(tmp, st.st_mode & 0o7777)
-            os.replace(tmp, target)
-        except OSError:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
+        _atomic_write_text(
+            target,
+            "\n".join(self.lines) + "\n",
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".saving~",
+            mode=(st.st_mode if st else None),
+            fsync=True,
+            tutorial=TUTORIAL_MODE,
+        )
         self.disk_mtime = os.stat(target).st_mtime_ns
         self.dirty, self.dirty_since = False, None
         self._last_kind = None  # typing after a save is a new undo step
@@ -2683,7 +2733,7 @@ def notes_in_folder(listed, folder):
         rel = rel.replace(os.sep, "/")
         if rel.startswith(prefix) and not os.path.basename(rel).startswith("."):
             out.append((pack_note_name(rel, folder), path))
-    return sorted(out, key=lambda it: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", it[0])])
+    return sorted(out, key=lambda it: [int(t) if (t.isascii() and t.isdigit()) else t.lower() for t in re.split(r"(\d+)", it[0])])
 
 
 def note_folder(path):
@@ -3054,9 +3104,7 @@ def load_progress():
 def save_progress(updates):
     """Merge updates into the progress on disk (read again: another Mac may have written it since)
     and write it so it's never half-written. Returns the merged progress; raises OSError."""
-    tmp = REVISION_FILE + ".saving~"
-    if TUTORIAL_MODE and (not _tutorial_path_safe(REVISION_FILE, NOTES_DIR)
-                          or not _tutorial_path_safe(tmp, NOTES_DIR)):
+    if TUTORIAL_MODE and (os.path.islink(REVISION_FILE) or not _tutorial_path_safe(REVISION_FILE, NOTES_DIR)):
         raise PermissionError("Tutorial progress path escapes sandbox")
     current = read_progress(REVISION_FILE, strict=True)
     if current is None:
@@ -3065,18 +3113,16 @@ def save_progress(updates):
     copies = {p: read_progress(p, strict=True) for p in progress_copies()}
     copies = {p: cards for p, cards in copies.items() if cards is not None}  # unreadable: kept, not merged
     merged = merge_progress(current, *copies.values(), updates)
-    os.makedirs(os.path.dirname(REVISION_FILE), exist_ok=True)
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "cards": merged}, f, indent=1, sort_keys=True, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, REVISION_FILE)
-    except (OSError, RecursionError, ValueError) as e:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
-        if isinstance(e, OSError):
-            raise
+        _atomic_write_text(
+            REVISION_FILE,
+            json.dumps({"version": 1, "cards": merged}, indent=1, sort_keys=True, ensure_ascii=False),
+            prefix=".revision-",
+            suffix=".saving~",
+            fsync=True,
+            tutorial=TUTORIAL_MODE,
+        )
+    except (RecursionError, ValueError) as e:
         raise OSError(errno.EIO, "your saved progress couldn't be written, so it was left as it is") from e
     for p in copies:
         with contextlib.suppress(OSError):
@@ -3681,9 +3727,11 @@ class App:
         self.buf = None
         self._tab_seq = 0
         self._inbox_signal = False
+        self._max_seen_fence_seq = 0
         self._reported_tabs = None
         self._tabs_report_gen = 0
         self._deferred_nav_cmds = None
+        self._pending_nav_cmds = []
         self._oscola_cache = {}
         self.tab_row = None
         self._tab_clicks = []
@@ -3879,10 +3927,8 @@ class App:
         b = self.buf
         if not b:
             return
-        if (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE) and (
-            not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR)
-            or not _tutorial_path_safe(POSITIONS_FILE + ".tmp", NOTES_DIR)
-        ):
+        tut = bool(getattr(self, "tutorial_mode", False) or TUTORIAL_MODE)
+        if tut and (os.path.islink(POSITIONS_FILE) or not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR)):
             return
         try:
             with open(POSITIONS_FILE) as f:
@@ -3894,10 +3940,14 @@ class App:
         positions[key] = [b.cy, b.cx]
         positions = dict(list(positions.items())[-300:])
         try:
-            os.makedirs(os.path.dirname(POSITIONS_FILE), exist_ok=True)
-            with open(POSITIONS_FILE + ".tmp", "w") as f:
-                json.dump(positions, f)
-            os.replace(POSITIONS_FILE + ".tmp", POSITIONS_FILE)
+            _atomic_write_text(
+                POSITIONS_FILE,
+                json.dumps(positions),
+                prefix=".positions-",
+                suffix=".tmp",
+                fsync=False,
+                tutorial=tut,
+            )
         except OSError:
             pass
 
@@ -3919,6 +3969,9 @@ class App:
             return False
         if not create and not os.path.isfile(path):
             return False
+        if os.path.exists(path) and not os.path.isfile(path):
+            self.say("Not a file", 6)
+            return False
         leaving = not (self.buf and os.path.realpath(self.buf.path) == os.path.realpath(path))
         if not self.save_if_dirty():
             self.say("Can't switch notes until this one saves", 8)
@@ -3932,10 +3985,12 @@ class App:
         old_buf = self.buf
         try:
             self.buf = shared[0] if shared else Buffer(path)  # same note in two panes: one shared text
-        except OSError:
+        except OSError as e:
+            self.buf = old_buf
             if not create:
                 return False
-            raise
+            self.say(f"Could not open note: {e.strerror or e}", 6)
+            return False
         if shared:
             self.buf.cy = self.buf.cx = 0
         self.top = self.top_seg = 0
@@ -4060,7 +4115,8 @@ class App:
     SESSION_MAX_FILE_BYTES = 64 * 1024
     SESSION_MAX_FILES_PER_PASS = 64
     SESSION_MAX_CMDS_PER_PASS = 64
-    SESSION_FENCE_STALE_SECS = 5.0
+    SESSION_MAX_SCAN_ENTRIES = 1024
+    MAX_OSC_PARTS = 64
     _SESSION_FENCED_RE = re.compile(r"^fenced-(\d+)-.+\.json$")
     _SESSION_SEQ_RE = re.compile(r"^(\d+)(?:-|\.)")
 
@@ -4070,20 +4126,25 @@ class App:
         name = cmd.get("cmd")
         if not isinstance(name, str):
             return
+        has_id = "id" in cmd
         raw_id = cmd.get("id")
-        if raw_id is not None and not (isinstance(raw_id, str) and raw_id):
+        if has_id and not (isinstance(raw_id, str) and raw_id):
             return
+        has_idx = "index" in cmd
         raw_idx = cmd.get("index")
-        if raw_idx is not None and not (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)):
+        if has_idx and not (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)):
             return
+        has_path = "path" in cmd
         raw_path = cmd.get("path")
-        if raw_path is not None and not (isinstance(raw_path, str) and raw_path):
+        if has_path and not (isinstance(raw_path, str) and raw_path):
             return
+        has_line = "line" in cmd
         raw_line = cmd.get("line")
-        if raw_line is not None and not (isinstance(raw_line, int) and not isinstance(raw_line, bool)):
+        if has_line and not (isinstance(raw_line, int) and not isinstance(raw_line, bool)):
             return
+        has_pinned = "pinned" in cmd
         raw_pinned = cmd.get("pinned")
-        if raw_pinned is not None and not isinstance(raw_pinned, bool):
+        if has_pinned and not isinstance(raw_pinned, bool):
             return
         cmd_id, cmd_idx, cmd_path, cmd_line = raw_id, raw_idx, raw_path, raw_line
         target = cmd_id if cmd_id is not None else (cmd_idx if cmd_idx is not None else cmd_path)
@@ -4137,128 +4198,249 @@ class App:
         elif name == "export_attack_sheet":
             self.export_attack_sheet()
 
+    def _safe_read_spool(self, fpath, label):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(fpath, flags)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                log(f"session cmd symlink skipped ({label})")
+            return None
+        raw_parts = []
+        total = 0
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                log(f"session cmd non-regular file skipped ({label})")
+                return None
+            while total <= self.SESSION_MAX_FILE_BYTES:
+                try:
+                    chunk = os.read(fd, self.SESSION_MAX_FILE_BYTES + 1 - total)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        continue
+                    return None
+                if not chunk:
+                    break
+                raw_parts.append(chunk)
+                total += len(chunk)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raw = b"".join(raw_parts)
+        if len(raw) > self.SESSION_MAX_FILE_BYTES:
+            log(f"session cmd oversized ({label}: >{self.SESSION_MAX_FILE_BYTES} bytes)")
+            return None
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            log(f"session cmd bad utf-8 ({label}): {e}")
+            return None
+
+    def _parse_chunk_unbounded(self, text):
+        stripped = text.strip()
+        if not stripped:
+            return []
+        parsed_cmds = None
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                cmds_val = parsed.get("cmds")
+                parsed_cmds = cmds_val if isinstance(cmds_val, list) else [parsed]
+            elif isinstance(parsed, list):
+                parsed_cmds = parsed
+        except (ValueError, TypeError, RecursionError) as e:
+            if isinstance(e, RecursionError):
+                log(f"session cmd nested json rejected: {e}")
+            parsed_cmds = None
+        if parsed_cmds is None:
+            parsed_cmds = []
+            for line in stripped.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed_cmds.append(json.loads(line))
+                except (ValueError, TypeError, RecursionError) as e:
+                    log(f"session cmd bad json: {e}")
+        return parsed_cmds
+
     def _read_session_chunks(self, max_seq=None):
         if not SESSION_FILE:
             return []
+        if max_seq is not None:
+            self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
+        fence_cap = getattr(self, "_max_seen_fence_seq", 0)
         chunks = []
         if os.path.isdir(SESSION_FILE):
+            eligible = []
+            scanned = 0
+            truncated_scan = False
             try:
-                names = [n for n in os.listdir(SESSION_FILE) if n.endswith(".json") and not n.startswith(".")]
+                with os.scandir(SESSION_FILE) as it:
+                    for entry in it:
+                        scanned += 1
+                        if scanned > self.SESSION_MAX_SCAN_ENTRIES:
+                            truncated_scan = True
+                            break
+                        name = entry.name
+                        if not name.endswith(".json") or name.startswith("."):
+                            continue
+                        m = self._SESSION_FENCED_RE.match(name)
+                        if m:
+                            seq = int(m.group(1))
+                            if seq <= fence_cap:
+                                eligible.append(((seq, 1, name), entry.path, name))
+                        else:
+                            sm = self._SESSION_SEQ_RE.match(name)
+                            seq = int(sm.group(1)) if sm else -1
+                            eligible.append(((seq, 0, name), entry.path, name))
             except OSError:
                 return []
-            eligible = []
-            now = time.time()
-            for name in names:
-                m = self._SESSION_FENCED_RE.match(name)
-                if m:
-                    seq = int(m.group(1))
-                    if max_seq is not None and seq <= max_seq:
-                        eligible.append(((seq, 1, name), name))
-                    elif max_seq is None:
-                        fpath = os.path.join(SESSION_FILE, name)
-                        try:
-                            if now - os.stat(fpath).st_mtime > self.SESSION_FENCE_STALE_SECS:
-                                os.remove(fpath)
-                                log(f"session cmd stale fenced file dropped: {name}")
-                        except OSError:
-                            pass
-                else:
-                    sm = self._SESSION_SEQ_RE.match(name)
-                    seq = int(sm.group(1)) if sm else -1
-                    eligible.append(((seq, 0, name), name))
+            if truncated_scan:
+                self._inbox_signal = True
             eligible.sort(key=lambda item: item[0])
             if len(eligible) > self.SESSION_MAX_FILES_PER_PASS:
                 eligible = eligible[:self.SESSION_MAX_FILES_PER_PASS]
                 self._inbox_signal = True
-            for _, name in eligible:
-                fpath = os.path.join(SESSION_FILE, name)
-                raw = b""
+            for _, fpath, name in eligible:
                 try:
-                    with open(fpath, "rb") as f:
-                        raw = f.read(self.SESSION_MAX_FILE_BYTES + 1)
-                except OSError:
-                    continue
+                    text = self._safe_read_spool(fpath, name)
                 finally:
                     try:
                         os.remove(fpath)
                     except OSError:
                         pass
-                if len(raw) > self.SESSION_MAX_FILE_BYTES:
-                    log(f"session cmd oversized ({name}: >{self.SESSION_MAX_FILE_BYTES} bytes)")
-                    continue
-                try:
-                    chunks.append(raw.decode("utf-8"))
-                except UnicodeDecodeError as e:
-                    log(f"session cmd bad utf-8 ({name}): {e}")
+                if text is not None:
+                    chunks.append(text)
             return chunks
+        try:
+            st = os.lstat(SESSION_FILE)
+        except OSError:
+            return []
+        if not stat.S_ISREG(st.st_mode):
+            log("session cmd non-regular file skipped")
+            return []
         taking = f"{SESSION_FILE}.taking.{os.getpid()}"
         try:
             os.replace(SESSION_FILE, taking)
         except OSError:
             return []
-        raw = b""
         try:
-            with open(taking, "rb") as f:
-                raw = f.read(self.SESSION_MAX_FILE_BYTES + 1)
-        except OSError:
-            return []
+            text = self._safe_read_spool(taking, os.path.basename(SESSION_FILE))
         finally:
             try:
                 os.remove(taking)
             except OSError:
                 pass
-        if len(raw) > self.SESSION_MAX_FILE_BYTES:
-            log(f"session cmd oversized (>{self.SESSION_MAX_FILE_BYTES} bytes)")
-            return []
-        try:
-            return [raw.decode("utf-8")]
-        except UnicodeDecodeError as e:
-            log(f"session cmd bad utf-8: {e}")
-            return []
+        return [text] if text is not None else []
 
     def _parse_session_chunks(self, chunks):
         out = []
         for text in chunks:
-            stripped = text.strip()
-            if not stripped:
-                continue
-            parsed_cmds = None
-            try:
-                parsed = json.loads(stripped)
-                if isinstance(parsed, dict):
-                    cmds_val = parsed.get("cmds")
-                    parsed_cmds = cmds_val if isinstance(cmds_val, list) else [parsed]
-                elif isinstance(parsed, list):
-                    parsed_cmds = parsed
-            except (ValueError, TypeError, RecursionError) as e:
-                if isinstance(e, RecursionError):
-                    log(f"session cmd nested json rejected: {e}")
-                parsed_cmds = None
-            if parsed_cmds is None:
-                parsed_cmds = []
-                for line in stripped.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        parsed_cmds.append(json.loads(line))
-                    except (ValueError, TypeError, RecursionError) as e:
-                        log(f"session cmd bad json: {e}")
-            for item in parsed_cmds:
+            for item in self._parse_chunk_unbounded(text):
                 out.append(item)
                 if len(out) >= self.SESSION_MAX_CMDS_PER_PASS:
                     log(f"session cmd pass truncated at {self.SESSION_MAX_CMDS_PER_PASS}")
                     return out
         return out
 
-    def _consume_session_file(self, discard=False, max_seq=None):
+    def _drain_session_commands(self, discard=False, max_seq=None):
+        if not SESSION_FILE:
+            return False, []
+        if max_seq is not None:
+            self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
+        fence_cap = getattr(self, "_max_seen_fence_seq", 0)
+        if os.path.isdir(SESSION_FILE):
+            eligible = []
+            scanned = 0
+            truncated_scan = False
+            try:
+                with os.scandir(SESSION_FILE) as it:
+                    for entry in it:
+                        scanned += 1
+                        if scanned > self.SESSION_MAX_SCAN_ENTRIES:
+                            truncated_scan = True
+                            break
+                        name = entry.name
+                        if not name.endswith(".json") or name.startswith("."):
+                            continue
+                        m = self._SESSION_FENCED_RE.match(name)
+                        if m:
+                            seq = int(m.group(1))
+                            if seq <= fence_cap:
+                                eligible.append(((seq, 1, name), entry.path, name))
+                        else:
+                            sm = self._SESSION_SEQ_RE.match(name)
+                            seq = int(sm.group(1)) if sm else -1
+                            eligible.append(((seq, 0, name), entry.path, name))
+            except OSError:
+                return False, []
+            if truncated_scan:
+                self._inbox_signal = True
+            if not eligible:
+                return False, []
+            eligible.sort(key=lambda item: item[0])
+            if len(eligible) > self.SESSION_MAX_FILES_PER_PASS:
+                eligible = eligible[:self.SESSION_MAX_FILES_PER_PASS]
+                self._inbox_signal = True
+            if discard:
+                for _, fpath, _ in eligible:
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                return True, []
+            cmds = []
+            had_any = False
+            for idx, (_, fpath, name) in enumerate(eligible):
+                text = self._safe_read_spool(fpath, name)
+                if text is None:
+                    had_any = True
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                    continue
+                file_cmds = self._parse_chunk_unbounded(text)
+                if cmds and len(cmds) + len(file_cmds) > self.SESSION_MAX_CMDS_PER_PASS:
+                    self._inbox_signal = True
+                    break
+                had_any = True
+                if not cmds and len(file_cmds) > self.SESSION_MAX_CMDS_PER_PASS:
+                    file_cmds = file_cmds[:self.SESSION_MAX_CMDS_PER_PASS]
+                    log(f"session cmd pass truncated at {self.SESSION_MAX_CMDS_PER_PASS}")
+                    cmds.extend(file_cmds)
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                    if idx + 1 < len(eligible):
+                        self._inbox_signal = True
+                    break
+                cmds.extend(file_cmds)
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+            return had_any, cmds
         chunks = self._read_session_chunks(max_seq=max_seq)
         if not chunks:
+            return False, []
+        if discard:
+            return True, []
+        return True, self._parse_session_chunks(chunks)
+
+    def _consume_session_file(self, discard=False, max_seq=None):
+        had_work, cmds = self._drain_session_commands(discard=discard, max_seq=max_seq)
+        if not had_work:
             return False
         self._reported_tabs = None
         if discard:
             return True
-        for item in self._parse_session_chunks(chunks):
+        for item in cmds:
             try:
                 self._run_session_cmd(item)
             except Exception as e:
@@ -4266,18 +4448,21 @@ class App:
         return True
 
     def _drain_modal_inbox(self, allow_nav=False, max_seq=None):
-        chunks = self._read_session_chunks(max_seq=max_seq)
-        if not chunks:
+        had_work, cmds = self._drain_session_commands(discard=not allow_nav, max_seq=max_seq)
+        if not had_work:
             return []
         self._reported_tabs = None
         if not allow_nav:
+            self.say("Close this dialog first", 3)
             if REPORT_TABS:
                 self.report_tabs(note=False)
             return []
-        cmds = self._parse_session_chunks(chunks)
         nav = [c for c in cmds if isinstance(c, dict) and c.get("cmd") in ("open", "new_tab", "switch_tab")]
-        if not nav and REPORT_TABS:
-            self.report_tabs(note=False)
+        if not nav:
+            if cmds:
+                self.say("Close this dialog first", 3)
+            if REPORT_TABS:
+                self.report_tabs(note=False)
         return nav
 
     def check_inbox(self):
@@ -4358,12 +4543,17 @@ class App:
         if choice is None:
             return False
         if isinstance(choice, tuple) and choice[0] == "_session_nav":
-            nav_cmds = choice[1]
+            nav_cmds = list(choice[1])
             if defer_nav:
                 self._deferred_nav_cmds = nav_cmds
                 return False
-            for cmd in nav_cmds:
-                self._run_session_cmd(cmd)
+            pending = getattr(self, "_pending_nav_cmds", None)
+            if pending is None:
+                pending = []
+                self._pending_nav_cmds = pending
+            pending[:0] = nav_cmds
+            while pending:
+                self._run_session_cmd(pending.pop(0))
             return self.buf is not None
         action, arg = choice
         if action == "new":
@@ -4542,18 +4732,43 @@ class App:
                 separators=(",", ":"), sort_keys=True,
             )
 
-        chunks = []
-        cur = []
-        n_items = len(items)
-        for item in items:
-            candidate = cur + [item]
-            if cur and len(_encode_chunk(candidate, n_items, n_items).encode("utf-8")) > max_bytes:
-                chunks.append(cur)
-                cur = [item]
-            else:
-                cur = candidate
-        if cur:
-            chunks.append(cur)
+        def _pack_chunks(tab_items):
+            packed = []
+            cur = []
+            cap_bound = max(len(tab_items), self.MAX_OSC_PARTS)
+            for item in tab_items:
+                candidate = cur + [item]
+                if cur and len(_encode_chunk(candidate, cap_bound, cap_bound).encode("utf-8")) > max_bytes:
+                    packed.append(cur)
+                    cur = [item]
+                else:
+                    cur = candidate
+            if cur:
+                packed.append(cur)
+            return packed
+
+        chunks = _pack_chunks(items)
+        if len(chunks) > self.MAX_OSC_PARTS:
+            ranked = sorted(
+                range(len(items)),
+                key=lambda i: (0 if items[i]["id"] == active_id else (1 if items[i]["pinned"] else 2), i),
+            )
+            lo, hi = 0, len(ranked)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                keep_set = set(ranked[:mid])
+                cand_items = [items[i] for i in range(len(items)) if i in keep_set]
+                if len(_pack_chunks(cand_items)) <= self.MAX_OSC_PARTS:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            keep_set = set(ranked[:lo])
+            kept_items = [items[i] for i in range(len(items)) if i in keep_set]
+            log(f"report_tabs truncated from {len(items)} to {len(kept_items)} tabs ({self.MAX_OSC_PARTS} OSC part cap)")
+            chunks = _pack_chunks(kept_items)
+            payload = _encode_tabs(kept_items)
+            if payload == self._reported_tabs:
+                return
         self._tabs_report_gen = next_gen
         total = len(chunks)
         for part_idx, chunk in enumerate(chunks):
@@ -4705,8 +4920,13 @@ class App:
             self.tab_index = len(self.tabs) - 1
         self.load_view(tab.pane)
         if path:
-            self.goto(path, None, create=True)
-            if self.buf is not None:
+            opened = False
+            try:
+                self.goto(path, None, create=True)
+                opened = self.buf is not None
+            except OSError as e:
+                self.say(f"Could not open note: {e.strerror or e}", 6)
+            if opened:
                 self._trim_tabs()
                 return True
         elif self.open_picker(defer_nav=True):
@@ -4718,8 +4938,13 @@ class App:
         nav_cmds = getattr(self, "_deferred_nav_cmds", None)
         if nav_cmds:
             self._deferred_nav_cmds = None
-            for cmd in nav_cmds:
-                self._run_session_cmd(cmd)
+            pending = getattr(self, "_pending_nav_cmds", None)
+            if pending is None:
+                pending = []
+                self._pending_nav_cmds = pending
+            pending[:0] = nav_cmds
+            while pending:
+                self._run_session_cmd(pending.pop(0))
             return True
         return False
 
@@ -5365,6 +5590,9 @@ class App:
         self._pick_quit = False
         query, sel, off, pressed_on = "", 0, 0, None
         while True:
+            pending = getattr(self, "_pending_nav_cmds", None)
+            if allow_nav and pending:
+                return ("_session_nav", [pending.pop(0)])
             if allow_nav and (getattr(self, "_inbox_signal", False) or SESSION_FILE):
                 self._inbox_signal = False
                 nav = self._drain_modal_inbox(allow_nav=True)
@@ -6815,7 +7043,8 @@ class App:
         """Option+A: your list of abbreviations in a pane beside the note (below it when the pane is
         narrow), ending with suggestions from the shorthand your notes already use. With a phrase
         selected, a new line for it waits for you to type its short form. Saving it applies it."""
-        if (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE) and not _tutorial_path_safe(ABBREV_FILE, NOTES_DIR):
+        tut = bool(getattr(self, "tutorial_mode", False) or TUTORIAL_MODE)
+        if tut and (os.path.islink(ABBREV_FILE) or not _tutorial_path_safe(ABBREV_FILE, NOTES_DIR)):
             self.say("Tutorial mode cannot edit abbreviations outside the tutorial folder", 6)
             return
         phrase = self.selected_text().strip() if self.selection() else ""
@@ -6834,14 +7063,15 @@ class App:
                                                          self.abbreviations)
                     new = abbreviations_text(text, suggested)
                     if new != text:
-                        target = os.path.realpath(ABBREV_FILE)  # write through a symlink
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        tmp = target + ".tmp"
-                        with open(tmp, "w", encoding="utf-8") as f:
-                            f.write(new)
-                            f.flush()
-                            os.fsync(f.fileno())
-                        os.replace(tmp, target)
+                        target = ABBREV_FILE if tut else os.path.realpath(ABBREV_FILE)
+                        _atomic_write_text(
+                            target,
+                            new,
+                            prefix=".abbrev-",
+                            suffix=".tmp",
+                            fsync=True,
+                            tutorial=tut,
+                        )
                 except UnicodeError:
                     pass  # not UTF-8: opened as it is, suggestions left alone
                 except OSError as e:
@@ -6928,7 +7158,7 @@ class App:
             if rel.startswith(prefix):
                 seen_real.add(rk)
                 notes.append((pack_note_name(rel, folder_norm), b.lines))
-        return sorted(notes, key=lambda it: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", it[0])])
+        return sorted(notes, key=lambda it: [int(t) if (t.isascii() and t.isdigit()) else t.lower() for t in re.split(r"(\d+)", it[0])])
 
     def _write_markdown_export(self, name, content, label):
         self.safe_save()
@@ -7577,7 +7807,7 @@ class App:
                 self.open(path)
             if abbreviation_rejects():
                 self.say("Some of your abbreviations aren't used any more: Option+A shows which, and why", 10)
-            if not path and not self.open_picker():
+            if self.buf is None and not self.open_picker():
                 if REPORT_NOTE and not getattr(self, "_pick_quit", False):
                     self.open_draft()
                 else:
@@ -7746,12 +7976,18 @@ def session_note_path(raw_path, allow_create=False, tutorial=False):
     except ValueError as e:
         log(f"ignored invalid session path {raw_path!r}: {e}")
         return None
+    if not path.endswith(NOTE_EXTS):
+        log("ignored non-note session path: " + repr(path))
+        return None
+    if os.path.exists(path) and not os.path.isfile(path):
+        log("ignored non-file session path: " + repr(path))
+        return None
     if tutorial or TUTORIAL_MODE:
-        if _tutorial_path_safe(path, NOTES_DIR):
+        if _tutorial_path_safe(path, NOTES_DIR) and (os.path.isfile(path) or allow_create):
             return path
         log("ignored session path outside tutorial sandbox: " + repr(path))
         return None
-    if os.path.isfile(path) and path.endswith(NOTE_EXTS):
+    if os.path.isfile(path):
         return path
     if allow_create and inside_notes(path):
         return path

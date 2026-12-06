@@ -20,7 +20,10 @@ final class EditorHost {
     private var reportSeen = false              // the editor has reported a note this run: the screen is no longer read
     private var tabsReportSeen = false          // OSC 7770 workspace tabs report has arrived this run
     private var tabsAssembler = TabsReportAssembler()
-    private let sessionDirPath: String
+    private let sessionDirBase: String
+    private var sessionDirPath: String = ""
+    private static let tutorialTabKey = "\u{0}__lawnotes_tutorial__"
+    private(set) var runningTutorial = false
     private var sessionSeq: UInt64 = 0
     private var restored = Set<String>()        // spaces whose saved tabs were loaded this session
     private var generation = 0
@@ -45,7 +48,7 @@ final class EditorHost {
         self.environment = environment
         self.stopTimeout = stopTimeout
         let homeDir = environment["HOME"] ?? NSHomeDirectory()
-        self.sessionDirPath = homeDir + "/.cache/lawnotes/session-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))"
+        self.sessionDirBase = homeDir + "/.cache/lawnotes/session-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))"
         terminal.onNoteReport = { [weak self] in self?.noteReported($0) }
         terminal.onTabsReport = { [weak self] in self?.tabsReported($0) }
         terminal.onOSCTooLong = { [weak self] in self?.tabsAssembler.reset() }
@@ -77,23 +80,29 @@ final class EditorHost {
         reportSeen = false
         tabsReportSeen = false
         tabsAssembler.reset()
-        useTabs(of: space)
-        var note: [String] = extraArguments
         let isTutorial = extraArguments.contains("--tutorial") || space.folder == Self.tutorialFolder(environment: environment)
+        useTabs(of: space, isTutorial: isTutorial)
+        var note: [String] = extraArguments
         if note.isEmpty, let last = space.last {
             let path = space.folder + "/" + last
             if FileManager.default.fileExists(atPath: path) { note = [path] }
         }
         var env = bridge.editorEnvironment(environment)
         env["LAWNOTES_DIR"] = space.folder
-        try? FileManager.default.removeItem(atPath: sessionDirPath)
+        if !sessionDirPath.isEmpty {
+            try? FileManager.default.removeItem(atPath: sessionDirPath)
+            sessionDirPath = ""
+        }
+        let nextGen = generation + 1
+        let nextSessionDir = "\(sessionDirBase)-g\(nextGen)"
+        try? FileManager.default.removeItem(atPath: nextSessionDir)
         try? FileManager.default.createDirectory(
-            atPath: sessionDirPath,
+            atPath: nextSessionDir,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
         sessionSeq = 0
-        env["LAWNOTES_SESSION"] = sessionDirPath
+        env["LAWNOTES_SESSION"] = nextSessionDir
         if let history = historyPath(for: space, primaryFolder: store.primaryFolder, environment: environment) {
             env["LAWNOTES_HISTORY"] = history
         }
@@ -101,9 +110,11 @@ final class EditorHost {
             let s = try PTYSession.start(program: bridge.python, arguments: PythonBridge.flags + [bridge.repo + "/lawnotes.py"] + note,
                                          cols: terminal.cols, rows: terminal.rows, environment: env)
             session = s
+            sessionDirPath = nextSessionDir
             running = space
+            runningTutorial = isTutorial
             state = .running
-            generation += 1
+            generation = nextGen
             let mine = generation
             let events = s.events
             Task { @MainActor [weak self] in
@@ -114,6 +125,8 @@ final class EditorHost {
             }
             onSpaceStarted(space)
         } catch {
+            try? FileManager.default.removeItem(atPath: nextSessionDir)
+            runningTutorial = false
             onError("\(error)")
         }
     }
@@ -142,8 +155,12 @@ final class EditorHost {
             stopTimer?.cancel()
             session = nil
             state = .idle
-            try? FileManager.default.removeItem(atPath: sessionDirPath)
+            if !sessionDirPath.isEmpty {
+                try? FileManager.default.removeItem(atPath: sessionDirPath)
+                sessionDirPath = ""
+            }
             if let r = running { remember(r) }
+            runningTutorial = false
             if let next = pending {
                 let nextArgs = pendingArguments
                 let persist = persistNextSelection
@@ -195,7 +212,10 @@ final class EditorHost {
     }
 
     func kill() {
-        try? FileManager.default.removeItem(atPath: sessionDirPath)
+        if !sessionDirPath.isEmpty {
+            try? FileManager.default.removeItem(atPath: sessionDirPath)
+            sessionDirPath = ""
+        }
         session?.kill9()
     }
 
@@ -332,7 +352,13 @@ final class EditorHost {
 
     // MARK: tabs
 
-    private func useTabs(of space: Space) {
+    private func useTabs(of space: Space, isTutorial: Bool = false) {
+        if isTutorial {
+            tabs.use(Self.tutorialTabKey)
+            tabs.detachLiveIDs()
+            onTabsChanged()
+            return
+        }
         tabs.use(space.name)
         if restored.insert(space.name).inserted {
             let saved = store.savedTabEntries(space.name)
@@ -344,7 +370,7 @@ final class EditorHost {
     }
 
     private func saveTabs() {
-        guard let space = running else { return }
+        guard let space = running, !runningTutorial else { return }
         let l = tabs.list
         let savedEntries = l.tabs.compactMap { entry in
             Self.relative(entry.path, in: space.folder).map { SavedTab(path: $0, pinned: entry.pinned) }
@@ -439,12 +465,14 @@ final class EditorHost {
             let low = entry.pinned ? 0 : pinCount
             let high = entry.pinned ? max(0, pinCount - 1) : max(pinCount, simulated.count - 1)
             let clamped = min(max(destinationIndex, low), high)
+            let oldLiveIdx = simulated.filter({ !$0.id.isEmpty }).firstIndex(where: { $0.id == entry.id })
             let item = simulated.remove(at: src)
             simulated.insert(item, at: clamped)
-            if let liveIdx = simulated.filter({ !$0.id.isEmpty }).firstIndex(where: { $0.id == entry.id }) {
+            let newLiveIdx = simulated.filter({ !$0.id.isEmpty }).firstIndex(where: { $0.id == entry.id })
+            if newLiveIdx != oldLiveIdx, let liveIdx = newLiveIdx {
                 sendSessionCommand(["cmd": "reorder_tab", "id": entry.id, "index": liveIdx])
+                return
             }
-            return
         }
         tabs.reorder(idOrPath, to: destinationIndex)
         saveTabs()
@@ -508,7 +536,7 @@ final class EditorHost {
     }
 
     private func remember(_ space: Space) {
-        guard let note = openNote else { return }
+        guard !runningTutorial, let note = openNote else { return }
         try? mutate { try $0.setLast(space.name, note: note) }
     }
 
