@@ -3856,7 +3856,7 @@ class App:
 
     # Files
     def list_notes(self):
-        in_tut = self.tutorial_mode or TUTORIAL_MODE
+        in_tut = getattr(self, "tutorial_mode", False) or TUTORIAL_MODE
         if in_tut and os.path.islink(NOTES_DIR):
             return []
         found = []
@@ -3879,7 +3879,7 @@ class App:
         b = self.buf
         if not b:
             return
-        if (self.tutorial_mode or TUTORIAL_MODE) and (
+        if (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE) and (
             not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR)
             or not _tutorial_path_safe(POSITIONS_FILE + ".tmp", NOTES_DIR)
         ):
@@ -3902,7 +3902,7 @@ class App:
             pass
 
     def recall_position(self):
-        if (self.tutorial_mode or TUTORIAL_MODE) and not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR):
+        if (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE) and not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR):
             return
         try:
             with open(POSITIONS_FILE) as f:
@@ -3914,7 +3914,7 @@ class App:
             pass
 
     def open(self, path, create=True):
-        if (self.tutorial_mode or TUTORIAL_MODE) and not _tutorial_path_safe(path, NOTES_DIR):
+        if (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE) and not _tutorial_path_safe(path, NOTES_DIR):
             self.say("Tutorial mode only opens notes inside the tutorial folder", 6)
             return False
         if not create and not os.path.isfile(path):
@@ -4092,7 +4092,7 @@ class App:
             if not cmd_path:
                 return
             allow_create = True if cmd.get("create") is None else bool(cmd.get("create"))
-            path = session_note_path(cmd_path, allow_create=allow_create, tutorial=self.tutorial_mode)
+            path = session_note_path(cmd_path, allow_create=allow_create, tutorial=getattr(self, "tutorial_mode", False))
             if not path:
                 return
             if cmd.get("new_tab"):
@@ -4107,7 +4107,7 @@ class App:
                 self.pin_tab(self.tab_index, pinned=bool(raw_pinned))
         elif name == "new_tab":
             if cmd_path is not None:
-                path = session_note_path(cmd_path, allow_create=True, tutorial=self.tutorial_mode)
+                path = session_note_path(cmd_path, allow_create=True, tutorial=getattr(self, "tutorial_mode", False))
                 if not path:
                     return
                 self.new_tab(path, pinned=bool(raw_pinned))
@@ -4284,7 +4284,7 @@ class App:
         """Requests from the launcher ("open this note") and host-window session commands."""
         self._inbox_signal = False
         self._consume_session_file()
-        if not (self.tutorial_mode or TUTORIAL_MODE):
+        if not (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE):
             try:
                 with open(REQUEST_FILE) as f:
                     req = json.load(f)
@@ -4670,7 +4670,8 @@ class App:
         idx = self._resolve_tab(ref)
         if idx is None or idx == self.tab_index:
             return False
-        self.save_if_dirty()
+        if self.buf is not None and self.tabs[idx].pane.buf is not self.buf:
+            self.save_if_dirty()
         self.store_view()
         self.tab_index = idx
         self.tabs[idx].last_used = time.monotonic()
@@ -4689,7 +4690,8 @@ class App:
                 self.tabs[0].pinned = bool(pinned)
                 return True
             return False
-        if self.buf is not None:
+        same_buf = bool(path and self.buf and os.path.realpath(self.buf.path) == os.path.realpath(path))
+        if self.buf is not None and not same_buf:
             self.save_if_dirty()
         self.store_view()
         prev_tab = self.tabs[self.tab_index]
@@ -5333,7 +5335,7 @@ class App:
             self.scr.move(H - 1, min(1 + len(shown), W - 1))
             self.refresh()
             k = self.get_key()
-            if self._inbox_signal or k is None:
+            if getattr(self, "_inbox_signal", False) or k is None:
                 self._inbox_signal = False
                 self._drain_modal_inbox(allow_nav=False)
             if k is None:
@@ -5363,7 +5365,7 @@ class App:
         self._pick_quit = False
         query, sel, off, pressed_on = "", 0, 0, None
         while True:
-            if allow_nav and (self._inbox_signal or SESSION_FILE):
+            if allow_nav and (getattr(self, "_inbox_signal", False) or SESSION_FILE):
                 self._inbox_signal = False
                 nav = self._drain_modal_inbox(allow_nav=True)
                 if nav:
@@ -5403,7 +5405,7 @@ class App:
             self.refresh(note=False)
 
             k = self.get_key()
-            if self._inbox_signal or k is None:
+            if getattr(self, "_inbox_signal", False) or k is None:
                 self._inbox_signal = False
                 nav = self._drain_modal_inbox(allow_nav=allow_nav)
                 if nav:
@@ -5675,7 +5677,7 @@ class App:
             self.put(H - 1, 1, (more + "any other key closes help")[:W - 2], self.A["dim"])
             self.refresh(note=False)
             k = self.get_key()
-            if self._inbox_signal or k is None:
+            if getattr(self, "_inbox_signal", False) or k is None:
                 self._inbox_signal = False
                 self._drain_modal_inbox(allow_nav=False)
             if k is None or k == curses.KEY_RESIZE:
@@ -6123,7 +6125,7 @@ class App:
             top = self.draw_card(card, shown, top, f"{name} · {done + 1} of {done + len(queue)}",
                                  card["id"] not in progress)
             key = self.get_key()
-            if self._inbox_signal or key is None:
+            if getattr(self, "_inbox_signal", False) or key is None:
                 self._inbox_signal = False
                 self._drain_modal_inbox(allow_nav=False)
             if key is None or key == curses.KEY_RESIZE:
@@ -6510,7 +6512,7 @@ class App:
             self.put(H - 1, 1, question[:W - 2], self.A["h"])
             self.refresh()
             k = self.get_key()
-            if self._inbox_signal or k is None:
+            if getattr(self, "_inbox_signal", False) or k is None:
                 self._inbox_signal = False
                 self._drain_modal_inbox(allow_nav=False)
             if k is None or k == curses.KEY_RESIZE:
@@ -6813,7 +6815,7 @@ class App:
         """Option+A: your list of abbreviations in a pane beside the note (below it when the pane is
         narrow), ending with suggestions from the shorthand your notes already use. With a phrase
         selected, a new line for it waits for you to type its short form. Saving it applies it."""
-        if (self.tutorial_mode or TUTORIAL_MODE) and not _tutorial_path_safe(ABBREV_FILE, NOTES_DIR):
+        if (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE) and not _tutorial_path_safe(ABBREV_FILE, NOTES_DIR):
             self.say("Tutorial mode cannot edit abbreviations outside the tutorial folder", 6)
             return
         phrase = self.selected_text().strip() if self.selection() else ""
@@ -7267,7 +7269,7 @@ class App:
                 pass
             self.refresh()
             key = self.get_key()
-            if self._inbox_signal or key is None:
+            if getattr(self, "_inbox_signal", False) or key is None:
                 self._inbox_signal = False
                 self._drain_modal_inbox(allow_nav=False)
             if key is None or key == curses.KEY_RESIZE:
@@ -7561,7 +7563,7 @@ class App:
         if MOUSE_ON:  # button presses and drags, in the SGR format (wheel-down works, unlike X10)
             sys.stdout.write("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
         sys.stdout.flush()
-        if not (self.tutorial_mode or TUTORIAL_MODE):
+        if not (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE):
             write_running()
         self.exit_reason = "unknown"
         H, W = self.scr.getmaxyx()
@@ -7569,7 +7571,7 @@ class App:
                  else os.environ.get("TERM_PROGRAM", "a terminal"))
         log(f"started Law Notes {VERSION} in {where}, {W}x{H}")
         try:
-            if not path and not (self.tutorial_mode or TUTORIAL_MODE):
+            if not path and not (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE):
                 path = take_request()  # the launcher asked for a note before this window opened
             if path:
                 self.open(path)
@@ -7629,7 +7631,7 @@ class App:
                     if self.buf and self.buf.dirty and not self.safe_save():
                         self.write_recovery()
             self.history.snapshot(wait=True)
-            if not (self.tutorial_mode or TUTORIAL_MODE):
+            if not (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE):
                 clear_running()
             if sys.exc_info()[0] not in (None, SystemExit):
                 self.exit_reason = "crashed (see the traceback below)"
