@@ -1169,6 +1169,40 @@ class TabModelTests(unittest.TestCase):
         s3 = self.ask(f"report {rep1}", f"report {rep_split}")
         self.assertIn("/n/A.md", [t["path"] for t in s3["tabs"]])  # dormant A preserved on split
 
+    def test_detach_clears_live_ids_rejects_malformed_reports_and_preserves_dormant_pins(self):
+        rep_base = json.dumps({"active": "t1", "tabs": [
+            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "a"},
+            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
+        ]})
+        rep_dup = json.dumps({"active": "t1", "tabs": [
+            {"id": "t1", "path": "/n/X.md", "title": "X", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+            {"id": "t1", "path": "/n/Y.md", "title": "Y", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        rep_empty_id = json.dumps({"active": "t1", "tabs": [
+            {"id": "", "path": "/n/X.md", "title": "X", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        rep_bad_active = json.dumps({"active": "missing", "tabs": [
+            {"id": "t9", "path": "/n/Z.md", "title": "Z", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        # Reject malformed reports without mutating existing tabs
+        for bad in (rep_dup, rep_empty_id, rep_bad_active):
+            s = self.ask(f"report {rep_base}", f"report {bad}")
+            self.assertEqual([t["path"] for t in s["tabs"]], ["/n/A.md", "/n/B.md"])
+
+        # Detach clears live IDs so a new editor process can re-report the same paths cleanly
+        s_det = self.ask(f"report {rep_base}", "pin /n/B.md", "detach")
+        self.assertEqual([t["id"] for t in s_det["tabs"]], ["", ""])
+        self.assertEqual([t["pinned"] for t in s_det["tabs"]], [True, False])
+
+        # Re-attaching with a single unpinned report preserves dormant pinned B
+        rep_reattach = json.dumps({"active": "new-1", "tabs": [
+            {"id": "new-1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        s_re = self.ask(f"report {rep_base}", "pin /n/B.md", "detach", f"report {rep_reattach}")
+        by_path = {t["path"]: t for t in s_re["tabs"]}
+        self.assertTrue(by_path["/n/B.md"]["pinned"])
+        self.assertEqual(by_path["/n/A.md"]["id"], "new-1")
+
 
 class ColourHelperTests(unittest.TestCase):
     @staticmethod
@@ -1277,6 +1311,60 @@ class TabsHostTests(SpacesCase):
         _screen, info, r = self.run_host("wait 1500\nsend \\ed\nwait 1200\nsend Contract\nwait 500\nsend \\r\nwait 2500\n")
         self.assertEqual(info["note"], "Contract.md", r.stderr.decode())   # the status bar of the left pane still says Duty
         self.assertEqual([t["active"] for t in info["tabs"]], [False, True])
+
+    def test_space_switch_and_relaunch_preserves_pinned_active_tab(self):
+        b_dir = self.folder("SpaceB")
+        with open(os.path.join(b_dir, "Beta.md"), "w") as f:
+            f.write("# Beta space\n")
+        self.assertEqual(self.spaces("add", "Beta", b_dir)[0], 0)
+        space_a = self.listing()[0]["name"]
+        _screen, info, r = self.run_host(
+            f"wait 1500\nopen Tort/Other.md\nwait 1200\npintab Tort/Other.md\nwait 1000\n"
+            f"select Beta\nwait 1800\nselect {space_a}\nwait 1800\nquit\nwait 1500\n"
+        )
+        self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())
+        by_title = {t["title"]: t for t in info["tabs"]}
+        self.assertTrue(by_title["Other"]["pinned"], info["tabs"])
+        self.assertTrue(by_title["Other"]["active"], info["tabs"])
+
+        # Relaunching the host preserves the pinned tab and active status across sessions
+        _screen2, info2, r2 = self.run_host("wait 1800\n")
+        by_title2 = {t["title"]: t for t in info2["tabs"]}
+        self.assertEqual(info2["note"], "Tort/Other.md", r2.stderr.decode())
+        self.assertTrue(by_title2["Other"]["pinned"], info2["tabs"])
+        self.assertTrue(by_title2["Other"]["active"], info2["tabs"])
+
+    def test_refused_dirty_read_only_tab_close_reconciles_with_editor(self):
+        ro_dir = os.path.join(self.a, "ReadOnly")
+        os.makedirs(ro_dir, exist_ok=True)
+        ro_note = os.path.join(ro_dir, "Locked.md")
+        with open(ro_note, "w") as f:
+            f.write("# Locked\ninitial\n")
+        # Make Locked.md and its directory read-only so save refuses close, then request closetab
+        os.chmod(ro_note, 0o400)
+        os.chmod(ro_dir, 0o500)
+        try:
+            _screen2, info2, r2 = self.run_host(
+                "wait 1500\nopen ReadOnly/Locked.md\nwait 1200\nsend EDITED\nwait 800\nclosetab ReadOnly/Locked.md\nwait 1500\n"
+            )
+        finally:
+            os.chmod(ro_dir, 0o700)
+            os.chmod(ro_note, 0o600)
+        titles = [t["title"] for t in info2["tabs"]]
+        self.assertIn("Locked", titles, f"stderr={r2.stderr.decode()} info={info2}")
+        locked = [t for t in info2["tabs"] if t["title"] == "Locked"][0]
+        self.assertTrue(locked["dirty"], locked)
+
+    def test_rapid_startup_command_and_typing_before_tab_switch(self):
+        _screen, info, r = self.run_host(
+            "wait 200\nopen Tort/Other.md\nsend RAPIDKEY\nwait 3800\nkey ctrl+s\nwait 400\n"
+        )
+        self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())
+        self.assertEqual([t["active"] for t in info["tabs"]], [False, True], info["tabs"])
+        # Typed keys before/around queued switch must never get dropped or corrupt tabs
+        other_text = open(os.path.join(self.a, "Tort", "Other.md")).read()
+        duty_text = open(os.path.join(self.a, "Tort", "Duty.md")).read()
+        self.assertIn("RAPIDKEY", other_text + duty_text)
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

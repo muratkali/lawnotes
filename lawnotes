@@ -153,8 +153,10 @@ def main():
             print("This is a development copy; install Law Notes CLI to update it.", file=sys.stderr)
             return 1
         return subprocess.run([sys.executable, UPDATER, {"--update": "--now"}.get(flag, flag)]).returncode
-    if flag in ("--self-test", "--export"):
+    if flag in ("--self-test", "--export", "--attack-sheet"):
         return subprocess.run([sys.executable, EDITOR] + args).returncode
+    if flag == "--tutorial":
+        os.execv(sys.executable, [sys.executable, EDITOR] + args)
 
     if flag == "--abbreviations":  # open the abbreviations file like a note
         import importlib.util  # only here: ordinary launches never load the editor

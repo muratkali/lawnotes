@@ -19,7 +19,8 @@ final class EditorHost {
     private(set) var tabs = TabBook()
     private var reportSeen = false              // the editor has reported a note this run: the screen is no longer read
     private var tabsReportSeen = false          // OSC 7770 workspace tabs report has arrived this run
-    private let sessionFilePath: String
+    private let sessionDirPath: String
+    private var sessionSeq: UInt64 = 0
     private var restored = Set<String>()        // spaces whose saved tabs were loaded this session
     private var generation = 0
     private var pending: Space?
@@ -43,7 +44,7 @@ final class EditorHost {
         self.environment = environment
         self.stopTimeout = stopTimeout
         let homeDir = environment["HOME"] ?? NSHomeDirectory()
-        self.sessionFilePath = homeDir + "/.cache/lawnotes/session-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8)).json"
+        self.sessionDirPath = homeDir + "/.cache/lawnotes/session-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))"
         terminal.onNoteReport = { [weak self] in self?.noteReported($0) }
         terminal.onTabsReport = { [weak self] in self?.tabsReported($0) }
     }
@@ -82,8 +83,14 @@ final class EditorHost {
         }
         var env = bridge.editorEnvironment(environment)
         env["LAWNOTES_DIR"] = space.folder
-        env["LAWNOTES_SESSION"] = sessionFilePath
-        try? FileManager.default.removeItem(atPath: sessionFilePath)
+        try? FileManager.default.removeItem(atPath: sessionDirPath)
+        try? FileManager.default.createDirectory(
+            atPath: sessionDirPath,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        sessionSeq = 0
+        env["LAWNOTES_SESSION"] = sessionDirPath
         if let history = historyPath(for: space, primaryFolder: store.primaryFolder, environment: environment) {
             env["LAWNOTES_HISTORY"] = history
         }
@@ -132,7 +139,7 @@ final class EditorHost {
             stopTimer?.cancel()
             session = nil
             state = .idle
-            try? FileManager.default.removeItem(atPath: sessionFilePath)
+            try? FileManager.default.removeItem(atPath: sessionDirPath)
             if let r = running { remember(r) }
             if let next = pending {
                 let nextArgs = pendingArguments
@@ -185,30 +192,57 @@ final class EditorHost {
     }
 
     func kill() {
-        try? FileManager.default.removeItem(atPath: sessionFilePath)
+        try? FileManager.default.removeItem(atPath: sessionDirPath)
         session?.kill9()
     }
 
     // MARK: asking the editor for a note, and learning which one it shows
 
+    private func writeSpoolCommand(_ data: Data, to dirPath: String, name: String) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dirPath) else { return false }
+        let tmpPath = (dirPath as NSString).appendingPathComponent("." + name + ".tmp")
+        let finalPath = (dirPath as NSString).appendingPathComponent(name)
+        guard fm.createFile(atPath: tmpPath, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            return false
+        }
+        if Darwin.rename(tmpPath, finalPath) != 0 {
+            try? fm.removeItem(atPath: tmpPath)
+            return false
+        }
+        return true
+    }
+
     func sendSessionCommand(_ payload: [String: Any]) {
-        let dir = (sessionFilePath as NSString).deletingLastPathComponent
+        guard state == .running else { return }
+        sessionSeq += 1
+        let seq = sessionSeq
+        let gen = generation
+        let dirPath = sessionDirPath
+        let name = String(format: "%012llu-%@.json", seq, String(UUID().uuidString.prefix(8)))
         do {
-            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            var data = try JSONSerialization.data(withJSONObject: payload)
-            data.append(0x0a)
-            let url = URL(fileURLWithPath: sessionFilePath)
-            if FileManager.default.fileExists(atPath: sessionFilePath),
-               let fh = try? FileHandle(forWritingTo: url) {
-                defer { try? fh.close() }
-                _ = try? fh.seekToEnd()
-                try fh.write(contentsOf: data)
-            } else {
-                try data.write(to: url, options: .atomic)
+            var encoded = try JSONSerialization.data(withJSONObject: payload)
+            encoded.append(0x0a)
+            let packet = encoded
+            guard let activeSession = session else { return }
+            activeSession.afterWrites { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == gen, self.state == .running else { return }
+                    guard self.writeSpoolCommand(packet, to: dirPath, name: name) else { return }
+                    if self.reportSeen || self.tabsReportSeen {
+                        self.session?.sendSignal(SIGUSR1)
+                    }
+                }
             }
-            session?.sendSignal(SIGUSR1)
         } catch {
             onError("couldn't send editor command: \(error.localizedDescription)")
+        }
+    }
+
+    private func wakeIfQueuedOnReady() {
+        if let items = try? FileManager.default.contentsOfDirectory(atPath: sessionDirPath),
+           items.contains(where: { $0.hasSuffix(".json") && !$0.hasPrefix(".") }) {
+            session?.sendSignal(SIGUSR1)
         }
     }
 
@@ -243,11 +277,18 @@ final class EditorHost {
     /// The editor reports all open workspace tabs & badges via OSC 7770.
     private func tabsReported(_ data: Data) {
         guard let report = try? JSONDecoder().decode(TabsReport.self, from: data) else { return }
+        let wasReady = reportSeen || tabsReportSeen
         tabsReportSeen = true
         reportSeen = true
-        tabs.applyReport(report)
+        let pinsToSync = tabs.applyReport(report)
         saveTabs()
         onTabsChanged()
+        for id in pinsToSync {
+            sendSessionCommand(["cmd": "pin_tab", "id": id, "pinned": true])
+        }
+        if !wasReady {
+            wakeIfQueuedOnReady()
+        }
         if let running, let path = tabs.list.activePath, let rel = Self.relative(path, in: running.folder), rel != openNote {
             openNote = rel
             onNoteChanged()
@@ -257,7 +298,11 @@ final class EditorHost {
     /// The editor reports the note its active pane shows (OSC 7, see LAWNOTES_REPORT_NOTE). A report joins the tab
     /// strip; an empty one (a list or help is up) changes nothing, so the sidebar keeps its highlight.
     private func noteReported(_ path: String) {
+        let wasReady = reportSeen || tabsReportSeen
         reportSeen = true
+        if !wasReady {
+            wakeIfQueuedOnReady()
+        }
         guard let running, !path.isEmpty, let rel = Self.relative(path, in: running.folder) else { return }
         if !tabsReportSeen {
             tabs.reported(path)
@@ -290,6 +335,7 @@ final class EditorHost {
             tabs.load(space: space.name, entries: saved.entries.map { (space.folder + "/" + $0.path, $0.pinned) },
                       active: saved.active.map { space.folder + "/" + $0 }) { FileManager.default.fileExists(atPath: $0) }
         }
+        tabs.detachLiveIDs()
         onTabsChanged()
     }
 
@@ -330,20 +376,24 @@ final class EditorHost {
         requestNote(path: idOrPath)
     }
 
-    /// Close a tab by id or path; live tabs close in Python cleanly, dormant tabs drop locally.
+    /// Close a tab by id or path; live tabs wait for Python OSC 7770 confirmation, dormant tabs drop locally.
     func closeTab(_ idOrPath: String) {
-        let entry = matchedTab(idOrPath)
-        let liveCount = tabs.list.tabs.filter { !$0.id.isEmpty }.count
+        guard let entry = matchedTab(idOrPath) else { return }
+        if state == .running && !entry.id.isEmpty {
+            let liveCount = tabs.list.tabs.filter { !$0.id.isEmpty }.count
+            if liveCount > 1 {
+                sendSessionCommand(["cmd": "close_tab", "id": entry.id])
+            } else if let nextDormant = tabs.list.tabs.first(where: { $0.id.isEmpty && $0.key != entry.key }) {
+                sendSessionCommand(["cmd": "open", "path": nextDormant.path, "in_active": true, "pinned": nextDormant.pinned])
+            } else {
+                sendSessionCommand(["cmd": "close_tab", "id": entry.id])
+            }
+            return
+        }
         let next = tabs.close(idOrPath)
         saveTabs()
         onTabsChanged()
-        if let entry, !entry.id.isEmpty {
-            if liveCount > 1 {
-                sendSessionCommand(["cmd": "close_tab", "id": entry.id])
-            } else if let next {
-                sendSessionCommand(["cmd": "open", "path": next, "in_active": true])
-            }
-        } else if let next {
+        if let next {
             requestNote(path: next)
         }
     }
@@ -387,13 +437,22 @@ final class EditorHost {
     }
 
     func closeOtherTabs(keeping idOrPath: String) {
-        let entry = matchedTab(idOrPath)
+        guard let entry = matchedTab(idOrPath) else { return }
+        if state == .running {
+            tabs.closeDormantOthers(keeping: idOrPath)
+            saveTabs()
+            onTabsChanged()
+            if !entry.id.isEmpty {
+                sendSessionCommand(["cmd": "close_others", "id": entry.id])
+            } else {
+                sendSessionCommand(["cmd": "new_tab", "path": entry.path, "pinned": entry.pinned])
+                sendSessionCommand(["cmd": "close_others", "path": entry.path])
+            }
+            return
+        }
         tabs.closeOthers(keeping: idOrPath)
         saveTabs()
         onTabsChanged()
-        if let entry, !entry.id.isEmpty {
-            sendSessionCommand(["cmd": "close_others", "id": entry.id])
-        }
     }
 
     func duplicateTab(_ idOrPath: String) {

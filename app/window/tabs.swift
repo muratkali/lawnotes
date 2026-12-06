@@ -118,8 +118,33 @@ struct TabBook: Sendable {
         }
     }
 
+    /// Reset all live process IDs and transient live metadata on space switch or process restart.
+    mutating func detachLiveIDs() {
+        edit { l in
+            for i in l.tabs.indices {
+                l.tabs[i].id = ""
+                l.tabs[i].dirty = false
+                l.tabs[i].paneCount = 1
+                l.tabs[i].examLeft = ""
+                l.tabs[i].oscolaCount = 0
+                l.tabs[i].preview = ""
+            }
+            l.activeID = nil
+        }
+    }
+
     /// Reconcile a full OSC 7770 workspace-tab report from Python while preserving dormant restored tabs and order.
-    mutating func applyReport(_ report: TabsReport) {
+    /// Returns live IDs whose saved dormant pinned state should be synced back to Python.
+    @discardableResult
+    mutating func applyReport(_ report: TabsReport) -> [String] {
+        var seenReportIDs = Set<String>()
+        for r in report.tabs {
+            guard !r.id.isEmpty, seenReportIDs.insert(r.id).inserted else { return [] }
+        }
+        if !report.active.isEmpty, !seenReportIDs.contains(report.active) {
+            return []
+        }
+        var pinsToSync: [String] = []
         edit { l in
             var reportEntries: [TabEntry] = report.tabs.map { r in
                 TabEntry(
@@ -147,8 +172,12 @@ struct TabBook: Sendable {
 
             for old in l.tabs {
                 if old.id.isEmpty {
-                    if let matched = byKey[old.key]?.first(where: { !usedIDs.contains($0.id) }) {
+                    if var matched = byKey[old.key]?.first(where: { !usedIDs.contains($0.id) }) {
                         usedIDs.insert(matched.id)
+                        if old.pinned && !matched.pinned {
+                            matched.pinned = true
+                            pinsToSync.append(matched.id)
+                        }
                         combined.append(matched)
                     } else if !liveKeys.contains(old.key), seenDormantKeys.insert(old.key).inserted {
                         combined.append(old)
@@ -157,7 +186,7 @@ struct TabBook: Sendable {
                     usedIDs.insert(matched.id)
                     if old.key != matched.key, matched.paneCount > 1,
                        !liveKeys.contains(old.key), seenDormantKeys.insert(old.key).inserted {
-                        combined.append(TabEntry(path: old.path, key: old.key))
+                        combined.append(TabEntry(path: old.path, key: old.key, pinned: old.pinned))
                     }
                     combined.append(matched)
                 }
@@ -171,9 +200,10 @@ struct TabBook: Sendable {
             if !report.active.isEmpty, let activeEntry = reportEntries.first(where: { $0.id == report.active }) {
                 l.touch(activeEntry.key, id: activeEntry.id)
             } else {
-                l.activeID = report.active.isEmpty ? nil : report.active
+                l.activeID = nil
             }
         }
+        return pinsToSync
     }
 
     /// Toggle pinned state and keep pinned tabs first.
@@ -198,6 +228,16 @@ struct TabBook: Sendable {
             let dest = min(max(destinationIndex, low), high)
             l.tabs.remove(at: src)
             l.tabs.insert(item, at: dest)
+        }
+    }
+
+    /// Close dormant non-pinned tabs other than the given one; live tabs await Python confirmation.
+    mutating func closeDormantOthers(keeping pathOrID: String) {
+        let k = Self.key(pathOrID)
+        edit { l in
+            guard let keepIdx = l.index(ofID: pathOrID) ?? l.index(of: k) else { return }
+            let keep = l.tabs[keepIdx]
+            l.tabs.removeAll { $0 != keep && $0.id.isEmpty && !$0.pinned }
         }
     }
 
@@ -381,6 +421,7 @@ func tabsCommand() {
         let rest = word.count > 1 ? word[1] : ""
         switch command {
         case "space": book.use(rest)
+        case "detach": book.detachLiveIDs()
         case "open": book.reported(rest)
         case "report":
             if let r = try? JSONDecoder().decode(TabsReport.self, from: Data(rest.utf8)) { book.applyReport(r) }

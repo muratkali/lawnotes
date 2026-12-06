@@ -11,16 +11,37 @@ struct PTYError: Error, CustomStringConvertible {
     var description: String
 }
 
+private final class PTYProcessGuard: @unchecked Sendable {
+    let pid: pid_t
+    private let lock = NSLock()
+    private var alive = true
+
+    init(pid: pid_t) { self.pid = pid }
+
+    func markDead() {
+        lock.lock()
+        alive = false
+        lock.unlock()
+    }
+
+    func sendSignal(_ sig: Int32) {
+        lock.lock()
+        let ok = alive
+        if ok { kill(pid, sig) }
+        lock.unlock()
+    }
+}
+
 @MainActor
 final class PTYSession {
     let events: AsyncStream<PTYEvent>
     private let master: Int32
-    private let pid: pid_t
+    private let guardProc: PTYProcessGuard
     private let writes = DispatchQueue(label: "lawnotes.pty.write")
 
-    private init(master: Int32, pid: pid_t, events: AsyncStream<PTYEvent>) {
+    private init(master: Int32, pid: pid_t, guardProc: PTYProcessGuard, events: AsyncStream<PTYEvent>) {
         self.master = master
-        self.pid = pid
+        self.guardProc = guardProc
         self.events = events
     }
 
@@ -70,6 +91,7 @@ final class PTYSession {
 
         let (stream, continuation) = AsyncStream<PTYEvent>.makeStream()
         let fd = master
+        let procGuard = PTYProcessGuard(pid: pid)
         DispatchQueue.global(qos: .userInteractive).async {
             var buffer = [UInt8](repeating: 0, count: 65536)
             while true {
@@ -80,11 +102,12 @@ final class PTYSession {
         DispatchQueue.global(qos: .userInitiated).async {
             var status: Int32 = 0
             while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+            procGuard.markDead()
             usleep(150_000)   // let the last output be read first
             continuation.yield(.exited(status))
             continuation.finish()
         }
-        return PTYSession(master: master, pid: pid, events: stream)
+        return PTYSession(master: master, pid: pid, guardProc: procGuard, events: stream)
     }
 
     func send(_ bytes: [UInt8]) {
@@ -99,14 +122,18 @@ final class PTYSession {
         }
     }
 
+    func afterWrites(_ block: @escaping @Sendable () -> Void) {
+        writes.async(execute: block)
+    }
+
     func resize(cols: Int, rows: Int) {
         var size = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
         _ = ioctl(master, UInt(TIOCSWINSZ), &size)   // the kernel sends the editor SIGWINCH
     }
 
     /// What closing a terminal does: the editor saves the note and exits on SIGHUP.
-    func hangUp() { kill(pid, SIGHUP) }
-    func kill9() { kill(pid, SIGKILL) }
-    func sendSignal(_ sig: Int32) { kill(pid, sig) }
+    func hangUp() { guardProc.sendSignal(SIGHUP) }
+    func kill9() { guardProc.sendSignal(SIGKILL) }
+    func sendSignal(_ sig: Int32) { guardProc.sendSignal(sig) }
 }
 

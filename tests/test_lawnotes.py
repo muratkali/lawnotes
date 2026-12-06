@@ -1163,6 +1163,8 @@ class ExportTests(unittest.TestCase):
     ]
 
     def setUp(self):
+        old_export = lawnotes.EXPORT_DIR
+        self.addCleanup(setattr, lawnotes, "EXPORT_DIR", old_export)
         self.out = tempfile.mkdtemp(dir=TMP)
         lawnotes.EXPORT_DIR = self.out
 
@@ -1226,14 +1228,28 @@ class ExportTests(unittest.TestCase):
             f.write("**Donoghue v Stevenson** [1932] AC 562\n\n"
                     "__Donoghue v Stevenson__\n")
         s = Session(note, env={"LAWNOTES_EXPORT_DIR": self.out}, size=(40, 40))
-        self.assertIn("Export this note", s.keys(b"\x1be", 0.6))
-        s.keys(b"\r", 0.6)
-        out = os.path.join(self.out, "Bold export.docx")
-        for _ in range(100):
-            if os.path.exists(out):
-                break
-            s.out += s.read(0.1)
-        self.assertTrue(s.quit())
+        quit_ok = False
+        try:
+            self.assertIn("Export this note", s.keys(b"\x1be", 0.6))
+            s.keys(b"\r", 0.6)
+            out = os.path.join(self.out, "Bold export.docx")
+            for _ in range(100):
+                if os.path.exists(out):
+                    break
+                s.out += s.read(0.1)
+            quit_ok = s.quit()
+            self.assertTrue(quit_ok)
+        finally:
+            if not quit_ok:
+                try:
+                    os.kill(s.pid, 9)
+                    os.waitpid(s.pid, 0)
+                except OSError:
+                    pass
+            try:
+                os.close(s.fd)
+            except OSError:
+                pass
         with zipfile.ZipFile(out) as z:
             root = ET.fromstring(z.read("word/document.xml"))
         w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -1288,15 +1304,29 @@ class ExportTests(unittest.TestCase):
         os.makedirs(lawnotes.NOTES_DIR, exist_ok=True)
         open(note, "w").write("\n".join(TextTests.ESSAY) + "\n")
         s = Session(note, env={"LAWNOTES_EXPORT_DIR": self.out})
-        screen = s.keys(b"\x1b[15~", 0.6)                                       # F5
-        self.assertIn("with tables of cases and legislation", screen)
-        s.keys(b"Word (.docx) with\r", 0.3)
-        out = os.path.join(self.out, "Essay.docx")
-        for _ in range(100):
-            if os.path.exists(out):
-                break
-            s.out += s.read(0.1)
-        self.assertTrue(s.quit())
+        quit_ok = False
+        try:
+            screen = s.keys(b"\x1b[15~", 0.6)                                       # F5
+            self.assertIn("with tables of cases and legislation", screen)
+            s.keys(b"Word (.docx) with\r", 0.3)
+            out = os.path.join(self.out, "Essay.docx")
+            for _ in range(100):
+                if os.path.exists(out):
+                    break
+                s.out += s.read(0.1)
+            quit_ok = s.quit()
+            self.assertTrue(quit_ok)
+        finally:
+            if not quit_ok:
+                try:
+                    os.kill(s.pid, 9)
+                    os.waitpid(s.pid, 0)
+                except OSError:
+                    pass
+            try:
+                os.close(s.fd)
+            except OSError:
+                pass
         import zipfile
         self.assertIn("Table of Legislation", zipfile.ZipFile(out).read("word/document.xml").decode())
         self.assertEqual(open(note).read(), "\n".join(TextTests.ESSAY) + "\n")  # the note isn't changed
@@ -2430,6 +2460,9 @@ esac
 
 class LauncherTests(unittest.TestCase):
     def setUp(self):
+        self.home = tempfile.mkdtemp(dir=TMP)
+        self.running_file = os.path.join(self.home, ".cache", "lawnotes", "running.json")
+        self.request_file = os.path.join(self.home, ".cache", "lawnotes", "open-request.json")
         self.bin = tempfile.mkdtemp(dir=TMP)
         with open(os.path.join(self.bin, "herdr"), "w") as f:
             f.write(FAKE_HERDR)
@@ -2438,7 +2471,8 @@ class LauncherTests(unittest.TestCase):
         with open(os.path.join(self.bin, "open"), "w") as f:  # stands in for open(1): never starts an app
             f.write('#!/bin/bash\necho "open $*" >> "$HERDR_LOG"\n')
         os.chmod(os.path.join(self.bin, "open"), 0o755)
-        self.env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"],
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("LAWNOTES_")}
+        self.env = {**base_env, "HOME": self.home, "PATH": self.bin + os.pathsep + os.environ["PATH"],
                     "HERDR_PANE_ID": "w1:p1", "HERDR_LOG": self.log}
 
     def launch(self, *args):
@@ -2460,36 +2494,37 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("pane run w1:p3", open(self.log).read())
 
     def test_open_copy_is_brought_forward(self):
-        os.makedirs(os.path.dirname(lawnotes.RUNNING_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(self.running_file), exist_ok=True)
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "lawnotes.py"])
         try:
-            with open(lawnotes.RUNNING_FILE, "w") as f:
+            with open(self.running_file, "w") as f:
                 json.dump({"pid": sleeper.pid, "pane": "w1:p9"}, f)
             r = self.launch("Contract/Offer")
             self.assertIn("already open", r.stdout)
             calls = open(self.log).read()
             self.assertIn("tab focus w1:t1", calls)
             self.assertNotIn("tab create", calls)
-            self.assertEqual(json.load(open(lawnotes.REQUEST_FILE))["note"], "Contract/Offer")
+            self.assertEqual(json.load(open(self.request_file))["note"], "Contract/Offer")
         finally:
             sleeper.kill()
-            for f in (lawnotes.RUNNING_FILE, lawnotes.REQUEST_FILE):
+            sleeper.wait()
+            for f in (self.running_file, self.request_file):
                 if os.path.exists(f):
                     os.remove(f)
 
 
     def launch_with_record(self, record, script="lawnotes.py", note="Contract/Offer"):
         """Launch while a stand-in editor process (whose command line ends in `script`) is recorded as open."""
-        os.makedirs(os.path.dirname(lawnotes.RUNNING_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(self.running_file), exist_ok=True)
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", script])
         try:
-            with open(lawnotes.RUNNING_FILE, "w") as f:
+            with open(self.running_file, "w") as f:
                 json.dump({"pid": sleeper.pid, **record}, f)
             return self.launch(note)
         finally:
             sleeper.kill()
             sleeper.wait()
-            for f in (lawnotes.RUNNING_FILE, lawnotes.REQUEST_FILE):
+            for f in (self.running_file, self.request_file):
                 if os.path.exists(f):
                     os.remove(f)
 
@@ -2508,16 +2543,18 @@ class LauncherTests(unittest.TestCase):
     def test_mac_app_record_wins_even_inside_herdr_and_from_the_app_flag(self):
         for flag in ("Contract/Offer", "--app"):
             open(self.log, "w").close()
-            os.makedirs(os.path.dirname(lawnotes.RUNNING_FILE), exist_ok=True)
+            os.makedirs(os.path.dirname(self.running_file), exist_ok=True)
             sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "lawnotes.py"])
             try:
-                with open(lawnotes.RUNNING_FILE, "w") as f:
+                with open(self.running_file, "w") as f:
                     json.dump({"pid": sleeper.pid, "pane": "w1:p9", "terminal": "LawNotesWindow"}, f)
                 r = self.launch(flag)
             finally:
                 sleeper.kill()
                 sleeper.wait()
-                os.remove(lawnotes.RUNNING_FILE)
+                for f in (self.running_file, self.request_file):
+                    if os.path.exists(f):
+                        os.remove(f)
             self.assertIn("in the Mac app", r.stdout)
             self.assertEqual(open(self.log).read().splitlines(), ["open -b li.muratka.lawnotes.mac"])
 
@@ -2529,7 +2566,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("its Terminal window", r.stdout)
 
     def test_no_record_opens_as_before(self):
-        self.assertFalse(os.path.exists(lawnotes.RUNNING_FILE))
+        self.assertFalse(os.path.exists(self.running_file))
         r = self.launch("Tort/Duty")
         calls = open(self.log).read()
         self.assertIn("tab create --workspace w1 --label Notes", calls)
@@ -4864,6 +4901,444 @@ class LegalStudyTests(unittest.TestCase):
             exported = fh.read()
         self.assertIn("# Tort Exam Attack Sheet", exported)
         self.assertIn("==a duty of care==", exported)
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def _make_app(self, notes_dir):
+        scr = mock.Mock(getmaxyx=lambda: (35, 100), getch=lambda: -1)
+        with mock.patch("curses.has_colors", return_value=False), \
+             mock.patch("curses.raw"), \
+             mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
+            app = lawnotes.App(scr)
+        app.speller = None
+        return app
+
+    def test_shutdown_from_new_tab_picker_saves_existing_dirty_tab(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        alpha = os.path.join(notes_dir, "Alpha.md")
+        with open(alpha, "w", encoding="utf-8") as fh:
+            fh.write("# Alpha\ninitial\n")
+
+        scr = mock.Mock(getmaxyx=lambda: (35, 100), getch=lambda: -1)
+        app = self._make_app(notes_dir)
+
+        def fake_open_picker(pane=None):
+            # Trigger exit mid-picker while tab 1 is empty (app.buf is None) and tab 0 is dirty.
+            app.tabs[0].pane.buf.lines = ["# Alpha", "edited before picker quit"]
+            app.tabs[0].pane.buf.dirty = True
+            raise SystemExit(0)
+
+        # Have get_key raise after first loop? Better: invoke new_tab() inside first key handling!
+        calls = {"n": 0}
+        def fake_get_key():
+            calls["n"] += 1
+            return "NEW_TAB_NOW"
+
+        def fake_handle(k):
+            if k == "NEW_TAB_NOW":
+                app.new_tab()
+            return None
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "POSITIONS_FILE", os.path.join(TMP, "pos-picker.json")), \
+             mock.patch.object(lawnotes, "RUNNING_FILE", os.path.join(TMP, "run-picker.json")), \
+             mock.patch.object(app, "draw"), \
+             mock.patch.object(app, "check_inbox"), \
+             mock.patch.object(app, "get_key", fake_get_key), \
+             mock.patch.object(app, "handle", fake_handle), \
+             mock.patch.object(app, "open_picker", fake_open_picker):
+            with self.assertRaises(SystemExit):
+                app.run(alpha)
+        with open(alpha, encoding="utf-8") as fh:
+            self.assertIn("edited before picker quit", fh.read())
+
+    def test_duplicate_unsaved_draft_shares_live_buffer(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        draft = os.path.join(notes_dir, "UnsavedDraft.md")
+        self.assertFalse(os.path.exists(draft))
+        app = self._make_app(notes_dir)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
+            app.open(draft)
+            app.buf.lines = ["# Unsaved Draft", "live text in memory"]
+            app.buf.dirty = True
+            self.assertTrue(app.duplicate_tab())
+        self.assertEqual(len(app.tabs), 2)
+        self.assertIs(app.tabs[0].pane.buf, app.buf)
+        app.store_view()
+        self.assertIs(app.tabs[0].pane.buf, app.tabs[1].pane.buf)
+        self.assertEqual(app.buf.lines, ["# Unsaved Draft", "live text in memory"])
+
+    def test_dual_simultaneous_recovery_files_do_not_collide_and_save_clears(self):
+        base = tempfile.mkdtemp(dir=TMP)
+        ro_dir = os.path.join(base, "notes")
+        cache_dir = os.path.join(base, "cache")
+        os.makedirs(ro_dir)
+        note_a = os.path.join(ro_dir, "SameNameA.md")
+        note_b = os.path.join(ro_dir, "SameNameB.md")
+        with open(note_a, "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        with open(note_b, "w", encoding="utf-8") as fh:
+            fh.write("# B\n")
+        app = self._make_app(ro_dir)
+        with mock.patch.object(lawnotes, "NOTES_DIR", ro_dir), \
+             mock.patch.object(lawnotes, "CACHE_DIR", cache_dir):
+            app.open(note_a)
+            app.buf.lines = ["# A", "dirty alpha"]
+            app.buf.dirty = True
+            app.new_tab(note_b)
+            app.buf.lines = ["# B", "dirty beta"]
+            app.buf.dirty = True
+            os.chmod(note_a, 0o400)
+            os.chmod(note_b, 0o400)
+            os.chmod(ro_dir, 0o500)
+            try:
+                app.switch_tab(0)
+                r0 = app.write_recovery()
+                app.switch_tab(1)
+                r1 = app.write_recovery()
+                self.assertTrue(r0 and r1)
+                rec_dir = os.path.join(cache_dir, "recovery")
+                files = sorted(os.listdir(rec_dir))
+                self.assertEqual(len(files), 2)
+                joined = "\n".join(open(os.path.join(rec_dir, fn), encoding="utf-8").read() for fn in files)
+                self.assertIn("dirty alpha", joined)
+                self.assertIn("dirty beta", joined)
+            finally:
+                os.chmod(ro_dir, 0o700)
+                os.chmod(note_a, 0o600)
+                os.chmod(note_b, 0o600)
+            self.assertIsNotNone(app.buf.recovery_path)
+            self.assertTrue(app.safe_save())
+            self.assertIsNone(app.buf.recovery_path)
+
+    @staticmethod
+    def _run_pty_and_quit(argv, env):
+        import fcntl
+        import termios
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(argv[0], argv, env)
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            out = b""
+            deadline = time.monotonic() + 10
+            saw_banner = False
+            while time.monotonic() < deadline:
+                if select.select([fd], [], [], 0.2)[0]:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    out += chunk
+                    if b"Tutorial" in out:
+                        saw_banner = True
+                elif saw_banner:
+                    break
+            os.write(fd, b"\x11")
+            wait_end = time.monotonic() + 10
+            while time.monotonic() < wait_end:
+                got_pid, status = os.waitpid(pid, os.WNOHANG)
+                if got_pid == pid:
+                    return os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (status >> 8)
+                if select.select([fd], [], [], 0.1)[0]:
+                    try:
+                        os.read(fd, 65536)
+                    except OSError:
+                        pass
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            raise AssertionError("PTY child did not exit on Ctrl+Q; last output:\n" + out[-1000:].decode(errors="replace"))
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def test_tutorial_isolation_and_symlink_safety(self):
+        iso_home = tempfile.mkdtemp(dir=TMP)
+        cfg_dir = os.path.join(iso_home, ".config", "lawnotes")
+        cache_dir = os.path.join(iso_home, ".cache", "lawnotes")
+        themes_dir = os.path.join(cache_dir, "themes")
+        os.makedirs(cfg_dir)
+        os.makedirs(themes_dir)
+        real_files = {
+            os.path.join(cfg_dir, "settings.json"): '{"theme":"Real"}\n',
+            os.path.join(cfg_dir, "revision.json"): '{"real":1}\n',
+            os.path.join(cfg_dir, "positions.json"): '{"x":[1,1]}\n',
+            os.path.join(cfg_dir, "running"): '{"pid":999999}\n',
+            os.path.join(cfg_dir, "request"): '{"note":"Real"}\n',
+            os.path.join(themes_dir, "custom.json"): '{"name":"Custom"}\n',
+        }
+        for path, body in real_files.items():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LAWNOTES_")}
+        env.update(HOME=iso_home, TERM="xterm-256color", LAWNOTES_NO_UPDATE="1", LAWNOTES_SPELL="0")
+        rc = self._run_pty_and_quit([sys.executable, os.path.join(ROOT, "lawnotes.py"), "--tutorial"], env)
+        self.assertEqual(rc, 0)
+
+        for path, body in real_files.items():
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), body, path)
+
+        # History(isolated=True) and write_running/clear_running under TUTORIAL_MODE must be no-ops.
+        hist_dir = tempfile.mkdtemp(dir=TMP)
+        bundle_dir = tempfile.mkdtemp(dir=TMP)
+        with mock.patch.object(lawnotes, "HISTORY_DIR", hist_dir), \
+             mock.patch.object(lawnotes, "HISTORY_BUNDLES", bundle_dir), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", True), \
+             mock.patch.object(lawnotes, "RUNNING_FILE", os.path.join(cfg_dir, "running")):
+            h = lawnotes.History(isolated=True)
+            h.export_bundle()
+            h.import_bundles()
+            self.assertEqual(os.listdir(bundle_dir), [])
+            lawnotes.write_running()
+            lawnotes.clear_running()
+            self.assertTrue(os.path.exists(os.path.join(cfg_dir, "running")))
+
+        # Symlink attack inside tutorial_dir must never overwrite target outside tutorial folder.
+        tut_dir = tempfile.mkdtemp(dir=TMP)
+        outside = os.path.join(TMP, "tutorial-canary.txt")
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("KEEP")
+        first_rel = next(iter(lawnotes.TUTORIAL_NOTES))
+        link_path = os.path.join(tut_dir, first_rel)
+        os.makedirs(os.path.dirname(link_path), exist_ok=True)
+        os.symlink(outside, link_path)
+        with mock.patch.object(lawnotes, "tutorial_dir", lambda: tut_dir):
+            try:
+                lawnotes.seed_tutorial(reset=True)
+            except (OSError, ValueError):
+                pass
+        with open(outside, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "KEEP")
+
+    def test_installed_launcher_tutorial_reset_and_attack_sheet(self):
+        home = tempfile.mkdtemp(dir=TMP)
+        notes_dir = os.path.join(home, "Notes")
+        export_dir = os.path.join(home, "Exports")
+        tort_dir = os.path.join(notes_dir, "Tort")
+        os.makedirs(tort_dir)
+        os.makedirs(export_dir)
+        with open(os.path.join(tort_dir, "Negligence.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Negligence\nRatio: Donoghue v Stevenson [1932] AC 562.\n==duty of care==\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LAWNOTES_")}
+        env.update(HOME=home, LAWNOTES_DIR=notes_dir, LAWNOTES_EXPORT_DIR=export_dir,
+                   LAWNOTES_NO_UPDATE="1", LAWNOTES_SPELL="0")
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "lawnotes"), "--attack-sheet", "Tort"],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        exported_files = os.listdir(export_dir)
+        self.assertTrue(any("Attack Sheet" in fn for fn in exported_files), exported_files)
+
+        # Verify `lawnotes --tutorial --reset` re-seeds modified tutorial content in isolated HOME.
+        env_tut = {**env, "TERM": "xterm-256color"}
+        self.assertEqual(self._run_pty_and_quit([sys.executable, os.path.join(ROOT, "lawnotes"), "--tutorial", "--reset"], env_tut), 0)
+
+        tut_note = os.path.join(home, "Library", "Application Support", "lawnotes", "tutorial", next(iter(lawnotes.TUTORIAL_NOTES)))
+        with open(tut_note, "w", encoding="utf-8") as fh:
+            fh.write("TAMPERED")
+        self.assertEqual(self._run_pty_and_quit([sys.executable, os.path.join(ROOT, "lawnotes"), "--tutorial", "--reset"], env_tut), 0)
+        with open(tut_note, encoding="utf-8") as fh:
+            self.assertNotEqual(fh.read(), "TAMPERED")
+
+    def test_footnote_checked_edge_cases_and_insert_fence_ignoring(self):
+        lines = [
+            "Intro[^4] and escaped \\[^4] and cross (n 2).",
+            "~~~markdown",
+            "Code[^99]",
+            "[^99]: code def",
+            "~~~",
+            "",
+            "    indented[^88]",
+            "Next[^2].",
+            "",
+            "[^4]: First real body",
+            "",
+            "    continued after blank line",
+            "[^2]: Second body",
+        ]
+        out, mapping, err = lawnotes.renumber_footnotes_checked(lines)
+        self.assertIsNone(err)
+        self.assertEqual(mapping, {4: 1, 2: 2})
+        self.assertEqual(out[0], "Intro[^1] and escaped \\[^4] and cross (n 2).")
+        self.assertEqual(out[2], "Code[^99]")
+        self.assertEqual(out[3], "[^99]: code def")
+        self.assertEqual(out[6], "    indented[^88]")
+        self.assertEqual(out[7], "Next[^2].")
+        self.assertIn("[^1]: First real body", out)
+        self.assertIn("    continued after blank line", out)
+
+        # Duplicate definitions rejected cleanly
+        dup = ["A[^1]", "[^1]: one", "[^1]: dup"]
+        out_d, map_d, err_d = lawnotes.renumber_footnotes_checked(dup)
+        self.assertIsNotNone(err_d)
+        self.assertEqual(map_d, {})
+        self.assertEqual(out_d, dup)
+
+        # Unresolved ref / (n X) rejected
+        _, _, err_u = lawnotes.renumber_footnotes_checked(["Text (n 9)", "A[^2]", "[^2]: ok"])
+        self.assertIsNotNone(err_u)
+
+        # Ibid antecedent shift rejected
+        ibid_lines = [
+            "Second added[^5] and first[^2].",
+            "",
+            "[^2]: Case One",
+            "[^5]: ibid",
+        ]
+        _, _, err_ib = lawnotes.renumber_footnotes_checked(ibid_lines)
+        self.assertIsNotNone(err_ib)
+
+        # insert_footnote ignores fenced code [^99]
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        note = os.path.join(notes_dir, "Fn.md")
+        with open(note, "w", encoding="utf-8") as fh:
+            fh.write("```md\n[^99]\n```\nReal text\n")
+        app = self._make_app(notes_dir)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
+            app.open(note)
+            app.buf.cy, app.buf.cx = 3, len("Real text")
+            app.insert_footnote()
+        self.assertIn("Real text[^1]", app.buf.lines)
+        self.assertIn("[^1]: ", app.buf.lines)
+
+    def test_session_spool_validation_modal_discard_payload_cap_autosave_and_max_tabs(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        files = []
+        for i in range(14):
+            p = os.path.join(notes_dir, f"Note{i:02d}.md")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(f"# Note {i}\n" + ("word " * 500) + "\n")
+            files.append(p)
+        spool = tempfile.mkdtemp(dir=TMP)
+        app = self._make_app(notes_dir)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
+            app.open(files[0])
+            app.pin_tab(0)
+            # Burst of ordered spool files including malformed UTF-8, bad JSON, bool tab, bad goto, path escape
+            with open(os.path.join(spool, "0001.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "new_tab", "path": files[1]}) + "\n")
+            with open(os.path.join(spool, "0002.json"), "wb") as fh:
+                fh.write(b"\xff\xfe{not-json\n")
+            with open(os.path.join(spool, "0003.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "tab", "tab": True}) + "\n")
+                fh.write(json.dumps({"cmd": "goto", "path": "../escape.md"}) + "\n")
+                fh.write(json.dumps({"cmd": "goto", "path": files[1], "line": "nan"}) + "\n")
+                fh.write(json.dumps({"cmd": "new_tab", "path": files[2]}) + "\n")
+            self.assertIsNone(lawnotes.session_note_path(os.path.join(notes_dir, "..", "outside.md")))
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool):
+                self.assertTrue(app._consume_session_file())
+            self.assertEqual(os.listdir(spool), [])
+            self.assertEqual([(app.buf if t.pane is app.pane else t.pane.buf).path for t in app.tabs], files[:3])
+
+            # Modal discard=True drains spool without changing tabs
+            with open(os.path.join(spool, "0004.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "new_tab", "path": files[3]}) + "\n")
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool):
+                self.assertTrue(app._consume_session_file(discard=True))
+            self.assertEqual(os.listdir(spool), [])
+            self.assertEqual(len(app.tabs), 3)
+
+            # Inactive-tab autosave
+            tab0_buf = app.buf if app.tabs[0].pane is app.pane else app.tabs[0].pane.buf
+            tab0_buf.lines = ["# Note 0", "inactive unsaved edit"]
+            tab0_buf.dirty = True
+            tab0_buf.last_edit = time.time() - 60
+            for pane, _ in app.buffers():
+                with app.viewing(pane):
+                    app.autosave()
+            with open(files[0], encoding="utf-8") as fh:
+                self.assertIn("inactive unsaved edit", fh.read())
+
+            # MAX_TABS = 12 eviction retains pinned tab 0 and active tab
+            for p in files[3:]:
+                app.new_tab(p)
+            self.assertEqual(len(app.tabs), lawnotes.App.MAX_TABS)
+            open_paths = [(app.buf if t.pane is app.pane else t.pane.buf).path for t in app.tabs]
+            self.assertIn(files[0], open_paths)
+            self.assertIn(files[-1], open_paths)
+
+            # report_tabs caps payload <= 56 KiB UTF-8
+            for idx, t in enumerate(app.tabs):
+                tb = app.buf if t.pane is app.pane else t.pane.buf
+                tb.lines = [f"# Big {idx} " + ("X" * 10000), "line2 " + ("Y" * 10000)]
+            emitted = io.StringIO()
+            with mock.patch.object(sys, "stdout", emitted):
+                app.report_tabs(note=False)
+            raw = emitted.getvalue()
+            self.assertIn("\x1b]7770;", raw)
+            payload = raw.split("\x1b]7770;", 1)[1].split("\x07", 1)[0]
+            self.assertLessEqual(len(payload.encode("utf-8")), 56 * 1024)
+            self.assertIn("tabs", json.loads(payload))
+
+    def test_nested_attack_sheet_multitab_dirty_all_notes_and_cli_dotfile_skip(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        export_dir = tempfile.mkdtemp(dir=TMP)
+        nested = os.path.join(notes_dir, "Term1", "Tort")
+        hidden_dir = os.path.join(notes_dir, ".git")
+        os.makedirs(nested)
+        os.makedirs(hidden_dir)
+        duty = os.path.join(nested, "Duty.md")
+        other = os.path.join(notes_dir, "Contract.md")
+        hidden_note = os.path.join(notes_dir, ".secret.md")
+        hidden_sub = os.path.join(hidden_dir, "Internal.md")
+        with open(duty, "w", encoding="utf-8") as fh:
+            fh.write("# Duty\n==duty of care==\n")
+        with open(other, "w", encoding="utf-8") as fh:
+            fh.write("# Contract\non disk text\n")
+        with open(hidden_note, "w", encoding="utf-8") as fh:
+            fh.write("# Secret\n==SHOULD_NOT_APPEAR==\n")
+        with open(hidden_sub, "w", encoding="utf-8") as fh:
+            fh.write("# GitInternal\n==HIDDEN_DIR_MARKER==\n")
+
+        app = self._make_app(notes_dir)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "EXPORT_DIR", export_dir):
+            app.open(duty)
+            app.new_tab(other)
+            app.tabs[0].pane.buf.lines = ["# Duty", "==unsaved duty buffer=="]
+            app.tabs[0].pane.buf.dirty = True
+            # Active tab is `other`, so tab 0 (`duty`) is inactive and dirty.
+            by_rel = {rel: lines for _, rel, lines in app.all_notes()}
+            self.assertIn("==unsaved duty buffer==", "\n".join(by_rel[os.path.join("Term1", "Tort", "Duty.md")]))
+            app.switch_tab(0)
+            out = app.export_attack_sheet()
+            self.assertIsNotNone(out)
+            self.assertEqual(os.path.dirname(out), export_dir)
+            self.assertIn("==unsaved duty buffer==", open(out, encoding="utf-8").read())
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LAWNOTES_")}
+        env.update(LAWNOTES_DIR=notes_dir, LAWNOTES_EXPORT_DIR=export_dir, LAWNOTES_NO_UPDATE="1", LAWNOTES_SPELL="0")
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "lawnotes.py"), "--attack-sheet"],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        combined = "\n".join(
+            open(os.path.join(export_dir, fn), encoding="utf-8").read()
+            for fn in os.listdir(export_dir)
+            if fn.endswith(".md")
+        )
+        self.assertNotIn("SHOULD_NOT_APPEAR", combined)
+        self.assertNotIn("HIDDEN_DIR_MARKER", combined)
+
+    def test_startup_sigusr1_backstop_does_not_kill_process(self):
+        code = (
+            "import os, signal, sys; "
+            f"sys.path.insert(0, {ROOT!r}); "
+            "import lawnotes; "
+            "os.kill(os.getpid(), signal.SIGUSR1); "
+            "print('ALIVE')"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ALIVE", r.stdout)
 
 
 if __name__ == "__main__":

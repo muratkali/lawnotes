@@ -117,6 +117,8 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
             if let s = host.running { host.requestNote(path: s.folder + "/" + rest) }
         case "tab": if let s = host.running { host.selectTab(s.folder + "/" + rest) }
         case "closetab": if let s = host.running { host.closeTab(s.folder + "/" + rest) }
+        case "pintab": if let s = host.running { host.pinTab(s.folder + "/" + rest) }
+        case "closeothers": if let s = host.running { host.closeOtherTabs(keeping: s.folder + "/" + rest) }
         case "nexttab": host.showTab(1)
         case "quit": host.hangUp()
         default: break
@@ -126,7 +128,9 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
     print(dump(terminal, attrs: false))
     print("space \(host.running?.name ?? "-")")
     print("note \(host.openNote ?? "-")")
-    let strip = host.tabs.items.map { ["path": $0.path, "title": $0.title, "active": $0.active] as [String: Any] }
+    let strip = host.tabs.items.map {
+        ["path": $0.path, "title": $0.title, "active": $0.active, "pinned": $0.pinned, "dirty": $0.dirty] as [String: Any]
+    }
     print("tabs " + ((try? JSONSerialization.data(withJSONObject: strip, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "[]"))
     print("state \(host.state)")
     if let blocked { print("blocked: \(blocked)") }

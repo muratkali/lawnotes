@@ -165,7 +165,8 @@ private final class PalettePanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "p" {
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if (mods == [.command, .shift] && key == "p") || (mods == [.command] && key == "k") {
             onToggle()
             return true
         }
@@ -276,15 +277,17 @@ final class CommandPaletteController: NSObject, NSTableViewDataSource, NSTableVi
         let y = window.frame.maxY - height - 72
         panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
 
-        if resignObserver == nil {
-            resignObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didResignKeyNotification,
-                object: panel,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.close()
-                }
+        if let obs = resignObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignObserver = nil
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.close(restoreFocus: false)
             }
         }
 
@@ -293,16 +296,22 @@ final class CommandPaletteController: NSObject, NSTableViewDataSource, NSTableVi
         panel.makeFirstResponder(searchField)
     }
 
-    func close() {
+    func close(restoreFocus: Bool = true) {
+        if let obs = resignObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignObserver = nil
+        }
         guard let panel, panel.isVisible else { return }
         if let parent = panel.parent {
             parent.removeChildWindow(panel)
         }
         panel.orderOut(nil)
-        if let focus = returnFocusView, let win = parentWindow {
+        if restoreFocus, let focus = returnFocusView, let win = parentWindow {
             win.makeKeyAndOrderFront(nil)
             win.makeFirstResponder(focus)
         }
+        returnFocusView = nil
+        parentWindow = nil
     }
 
     private func ensurePanel() -> PalettePanel {
