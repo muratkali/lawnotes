@@ -1203,7 +1203,19 @@ class TabModelTests(unittest.TestCase):
         self.assertTrue(by_path["/n/B.md"]["pinned"])
         self.assertEqual(by_path["/n/A.md"]["id"], "new-1")
 
+    def test_prune_keeps_live_unsaved_drafts_and_drops_missing_dormant(self):
+        rep_live = json.dumps({"active": "t1", "tabs": [
+            {"id": "t1", "path": "/n/UnsavedDraft.md", "title": "UnsavedDraft", "dirty": True, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        s = self.ask("open /n/MissingDormant.md", f"report {rep_live}", "exists /n/MissingDormant.md 0", "exists /n/UnsavedDraft.md 0")
+        self.assertEqual([t["path"] for t in s["tabs"]], ["/n/UnsavedDraft.md"])
+        self.assertEqual(s["tabs"][0]["id"], "t1")
+
         # Duplicate-id / partial close safeguard: Dormant(B) before Live(t1, A) must close only B or preserve A once
+        rep_base = json.dumps({"active": "t1", "tabs": [
+            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "a"},
+            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
+        ]})
         rep_live_a = json.dumps({"active": "t1", "tabs": [
             {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
         ]})
@@ -1518,6 +1530,16 @@ class TabsHostTests(SpacesCase):
         _screen, info, r = self.run_host("wait 1200\ntutorial\nwait 1500\nselect Interactive Tutorial\nwait 1500\n")
         self.assertEqual(info["space"], "Interactive Tutorial", r.stderr.decode())
         self.assertEqual(info["note"], "UserTut2.md", r.stderr.decode())
+
+    def test_closing_last_live_tab_from_fullscreen_picker_opens_dormant(self):
+        # Populate dormant [Tort/Duty.md, Tort/Other.md] with Contract active on relaunch
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\n")
+        # Open full-screen note picker (^O) while only Tort/Other.md is live and Tort/Duty.md is dormant, then close Tort/Other.md
+        _screen, info, r = self.run_host(
+            "wait 1500\nsend \\x0f\nwait 800\nclosetab Tort/Other.md\nwait 1500\n"
+        )
+        self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Duty"], info["tabs"])
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

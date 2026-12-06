@@ -388,10 +388,10 @@ struct TabBook: Sendable {
         return l.tabs[((i + step) % l.tabs.count + l.tabs.count) % l.tabs.count].path
     }
 
-    /// Drop the tabs whose notes are gone (seen at the sidebar's rescan). The active one going leaves none active.
+    /// Drop dormant tabs whose notes are gone (seen at the sidebar's rescan); keep live editor drafts until closed.
     mutating func prune(space: String, exists: (String) -> Bool) {
         guard var l = lists[space] else { return }
-        let gone = l.tabs.filter { !exists($0.path) }.map(\.key)
+        let gone = l.tabs.filter { $0.id.isEmpty && !exists($0.path) }.map(\.key)
         if gone.isEmpty { return }
         l.tabs.removeAll { gone.contains($0.key) }
         for k in gone { l.stamps[k] = nil }

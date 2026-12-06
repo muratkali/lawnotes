@@ -429,19 +429,12 @@ final class EditorHost {
         guard let entry = matchedTab(idOrPath) else { return }
         pendingReorder = nil
         if state == .running && !entry.id.isEmpty {
-            let liveCount = tabs.list.tabs.filter { !$0.id.isEmpty }.count
-            if liveCount > 1 {
-                sendSessionCommand(["cmd": "close_tab", "id": entry.id])
-            } else if let nextDormant = tabs.list.tabs.first(where: { $0.id.isEmpty && $0.key != entry.key }) {
-                sendSessionCommand([
-                    "cmd": "close_tab",
-                    "id": entry.id,
-                    "fallback_path": nextDormant.path,
-                    "fallback_pinned": nextDormant.pinned,
-                ])
-            } else {
-                sendSessionCommand(["cmd": "close_tab", "id": entry.id])
+            var payload: [String: Any] = ["cmd": "close_tab", "id": entry.id]
+            if let nextDormant = tabs.list.tabs.first(where: { $0.id.isEmpty && $0.key != entry.key }) {
+                payload["fallback_path"] = nextDormant.path
+                payload["fallback_pinned"] = nextDormant.pinned
             }
+            sendSessionCommand(payload)
             return
         }
         let next = tabs.close(idOrPath)

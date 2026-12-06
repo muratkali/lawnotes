@@ -140,13 +140,6 @@ final class PTYSession {
         }
     }
 
-    func signalAfterWrites(_ sig: Int32, when predicate: @escaping @Sendable () -> Bool) {
-        let proc = guardProc
-        writes.async {
-            if predicate() { proc.sendSignal(sig) }
-        }
-    }
-
     func resize(cols: Int, rows: Int) {
         var size = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
         _ = ioctl(master, UInt(TIOCSWINSZ), &size)   // the kernel sends the editor SIGWINCH

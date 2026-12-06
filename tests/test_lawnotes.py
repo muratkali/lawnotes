@@ -6313,8 +6313,12 @@ class ReviewRegressionTests(unittest.TestCase):
                  mock.patch.object(app_sp, "_run_session_cmd", side_effect=record_cmd), \
                  mock.patch("os.scandir", side_effect=sorted_scandir):
                 app_sp._scan_cursor = 0
-                app_sp._consume_session_file()
+                app_sp._consume_session_file()  # Phase 1 sweep pass 1 (1/2 scanned -> _scan_cursor=1, no delete)
+                self.assertEqual(app_sp._scan_cursor, 1)
+                self.assertEqual(log_seq, [])
+                app_sp._consume_session_file()  # Phase 1 reaches EOF (_scan_cursor=0) & Phase 2 drains first 2 cmds
                 self.assertEqual(app_sp._scan_cursor, 0)
+                self.assertEqual(log_seq, ["Alpha.md", "Beta.md"])
                 for _ in range(4):
                     if not os.listdir(spool):
                         break
@@ -6355,6 +6359,307 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(os.stat(mode_file).st_mode & 0o777, 0o600)
             lawnotes._atomic_write_text(mode_file, '{"k":1}\n', mode=None, fsync=False)
             self.assertEqual(os.stat(mode_file).st_mode & 0o777, 0o600)
+
+    def test_round5_exports_history_spool_footnotes_progress_picker_duplicate_and_badges(self):
+        # 1. Tutorial exports are isolated from real ~/Downloads & CACHE_DIR/exports.json, and reject symlinks
+        fake_home = tempfile.mkdtemp(dir=TMP)
+        real_dl = os.path.join(fake_home, "Downloads")
+        real_cache = os.path.join(fake_home, ".cache", "lawnotes")
+        os.makedirs(real_dl, exist_ok=True)
+        os.makedirs(real_cache, exist_ok=True)
+        real_matrix = os.path.join(real_dl, "Case and Statute Matrix.md")
+        with open(real_matrix, "w", encoding="utf-8") as fh:
+            fh.write("# Real Study Matrix\n")
+        saved_dl = lawnotes.write_export
+        with mock.patch.dict(os.environ, {"HOME": fake_home}), \
+             mock.patch.object(lawnotes, "NOTES_DIR", os.path.join(fake_home, "Law Notes")), \
+             mock.patch.object(lawnotes, "HISTORY_DIR", os.path.join(fake_home, "history.git")), \
+             mock.patch.object(lawnotes, "EXPORT_DIR", real_dl), \
+             mock.patch.object(lawnotes, "CACHE_DIR", real_cache), \
+             mock.patch.object(lawnotes, "ABBREV_FILE", os.path.join(fake_home, "Law Notes", ".abbreviations.txt")), \
+             mock.patch.object(lawnotes, "THEMES_DIR", os.path.join(fake_home, ".themes")), \
+             mock.patch.object(lawnotes, "SETTINGS_FILE", os.path.join(fake_home, ".settings.json")), \
+             mock.patch.object(lawnotes, "REVISION_FILE", os.path.join(fake_home, ".revision.json")), \
+             mock.patch.object(lawnotes, "POSITIONS_FILE", os.path.join(fake_home, ".positions.json")), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            # Pretend user previously exported Case and Statute Matrix
+            os.makedirs(os.path.join(fake_home, "Law Notes"), exist_ok=True)
+            def write_fake_export(p):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("# Real Export\n")
+            out_real, _ = saved_dl("Case and Statute Matrix", "md", write_fake_export)
+            self.assertTrue(os.path.realpath(out_real).startswith(os.path.realpath(real_dl)))
+            with open(lawnotes.export_records_file(), encoding="utf-8") as fh:
+                real_rec_before = fh.read()
+            with open(out_real, encoding="utf-8") as fh:
+                real_target_before = fh.read()
+            try:
+                lawnotes.activate_tutorial_env(reset=True)
+                self.assertEqual(os.path.realpath(lawnotes.EXPORT_DIR), os.path.realpath(lawnotes.tutorial_exports_dir()))
+                self.assertTrue(lawnotes.export_records_file().startswith(lawnotes.EXPORT_DIR))
+                app_tut = self._make_app(lawnotes.NOTES_DIR)
+                app_tut.open(os.path.join(lawnotes.NOTES_DIR, "Start Here \u2014 Tutorial.md"))
+                tut_out = app_tut.export_authority_matrix()
+                self.assertIsNotNone(tut_out)
+                self.assertTrue(os.path.realpath(tut_out).startswith(os.path.realpath(lawnotes.tutorial_exports_dir())))
+                with open(out_real, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), real_target_before)
+                with open(os.path.join(real_cache, "exports.json"), encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), real_rec_before)
+            finally:
+                lawnotes.TUTORIAL_MODE = False
+
+            # Symlinked tutorial-exports is rejected
+            bad_home = tempfile.mkdtemp(dir=TMP)
+            bad_app_sup = os.path.join(bad_home, "Library", "Application Support", "lawnotes")
+            os.makedirs(bad_app_sup, exist_ok=True)
+            os.symlink(real_dl, os.path.join(bad_app_sup, "tutorial-exports"))
+            with mock.patch.dict(os.environ, {"HOME": bad_home}):
+                with self.assertRaises(ValueError):
+                    lawnotes._validate_tutorial_roots(check_history=True)
+
+        # 2. Case-inclusive HISTORY_EXCLUDE + replace_everywhere tracking verification
+        if lawnotes.shutil.which("git"):
+            repo_notes = tempfile.mkdtemp(dir=TMP)
+            repo_hist = os.path.join(tempfile.mkdtemp(dir=TMP), "hist.git")
+            up_md = os.path.join(repo_notes, "Duty.MD")
+            up_txt = os.path.join(repo_notes, "Statute.TXT")
+            with open(up_md, "w", encoding="utf-8") as fh:
+                fh.write("# Duty\nOldTerm\n")
+            with open(up_txt, "w", encoding="utf-8") as fh:
+                fh.write("# Statute\nOldTerm\n")
+            with mock.patch.object(lawnotes, "NOTES_DIR", repo_notes), \
+                 mock.patch.object(lawnotes, "HISTORY_DIR", repo_hist), \
+                 mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+                hist = lawnotes.History(isolated=False)
+                self.assertTrue(hist.snapshot(wait=True))
+                hist.git("config", "core.ignorecase", "false")
+                self.assertEqual(hist.git("check-ignore", "Duty.MD", "Statute.TXT").returncode, 1)
+                self.assertIn("Duty.MD", hist._last_snapshot_tracked)
+                self.assertIn("Statute.TXT", hist._last_snapshot_tracked)
+                # Verify replace_everywhere edits tracked .MD/.TXT and refuses if an unopened note is missing from tracked set
+                active_p = os.path.join(repo_notes, "Active.md")
+                with open(active_p, "w", encoding="utf-8") as fh:
+                    fh.write("# Active\n")
+                app_h = self._make_app(repo_notes)
+                app_h.open(active_p)
+                app_h.history = hist
+                targets = app_h.notes_containing("OldTerm")
+                self.assertTrue(targets)
+                app_h.replace_everywhere("OldTerm", "NewTerm", targets)
+                with open(up_md, encoding="utf-8") as fh:
+                    self.assertIn("NewTerm", fh.read())
+                with open(up_txt, encoding="utf-8") as fh:
+                    self.assertIn("NewTerm", fh.read())
+                # If snapshot lies / excludes a target, replace_everywhere refuses to mutate unopened note
+                untracked_md = os.path.join(repo_notes, "Ghost.MD")
+                with open(untracked_md, "w", encoding="utf-8") as fh:
+                    fh.write("# Ghost\nKeepMe\n")
+                def fake_snap(wait=False):
+                    hist._last_snapshot_tracked = {"Duty.MD"}
+                    return True
+                with mock.patch.object(app_h.history, "snapshot", side_effect=fake_snap), \
+                     mock.patch.object(app_h, "pick", return_value=None):
+                    app_h.replace_everywhere("KeepMe", "ShouldNotWrite", [(untracked_md, "Ghost.MD", None, [])])
+                with open(untracked_md, encoding="utf-8") as fh:
+                    self.assertIn("KeepMe", fh.read())
+
+        # 3. 2-phase spool FIFO with 3+ packets under window=1 (sorted & unsorted enumeration)
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        n1 = os.path.join(notes_dir, "A.md")
+        n2 = os.path.join(notes_dir, "B.md")
+        n3 = os.path.join(notes_dir, "C.md")
+        for p, t in ((n1, "# A\n"), (n2, "# B\n"), (n3, "# C\n")):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(t)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "ABBREV_FILE", os.path.join(notes_dir, ".abbreviations.txt")), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_sp = self._make_app(notes_dir)
+            app_sp.open(n1)
+            for reverse_order in (False, True):
+                spool = tempfile.mkdtemp(dir=TMP)
+                for idx, target_p in ((1, n1), (2, n2), (3, n3)):
+                    with open(os.path.join(spool, f"000{idx}-p.json"), "w", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"cmd": "open", "path": target_p}) + "\n")
+                seen_seq = []
+                orig_scandir = os.scandir
+                @contextlib.contextmanager
+                def custom_scandir(path):
+                    with orig_scandir(path) as it:
+                        items = sorted(list(it), key=lambda e: e.name, reverse=reverse_order)
+                        yield iter(items)
+                with mock.patch.object(lawnotes, "SESSION_FILE", spool), \
+                     mock.patch.object(app_sp, "SESSION_MAX_SCAN_ENTRIES", 1), \
+                     mock.patch.object(app_sp, "_run_session_cmd", side_effect=lambda c: seen_seq.append(os.path.basename(c["path"]))), \
+                     mock.patch("os.scandir", side_effect=custom_scandir):
+                    for _ in range(10):
+                        if not os.listdir(spool):
+                            break
+                        app_sp._consume_session_file()
+                self.assertEqual(seen_seq, ["A.md", "B.md", "C.md"], f"reverse={reverse_order}")
+
+        # 4. Footnote fixes: comment backtick before code, // inside code, `x`[^7]: preservation, singular ranges, chains, list fence dedent
+        comment_bt = [
+            "// backtick ` in comment",
+            "Live[^2] and `code`.",
+            "",
+            "[^2]: First.",
+        ]
+        out_cb, map_cb, err_cb = lawnotes.renumber_footnotes_checked(comment_bt)
+        self.assertIsNone(err_cb, err_cb)
+        self.assertEqual(map_cb, {2: 1})
+        self.assertEqual(out_cb[1], "Live[^1] and `code`.")
+
+        code_slashes = [
+            "`foo // bar`[^2] keeps live ref[^1].",
+            "[^1]: one",
+            "[^2]: two",
+        ]
+        out_cs, map_cs, err_cs = lawnotes.renumber_footnotes_checked(code_slashes)
+        self.assertIsNone(err_cs, err_cs)
+        self.assertEqual(map_cs, {2: 1, 1: 2})
+        self.assertEqual(out_cs[0], "`foo // bar`[^1] keeps live ref[^2].")
+
+        lit_code_def = [
+            "Body[^7].",
+            "`x`[^7]: literal text",
+            "[^7]: real def",
+        ]
+        out_lc, map_lc, err_lc = lawnotes.renumber_footnotes_checked(lit_code_def)
+        self.assertIsNone(err_lc, err_lc)
+        self.assertEqual(map_lc, {7: 1})
+        self.assertEqual(out_lc[1], "`x`[^7]: literal text")
+        self.assertEqual(out_lc[2], "[^1]: real def")
+
+        # Singular ranges with undefined endpoint MUST block (not half-rewrite)
+        for amb_lines in (
+            ["Text[^2] first[^1]. Wait, see fn 1-9.", "[^1]: one", "[^2]: two"],
+            ["Text[^2] first[^1]. Wait, see note 1 to 9.", "[^1]: one", "[^2]: two"],
+            ["Text[^2] first[^1]. Wait, (n 1-9).", "[^1]: one", "[^2]: two"],
+            ["Text[^2] first[^1]. Wait, See footnotes 3, 4 and 2.", "[^1]: one", "[^2]: two"],
+            ["Notes 2, 1 explain the distinction.[^2][^1]", "[^1]: one", "[^2]: two"],
+        ):
+            _, _, err_amb = lawnotes.renumber_footnotes_checked(amb_lines)
+            self.assertIsNotNone(err_amb, amb_lines[0])
+
+        # Safe false positives must NOT block
+        for ok_lines in (
+            ["Lecture notes 1 and 2024 apply.[^2][^1]", "[^1]: one", "[^2]: two"],
+            ["The notes 2 to 10 cover this.[^2][^1]", "[^1]: one", "[^2]: two"],
+        ):
+            out_ok, map_ok, err_ok = lawnotes.renumber_footnotes_checked(ok_lines)
+            self.assertIsNone(err_ok, ok_lines[0])
+            self.assertEqual(map_ok, {2: 1, 1: 2})
+
+        # Unclosed list fence dedent resumes renumbering, IRAC, Attack Sheet, OSCOLA, and insert_footnote
+        unclosed_list_fn = [
+            "- ```",
+            "  [^7] inside unclosed list fence",
+            "Outside[^7] after dedent.",
+            "",
+            "[^7]: Live def.",
+        ]
+        out_ul, map_ul, err_ul = lawnotes.renumber_footnotes_checked(unclosed_list_fn)
+        self.assertIsNone(err_ul, err_ul)
+        self.assertEqual(out_ul[1], "  [^7] inside unclosed list fence")
+        self.assertEqual(out_ul[2], "Outside[^1] after dedent.")
+        self.assertEqual(out_ul[4], "[^1]: Live def.")
+
+        unclosed_list_irac = ["### Issue", "- ```", "### Rule", "- **Rule:** Dedented rule"]
+        self.assertIn("Missing Application section", [m[3] for m in lawnotes.irac_issues(unclosed_list_irac)])
+        unclosed_attack = lawnotes.condense_attack_sheet([
+            ("Dedent.md", ["- ```", "  ==IgnoredHighlight==", "- **Rule:** RealDedentedRule"])
+        ])
+        self.assertNotIn("IgnoredHighlight", unclosed_attack)
+        self.assertIn("RealDedentedRule", unclosed_attack)
+
+        multiline_oscola = [
+            "Body[^1] and `multi",
+            "[^99]` ends.",
+            "[^1]: Authority.",
+        ]
+        self.assertEqual(lawnotes.oscola_issues(multiline_oscola), [])
+        app_fn = self._make_app(notes_dir)
+        app_fn.open(n1)
+        app_fn.buf.lines = list(multiline_oscola)
+        app_fn.buf.cy, app_fn.buf.cx = 0, len("Body[^1]")
+        app_fn.insert_footnote()
+        self.assertEqual(app_fn.buf.lines[-1], "[^2]: ")
+
+        # 5. read_progress past 2 MiB
+        rev_dir = tempfile.mkdtemp(dir=TMP)
+        rev_file = os.path.join(rev_dir, ".revision.json")
+        big_cards = {f"Case {idx} [2020] AC {idx}": {"due": 1000.0 + idx, "reps": 1} for idx in range(60000)}
+        with mock.patch.object(lawnotes, "NOTES_DIR", rev_dir), \
+             mock.patch.object(lawnotes, "REVISION_FILE", rev_file), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            lawnotes.save_progress(big_cards)
+            self.assertGreater(os.path.getsize(rev_file), 2 * 1024 * 1024)
+            loaded_cards = lawnotes.read_progress(rev_file, strict=True)
+            self.assertIsNotNone(loaded_cards)
+            self.assertEqual(len(loaded_cards), 60000)
+
+        # 6. Modal inbox tutorial_event exemption & picker close_tab-with-fallback unwind
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "ABBREV_FILE", os.path.join(notes_dir, ".abbreviations.txt")), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_mod = self._make_app(notes_dir)
+            app_mod.open(n1)
+            app_mod.tutorial = lawnotes.TutorialTracker()
+            spool_m = tempfile.mkdtemp(dir=TMP)
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool_m):
+                with open(os.path.join(spool_m, "0001-tut.json"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"cmd": "tutorial_event", "event": "palette"}) + "\n")
+                nav = app_mod._drain_modal_inbox(allow_nav=False)
+                self.assertEqual(nav, [])
+                self.assertEqual(app_mod.tutorial.completed, {"palette"})
+                self.assertIsNone(app_mod._modal_msg)
+
+                t1_id = app_mod.tabs[0].id
+                with open(os.path.join(spool_m, "0002-close.json"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"cmd": "close_tab", "id": t1_id, "fallback_path": n2, "fallback_pinned": True}) + "\n")
+                with mock.patch.object(app_mod, "draw"), \
+                     mock.patch.object(app_mod, "get_key", return_value=None):
+                    opened = app_mod.open_picker(pane=None)
+                self.assertTrue(opened)
+                self.assertEqual(os.path.realpath(app_mod.buf.path), os.path.realpath(n2))
+                self.assertTrue(app_mod.tabs[app_mod.tab_index].pinned)
+
+            # 7. duplicate_tab on .abbreviations.txt duplicates representative note (or False when none)
+            abbrev_p = os.path.join(notes_dir, ".abbreviations.txt")
+            with open(abbrev_p, "w", encoding="utf-8") as fh:
+                fh.write("don\tDonoghue v Stevenson [1932] AC 562\n")
+            app_dup = self._make_app(notes_dir)
+            app_dup.open(n1)
+            app_dup.open(abbrev_p)
+            self.assertEqual(len(app_dup.tabs), 1)
+            self.assertTrue(app_dup.duplicate_tab())
+            self.assertEqual(len(app_dup.tabs), 2)
+            self.assertEqual(os.path.realpath(app_dup.buf.path), os.path.realpath(n1))
+            app_dup_only = self._make_app(notes_dir)
+            app_dup_only.open(abbrev_p)
+            self.assertFalse(app_dup_only.duplicate_tab())
+
+        # 8. pack_note_name uppercase extension
+        self.assertEqual(lawnotes.pack_note_name("Tort/Duty/Caparo.MD", "Tort"), "Duty/Caparo")
+        self.assertEqual(lawnotes.pack_note_name("Tort/Statute.TXT", "Tort"), "Statute")
+
+        # 9. tab_oscola_count does not return stale badge after reopen with same version
+        oscola_note = os.path.join(notes_dir, "OscolaBadge.md")
+        with open(oscola_note, "w", encoding="utf-8") as fh:
+            fh.write("Donoghue v. Stevenson [1932] AC 562\n")
+        app_osc = self._make_app(notes_dir)
+        app_osc.open(oscola_note)
+        init_ver = app_osc.buf.version
+        self.assertEqual(app_osc.tab_oscola_count(app_osc.buf), 1)
+        with open(oscola_note, "w", encoding="utf-8") as fh:
+            fh.write("Donoghue v Stevenson [1932] AC 562\n")
+        app_osc.new_tab(n2)
+        app_osc.close_tab(0)
+        app_osc.new_tab(oscola_note)
+        self.assertEqual(app_osc.buf.version, init_ver)
+        self.assertEqual(app_osc.tab_oscola_count(app_osc.buf), 0)
 
 
 if __name__ == "__main__":
