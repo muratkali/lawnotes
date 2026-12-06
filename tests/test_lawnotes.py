@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests -v
 Uses only temporary folders; never touches your notes, history or install.
 """
+import contextlib
 import datetime
 import errno
 import glob
@@ -6067,6 +6068,283 @@ class ReviewRegressionTests(unittest.TestCase):
                      mock.patch.object(app, "get_key", return_value=None):
                     app._consume_session_file()
                 self.assertEqual(os.path.realpath(app.buf.path), os.path.realpath(upper))
+
+    def test_round4_history_exclude_and_tutorial_sidecar_fifos(self):
+        fake_home = tempfile.mkdtemp(dir=TMP)
+        outside = tempfile.mkdtemp(dir=TMP)
+        canary = os.path.join(outside, "canary-exclude.txt")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("KEEP OUTSIDE EXCLUDE\n")
+        tdir = os.path.join(fake_home, "Library", "Application Support", "lawnotes", "tutorial")
+        hdir = os.path.join(fake_home, "Library", "Application Support", "lawnotes", "history-tutorial.git")
+        os.makedirs(tdir, exist_ok=True)
+        with open(os.path.join(tdir, "Start.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Start\n")
+        os.makedirs(os.path.join(hdir, "info"), exist_ok=True)
+        excl = os.path.join(hdir, "info", "exclude")
+        os.link(canary, excl)
+        orig_ino = os.stat(canary).st_ino
+
+        with mock.patch.dict(os.environ, {"HOME": fake_home}), \
+             mock.patch.object(lawnotes, "NOTES_DIR", tdir), \
+             mock.patch.object(lawnotes, "HISTORY_DIR", hdir), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", True):
+            hist = lawnotes.History(isolated=True)
+            if hist.ok:
+                self.assertTrue(hist.snapshot(wait=True))
+                with open(canary, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "KEEP OUTSIDE EXCLUDE\n")
+                with open(excl, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), lawnotes.HISTORY_EXCLUDE)
+                self.assertNotEqual(os.stat(excl).st_ino, orig_ino)
+
+                # FIFO at info/exclude fails cleanly without hanging
+                os.remove(excl)
+                os.mkfifo(excl)
+                self.assertFalse(hist.snapshot(wait=True))
+                os.remove(excl)
+
+            # Tutorial sidecar FIFOs at .abbreviations.txt, .settings.json, .positions.json, .revision.json, and note .md
+            fifo_abbrev = os.path.join(tdir, ".abbreviations.txt")
+            fifo_settings = os.path.join(tdir, ".settings.json")
+            fifo_pos = os.path.join(tdir, ".positions.json")
+            fifo_rev = os.path.join(tdir, ".revision.json")
+            fifo_note = os.path.join(tdir, "PipeNote.md")
+            for p in (fifo_abbrev, fifo_settings, fifo_pos, fifo_rev, fifo_note):
+                os.mkfifo(p)
+            with mock.patch.object(lawnotes, "ABBREV_FILE", fifo_abbrev), \
+                 mock.patch.object(lawnotes, "SETTINGS_FILE", fifo_settings), \
+                 mock.patch.object(lawnotes, "POSITIONS_FILE", fifo_pos), \
+                 mock.patch.object(lawnotes, "REVISION_FILE", fifo_rev):
+                self.assertEqual(lawnotes.load_abbreviations(), dict(lawnotes.DEFAULT_ABBREVIATIONS))
+                self.assertEqual(lawnotes.abbreviation_rejects(), [])
+                self.assertEqual(lawnotes.load_settings(), {})
+                self.assertEqual(lawnotes.load_progress(), {})
+                app = self._make_app(tdir)
+                app.tutorial_mode = True
+                app.buf = lawnotes.Buffer(os.path.join(tdir, "Start.md"))
+                app.remember_position()
+                app.recall_position()
+                with self.assertRaises(OSError):
+                    lawnotes.read_note(fifo_note)
+
+    def test_round4_footnotes_multiline_list_fences_and_prose_false_positives(self):
+        # Multiline single & double backtick spans preserve [^7], while live [^7] outside code renumbers
+        multi_bt = [
+            "Lead[^7] and `inline code across",
+            "two lines [^7]` done.",
+            "",
+            "And ``double `tick` across",
+            "lines [^7]`` done.",
+            "",
+            "[^7]: Live seventh",
+        ]
+        out_m, map_m, err_m = lawnotes.renumber_footnotes_checked(multi_bt)
+        self.assertIsNone(err_m, err_m)
+        self.assertEqual(map_m, {7: 1})
+        self.assertEqual(out_m[0], "Lead[^1] and `inline code across")
+        self.assertEqual(out_m[1], "two lines [^7]` done.")
+        self.assertEqual(out_m[4], "lines [^7]`` done.")
+        self.assertEqual(out_m[6], "[^1]: Live seventh")
+
+        # List-marker inline fences (- ~~~, 1. ```, and inside footnote def continuation)
+        list_inline = [
+            "Real[^7]",
+            "- ~~~",
+            "  [^7] in bullet tilde fence",
+            "  ~~~",
+            "1. ```python",
+            "   [^7] in numbered fence",
+            "   ```",
+            "",
+            "[^7]: Seventh",
+            "    - ~~~",
+            "      [^7] inside fn bullet fence",
+            "      ~~~",
+        ]
+        out_l, map_l, err_l = lawnotes.renumber_footnotes_checked(list_inline)
+        self.assertIsNone(err_l, err_l)
+        self.assertEqual(map_l, {7: 1})
+        self.assertEqual(out_l[0], "Real[^1]")
+        self.assertEqual(out_l[2], "  [^7] in bullet tilde fence")
+        self.assertEqual(out_l[5], "   [^7] in numbered fence")
+        self.assertEqual(out_l[8], "[^1]: Seventh")
+        self.assertEqual(out_l[10], "      [^7] inside fn bullet fence")
+
+        # Ordinary prose numbers must NOT trigger ambiguous multi-footnote false positives
+        prose = [
+            "Lecture notes 2023, 2024 on negligence[^2] and (note 2, 3rd ed) and see note 2 and 2010 amendments plus (n 2, 45).",
+            "Second[^1] point.",
+            "",
+            "[^1]: First note.",
+            "[^2]: Second note.",
+        ]
+        out_p, map_p, err_p = lawnotes.renumber_footnotes_checked(prose)
+        self.assertIsNone(err_p, err_p)
+        self.assertEqual(map_p, {2: 1, 1: 2})
+        self.assertIn("see note 1 and 2010 amendments", out_p[0])
+
+    def test_round4_modal_fifo_split_close_abbrev_tabs_spool_case_irac_umask_and_palette(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        a = os.path.join(notes_dir, "Alpha.md")
+        b = os.path.join(notes_dir, "Beta.md")
+        c = os.path.join(notes_dir, "Gamma.md")
+        up_md = os.path.join(notes_dir, "Topic.MD")
+        up_txt = os.path.join(notes_dir, "Cases.TXT")
+        abbrev = os.path.join(notes_dir, ".abbreviations.txt")
+        for p, txt in (
+            (a, "# Alpha\nLine one\n"),
+            (b, "# Beta\nLine two\n"),
+            (c, "# Gamma\nLine three\n"),
+            (up_md, "# Upper MD\nSpecialSearchToken\n"),
+            (up_txt, "# Upper TXT\nSpecialSearchToken\n"),
+            (abbrev, "CL = Common Law\n"),
+        ):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(txt)
+
+        app = self._make_app(notes_dir)
+        spool = tempfile.mkdtemp(dir=TMP)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "ABBREV_FILE", abbrev), \
+             mock.patch.object(lawnotes, "SESSION_FILE", spool), \
+             mock.patch.object(lawnotes, "POSITIONS_FILE", os.path.join(TMP, "pos-r4.json")):
+            # Modal queue order: [new_tab, pin_tab, open(B)] followed by open(C) -> ends on C (with B opened before C)
+            app.open(a)
+            opened_seq = []
+            orig_goto = app.goto
+            def track_goto(path, *args, **kwargs):
+                opened_seq.append(os.path.basename(path))
+                return orig_goto(path, *args, **kwargs)
+            with open(os.path.join(spool, "0001-batch.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps([{"cmd": "new_tab"}, {"cmd": "pin_tab", "pinned": True}, {"cmd": "open", "path": b}]) + "\n")
+            with open(os.path.join(spool, "0002-c.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "open", "path": c}) + "\n")
+            with mock.patch.object(app, "goto", side_effect=track_goto), \
+                 mock.patch.object(app, "draw"), \
+                 mock.patch.object(app, "get_key", return_value=None):
+                app._consume_session_file()
+            self.assertEqual(opened_seq, ["Beta.md", "Gamma.md"])
+            self.assertEqual(os.path.realpath(app.buf.path), os.path.realpath(c))
+            self.assertTrue(app.tabs[0].pinned)
+
+            # [new_tab, pin_tab, open(B)] alone exits picker immediately and opens B
+            with open(os.path.join(spool, "0003-only.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps([{"cmd": "new_tab"}, {"cmd": "pin_tab", "pinned": True}, {"cmd": "open", "path": b}]) + "\n")
+            with mock.patch.object(app, "draw"), \
+                 mock.patch.object(app, "get_key", return_value=None):
+                app._consume_session_file()
+            self.assertEqual(os.path.realpath(app.buf.path), os.path.realpath(b))
+
+            # report_tabs preserves pinned tab identity & underlying note path when ABBREV_FILE is open (single-pane and split-pane)
+            app_ab = self._make_app(notes_dir)
+            app_ab.open(a)
+            app_ab.pin_tab(0, pinned=True)
+            self.assertTrue(app_ab.open(abbrev))
+            with mock.patch("sys.stdout", io.StringIO()):
+                app_ab.report_tabs(note=False)
+            payload_single = json.loads(app_ab._reported_tabs)
+            self.assertEqual(len(payload_single["tabs"]), 1)
+            self.assertEqual(os.path.realpath(payload_single["tabs"][0]["path"]), os.path.realpath(a))
+            self.assertTrue(payload_single["tabs"][0]["pinned"])
+            self.assertEqual(payload_single["tabs"][0]["id"], app_ab.tabs[0].id)
+            self.assertTrue(app_ab.split("v", a))
+            with app_ab.viewing(app_ab.tabs[0].layout.leaves()[1]):
+                self.assertTrue(app_ab.open(abbrev))
+            with mock.patch("sys.stdout", io.StringIO()):
+                app_ab.report_tabs(note=False)
+            payload_split = json.loads(app_ab._reported_tabs)
+            self.assertEqual(len(payload_split["tabs"]), 1)
+            self.assertEqual(os.path.realpath(payload_split["tabs"][0]["path"]), os.path.realpath(a))
+            self.assertTrue(payload_split["tabs"][0]["pinned"])
+            self.assertEqual(payload_split["tabs"][0]["id"], app_ab.tabs[0].id)
+
+            # Split pane close_tab with fallback_path replaces entire split tab A cleanly, or refuses if non-active pane save fails
+            app_sp = self._make_app(notes_dir)
+            app_sp.open(a)
+            self.assertTrue(app_sp.split("v", b))
+            self.assertEqual(len(app_sp.tabs[0].layout.leaves()), 2)
+            p_other = app_sp.tabs[0].layout.leaves()[0]
+            with app_sp.viewing(p_other):
+                app_sp.buf.lines = ["# Alpha", "dirty unsaved"]
+                app_sp.buf.dirty = True
+            with mock.patch.object(app_sp, "save_pane_buffer", return_value=False):
+                self.assertFalse(app_sp.close_tab(app_sp.tabs[0].id, fallback_path=c, fallback_pinned=True))
+                self.assertEqual(len(app_sp.tabs), 1)
+                self.assertEqual(len(app_sp.tabs[0].layout.leaves()), 2)
+            with app_sp.viewing(p_other):
+                app_sp.buf.dirty = False
+            old_id = app_sp.tabs[0].id
+            app_sp._run_session_cmd({"cmd": "close_tab", "id": old_id, "fallback_path": c, "fallback_pinned": True})
+            self.assertEqual(len(app_sp.tabs), 1)
+            self.assertNotEqual(app_sp.tabs[0].id, old_id)
+            self.assertEqual(len(app_sp.tabs[0].layout.leaves()), 1)
+            self.assertTrue(app_sp.tabs[0].pinned)
+            self.assertEqual(os.path.realpath(app_sp.buf.path), os.path.realpath(c))
+
+            # Spool pagination keeps leftover/rewritten tail strictly before later pages
+            log_seq = []
+            def record_cmd(cmd):
+                if isinstance(cmd, dict) and cmd.get("cmd") == "open":
+                    log_seq.append(os.path.basename(cmd["path"]))
+            with open(os.path.join(spool, "0001-p1.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "open", "path": a}) + "\n")
+                fh.write(json.dumps({"cmd": "open", "path": b}) + "\n")
+                fh.write(json.dumps({"cmd": "open", "path": a}) + "\n")
+            with open(os.path.join(spool, "0002-p2.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "open", "path": c}) + "\n")
+            orig_scandir = os.scandir
+            @contextlib.contextmanager
+            def sorted_scandir(path):
+                with orig_scandir(path) as it:
+                    yield sorted(list(it), key=lambda e: e.name)
+            with mock.patch.object(app_sp, "SESSION_MAX_SCAN_ENTRIES", 1), \
+                 mock.patch.object(app_sp, "SESSION_MAX_CMDS_PER_PASS", 2), \
+                 mock.patch.object(app_sp, "_run_session_cmd", side_effect=record_cmd), \
+                 mock.patch("os.scandir", side_effect=sorted_scandir):
+                app_sp._scan_cursor = 0
+                app_sp._consume_session_file()
+                self.assertEqual(app_sp._scan_cursor, 0)
+                for _ in range(4):
+                    if not os.listdir(spool):
+                        break
+                    app_sp._consume_session_file()
+            self.assertEqual(log_seq, ["Alpha.md", "Beta.md", "Alpha.md", "Gamma.md"])
+
+            # Case-insensitive .MD / .TXT across list_notes, notes_containing, requested_note, link_matches, --attack-sheet
+            rels = {rel for _, rel, _ in app_sp.list_notes()}
+            self.assertIn("Topic.MD", rels)
+            self.assertIn("Cases.TXT", rels)
+            hit_rels = {rel for _, rel, _, _ in app_sp.notes_containing("SpecialSearchToken")}
+            self.assertIn("Topic.MD", hit_rels)
+            self.assertIn("Cases.TXT", hit_rels)
+            idx = lawnotes.link_index(rels)
+            self.assertEqual(lawnotes.link_matches("Topic", idx), ["Topic.MD"])
+            req = {"note": up_md, "time": time.time()}
+            self.assertEqual(lawnotes.requested_note(req), os.path.abspath(up_md))
+
+            # Tilde fences ignored in irac_issues and condense_attack_sheet
+            tilde_irac = ["### Issue", "- Real issue?", "~~~~", "### Rule", "~~~", "Donoghue v Stevenson", "~~~~"]
+            self.assertIn("Missing Rule section", [m[3] for m in lawnotes.irac_issues(tilde_irac)])
+            tilde_attack = lawnotes.condense_attack_sheet([
+                ("Tilde.md", ["~~~~", "- **Rule:** Fake inside tilde", "==FakeHighlight==", "Caparo v Dickman [1990] 2 AC 605", "~~~", "Still fenced", "~~~~"])
+            ])
+            self.assertNotIn("Fake inside tilde", tilde_attack)
+            self.assertNotIn("FakeHighlight", tilde_attack)
+            self.assertNotIn("Caparo", tilde_attack)
+
+            # Tutorial palette event marks completion cleanly & ignores unknown events
+            app_sp.tutorial = lawnotes.TutorialTracker()
+            app_sp._run_session_cmd({"cmd": "tutorial_event", "event": "palette"})
+            app_sp._run_session_cmd({"cmd": "tutorial_event", "event": "not-a-step"})
+            self.assertEqual(app_sp.tutorial.completed, {"palette"})
+
+            # _atomic_write_text preserves existing 0o600 mode when mode=None
+            mode_file = os.path.join(notes_dir, ".secret.json")
+            lawnotes._atomic_write_text(mode_file, "{}\n", mode=0o600, fsync=False)
+            self.assertEqual(os.stat(mode_file).st_mode & 0o777, 0o600)
+            lawnotes._atomic_write_text(mode_file, '{"k":1}\n', mode=None, fsync=False)
+            self.assertEqual(os.stat(mode_file).st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

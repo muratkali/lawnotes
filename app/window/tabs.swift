@@ -556,6 +556,12 @@ func tabsCommand() {
                 book.load(space: book.current, entries: p.entries.map { ($0.path, $0.pinned ?? false) },
                           active: p.active) { !gone.contains($0) }
             }
+        case "dropdest":
+            let parts = rest.split(separator: " ")
+            if parts.count >= 3, let src = Int(parts[0]), let dropX = Double(parts[1]) {
+                let mids = parts.dropFirst(2).compactMap(Double.init)
+                requests.append(String(TabsBar.dropDestination(src: src, midXs: mids, dropX: dropX)))
+            }
         case "show": show()
         default: break
         }

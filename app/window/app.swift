@@ -448,7 +448,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     @objc func openCommandPalette(_ sender: Any?) {
         guard let window else { return }
+        let opening = !palette.isVisible
         palette.toggle(in: window, returnFocusTo: view, entries: buildPaletteEntries())
+        if opening, host?.runningTutorial == true {
+            host?.sendSessionCommand(["cmd": "tutorial_event", "event": "palette"])
+        }
     }
 
     @objc func openTutorial(_ sender: Any?) {

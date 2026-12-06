@@ -139,6 +139,13 @@ final class EditorHost {
             onSpaceStarted(space)
         } catch {
             try? FileManager.default.removeItem(atPath: nextSessionDir)
+            sessionDirPath = ""
+            running = nil
+            runningTutorial = false
+            pendingReorder = nil
+            state = .idle
+            tabs.detachLiveIDs()
+            onTabsChanged()
             onError("\(error)")
         }
     }
@@ -254,12 +261,9 @@ final class EditorHost {
         guard state == .running else { return }
         sessionSeq += 1
         let seq = sessionSeq
-        let ready = reportSeen || tabsReportSeen
         let dirPath = sessionDirPath
         let rand = String(UUID().uuidString.prefix(8))
-        let name = ready
-            ? String(format: "fenced-%012llu-%@.json", seq, rand)
-            : String(format: "%012llu-%@.json", seq, rand)
+        let name = String(format: "fenced-%012llu-%@.json", seq, rand)
         do {
             var encoded = try JSONSerialization.data(withJSONObject: payload)
             encoded.append(0x0a)
@@ -267,19 +271,10 @@ final class EditorHost {
             guard let activeSession = session else { return }
             activeSession.sendAfter {
                 guard Self.writeSpoolCommand(packet, to: dirPath, name: name) else { return nil }
-                guard ready else { return nil }
                 return Array("\u{1b}[7770;\(seq)~".utf8)
             }
         } catch {
             onError("couldn't send editor command: \(error.localizedDescription)")
-        }
-    }
-
-    private func wakeIfQueuedOnReady() {
-        let dirPath = sessionDirPath
-        session?.signalAfterWrites(SIGUSR1) {
-            guard let items = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else { return false }
-            return items.contains(where: { $0.hasSuffix(".json") && !$0.hasPrefix(".") && !$0.hasPrefix("fenced-") })
         }
     }
 
@@ -321,7 +316,6 @@ final class EditorHost {
     private func tabsReported(_ data: Data) {
         guard let decoded = try? JSONDecoder().decode(TabsReport.self, from: data),
               let report = tabsAssembler.receive(decoded) else { return }
-        let wasReady = reportSeen || tabsReportSeen
         tabsReportSeen = true
         reportSeen = true
         if let pending = pendingReorder {
@@ -340,9 +334,6 @@ final class EditorHost {
         for id in pinsToSync {
             sendSessionCommand(["cmd": "pin_tab", "id": id, "pinned": true])
         }
-        if !wasReady {
-            wakeIfQueuedOnReady()
-        }
         if let running, let path = tabs.list.activePath, let rel = Self.relative(path, in: running.folder), rel != openNote {
             openNote = rel
             onNoteChanged()
@@ -352,11 +343,7 @@ final class EditorHost {
     /// The editor reports the note its active pane shows (OSC 7, see LAWNOTES_REPORT_NOTE). A report joins the tab
     /// strip; an empty one (a list or help is up) changes nothing, so the sidebar keeps its highlight.
     private func noteReported(_ path: String) {
-        let wasReady = reportSeen || tabsReportSeen
         reportSeen = true
-        if !wasReady {
-            wakeIfQueuedOnReady()
-        }
         guard let running, !path.isEmpty, let rel = Self.relative(path, in: running.folder) else { return }
         if !tabsReportSeen {
             tabs.reported(path)
@@ -446,7 +433,12 @@ final class EditorHost {
             if liveCount > 1 {
                 sendSessionCommand(["cmd": "close_tab", "id": entry.id])
             } else if let nextDormant = tabs.list.tabs.first(where: { $0.id.isEmpty && $0.key != entry.key }) {
-                sendSessionCommand(["cmd": "open", "path": nextDormant.path, "in_active": true, "pinned": nextDormant.pinned])
+                sendSessionCommand([
+                    "cmd": "close_tab",
+                    "id": entry.id,
+                    "fallback_path": nextDormant.path,
+                    "fallback_pinned": nextDormant.pinned,
+                ])
             } else {
                 sendSessionCommand(["cmd": "close_tab", "id": entry.id])
             }

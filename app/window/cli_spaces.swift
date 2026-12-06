@@ -137,7 +137,7 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
     print("space \(host.running?.name ?? "-")")
     print("note \(host.openNote ?? "-")")
     let strip = host.tabs.items.map {
-        ["path": $0.path, "title": $0.title, "active": $0.active, "pinned": $0.pinned, "dirty": $0.dirty] as [String: Any]
+        ["path": $0.path, "title": $0.title, "active": $0.active, "pinned": $0.pinned, "dirty": $0.dirty, "pane_count": $0.paneCount] as [String: Any]
     }
     print("tabs " + ((try? JSONSerialization.data(withJSONObject: strip, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "[]"))
     print("state \(host.state)")

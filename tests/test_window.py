@@ -1257,6 +1257,16 @@ class TabModelTests(unittest.TestCase):
         self.assertIn("/n/Active.md", paths)
         self.assertEqual(self.active(s), ["/n/Active.md"])
 
+    def test_tabs_bar_drop_destination_rightward_and_leftward_drags(self):
+        s = self.ask(
+            "dropdest 0 60 50 150 250 350",
+            "dropdest 0 200 50 150 250 350",
+            "dropdest 0 400 50 150 250 350",
+            "dropdest 3 100 50 150 250 350",
+            "dropdest 2 10 50 150 250 350",
+        )
+        self.assertEqual(s["requests"], ["0", "1", "3", "1", "0"])
+
 
 class ColourHelperTests(unittest.TestCase):
     @staticmethod
@@ -1416,12 +1426,22 @@ class TabsHostTests(SpacesCase):
         )
         self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())
         self.assertEqual([t["active"] for t in info["tabs"]], [False, True], info["tabs"])
-        # Typed keys before/around queued switch must never get dropped or corrupt tabs
+        # Typed keys after a startup Open command must land strictly in the opened note (not Duty)
         with open(os.path.join(self.a, "Tort", "Other.md"), encoding="utf-8") as fh:
             other_text = fh.read()
         with open(os.path.join(self.a, "Tort", "Duty.md"), encoding="utf-8") as fh:
             duty_text = fh.read()
-        self.assertIn("RAPIDKEY", other_text + duty_text)
+        self.assertIn("RAPIDKEY", other_text)
+        self.assertNotIn("RAPIDKEY", duty_text)
+
+    def test_closing_last_live_split_tab_activates_dormant_without_resurrecting_split_tab(self):
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\ntab Tort/Duty.md\nwait 1200\n")
+        _screen, info, r = self.run_host(
+            "wait 1500\nsend \\ed\nwait 1200\nsend Duty\nwait 500\nsend \\r\nwait 1500\nclosetab Tort/Duty.md\nwait 1500\n"
+        )
+        self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Other"], info["tabs"])
+        self.assertEqual(info["tabs"][0]["pane_count"], 1, info["tabs"])
 
     def test_inband_fence_orders_typing_before_and_after_tab_switch(self):
         # Fresh SpaceA starts on Tort/Duty.md; in-band fence strictly separates typing BEFORE and AFTER switching to Tort/Other.md

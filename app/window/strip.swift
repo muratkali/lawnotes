@@ -288,12 +288,14 @@ final class TabPill: NSView {
         return m
     }
 
-    @objc private func pinClicked() { onPin(actionTarget) }
-    @objc private func duplicateClicked() { onDuplicate(actionTarget) }
-    @objc private func closeClicked() { onClose(actionTarget) }
-    @objc private func closeOthersClicked() { onCloseOthers(actionTarget) }
+    @objc private func pinClicked() { closePopover(); onPin(actionTarget) }
+    @objc private func duplicateClicked() { closePopover(); onDuplicate(actionTarget) }
+    @objc private func closeClicked() { closePopover(); onClose(actionTarget) }
+    @objc private func closeOthersClicked() { closePopover(); onCloseOthers(actionTarget) }
     @objc private func copyWikilinkClicked() { onCopyWikilink(item.path) }
     @objc private func revealClicked() { onReveal(item.path) }
+
+    func dismissPopover() { closePopover() }
 }
 
 /// A horizontal scroll view that also scrolls sideways for an ordinary mouse wheel.
@@ -373,6 +375,7 @@ final class TabsBar: NSView {
         items = new
         let keepKeys = Set(new.map(\.pillKey))
         for (k, pill) in pillByKey where !keepKeys.contains(k) {
+            pill.dismissPopover()
             pill.removeFromSuperview()
             pillByKey.removeValue(forKey: k)
         }
@@ -398,14 +401,21 @@ final class TabsBar: NSView {
         needsLayout = true
     }
 
-    private func finishDrag(key: String, windowX: CGFloat) {
-        guard let src = pills.firstIndex(where: { $0.item.pillKey == key }) else { return }
-        let docX = document.convert(NSPoint(x: windowX, y: 0), from: nil).x
-        var dest = pills.count - 1
-        for (i, p) in pills.enumerated() where docX < p.frame.midX {
+    nonisolated static func dropDestination(src: Int, midXs: [Double], dropX: Double) -> Int {
+        guard !midXs.isEmpty, src >= 0, src < midXs.count else { return src }
+        var dest = midXs.count
+        for (i, midX) in midXs.enumerated() where dropX < midX {
             dest = i
             break
         }
+        if dest > src { dest -= 1 }
+        return dest
+    }
+
+    private func finishDrag(key: String, windowX: CGFloat) {
+        guard let src = pills.firstIndex(where: { $0.item.pillKey == key }) else { return }
+        let docX = document.convert(NSPoint(x: windowX, y: 0), from: nil).x
+        let dest = Self.dropDestination(src: src, midXs: pills.map { Double($0.frame.midX) }, dropX: Double(docX))
         if dest != src {
             let item = items[src]
             onReorder(item.id.isEmpty ? item.path : item.id, dest)

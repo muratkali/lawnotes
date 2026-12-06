@@ -75,6 +75,10 @@ HELP_TITLE = "Help — Law Notes (beta)"
 APP_DIR = os.path.dirname(os.path.realpath(__file__))
 NOTES_DIR = notesdir.resolve()[0]  # LAWNOTES_DIR, else the folder chosen at install, else ~/UCL/notes if it exists, else ~/Law Notes
 NOTE_EXTS = (".md", ".txt")
+
+
+def is_note_name(name):
+    return bool(name) and not name.startswith(".") and name.lower().endswith(NOTE_EXTS)
 MAX_TEXT_WIDTH = 90
 LEFT_PAD = 1  # columns of space before the text in each pane
 AUTOSAVE_AFTER = 3  # seconds idle after a change
@@ -161,6 +165,9 @@ TUTORIAL_NOTES = {
 }
 
 
+_UMASK_LOCK = threading.Lock()
+
+
 def _atomic_write_text(target, text, prefix=".saving-", suffix=".tmp", mode=None, fsync=True,
                        tutorial=False, root=None):
     root = NOTES_DIR if root is None else root
@@ -170,6 +177,21 @@ def _atomic_write_text(target, text, prefix=".saving-", suffix=".tmp", mode=None
     os.makedirs(folder, exist_ok=True)
     if tutorial and (os.path.islink(folder) or not _tutorial_path_safe(folder, root)):
         raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
+    if mode is None:
+        eff_mode = None
+        try:
+            st = os.lstat(target)
+            if not stat.S_ISLNK(st.st_mode):
+                eff_mode = stat.S_IMODE(st.st_mode)
+        except OSError:
+            pass
+        if eff_mode is None:
+            with _UMASK_LOCK:
+                cur_umask = os.umask(0o077)
+                os.umask(cur_umask)
+            eff_mode = 0o666 & ~cur_umask
+    else:
+        eff_mode = mode & 0o7777
     fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=folder)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -179,12 +201,6 @@ def _atomic_write_text(target, text, prefix=".saving-", suffix=".tmp", mode=None
                 os.fsync(f.fileno())
         if tutorial and (os.path.islink(target) or not _tutorial_path_safe(tmp, root) or not _tutorial_path_safe(target, root)):
             raise PermissionError("Tutorial mode cannot save outside the tutorial folder")
-        if mode is None:
-            cur_umask = os.umask(0o077)
-            os.umask(cur_umask)
-            eff_mode = 0o666 & ~cur_umask
-        else:
-            eff_mode = mode & 0o7777
         os.chmod(tmp, eff_mode)
         os.replace(tmp, target)
     except BaseException:
@@ -236,6 +252,45 @@ def _tutorial_path_safe(path, root=None):
         if os.path.islink(cur):
             return False
     return True
+
+
+def _safe_read_bytes(path, tutorial=False, root=None, max_bytes=None):
+    root = NOTES_DIR if root is None else root
+    if tutorial and (os.path.islink(path) or not _tutorial_path_safe(path, root)):
+        raise PermissionError("Tutorial mode cannot read outside the tutorial folder")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if tutorial:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Not a regular file", path)
+        chunks = []
+        total = 0
+        while True:
+            want = 65536 if max_bytes is None else min(65536, max_bytes + 1 - total)
+            try:
+                chunk = os.read(fd, want)
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise OSError(errno.EFBIG, "File too large", path)
+            chunks.append(chunk)
+        return b"".join(chunks), st
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _safe_read_text(path, tutorial=False, root=None, max_bytes=2 * 1024 * 1024):
+    data, _ = _safe_read_bytes(path, tutorial=tutorial, root=root, max_bytes=max_bytes)
+    return data.decode("utf-8")
 
 
 def _validate_tutorial_roots(check_history=False):
@@ -578,9 +633,8 @@ def load_theme(name):
     if TUTORIAL_MODE and not _tutorial_path_safe(path, NOTES_DIR):
         return THEMES[DEFAULT_THEME], [f"theme “{name}” unavailable in tutorial mode, using {DEFAULT_THEME}"]
     try:
-        with open(path, encoding="utf-8") as f:
-            return parse_theme(f.read())
-    except OSError:
+        return parse_theme(_safe_read_text(path, tutorial=TUTORIAL_MODE, root=NOTES_DIR))
+    except (OSError, UnicodeError):
         return THEMES[DEFAULT_THEME], [f"theme “{name}” not found, using {DEFAULT_THEME}"]
 
 
@@ -588,10 +642,9 @@ def load_settings():
     if TUTORIAL_MODE and not _tutorial_path_safe(SETTINGS_FILE, NOTES_DIR):
         return {}
     try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f:
-            settings = json.load(f)
+        settings = json.loads(_safe_read_text(SETTINGS_FILE, tutorial=TUTORIAL_MODE, root=NOTES_DIR))
         return settings if isinstance(settings, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeError):
         return {}
 
 
@@ -838,6 +891,31 @@ def _code_and_fn_fence_masks(lines):
             depth += 1
         return depth, cur
 
+    def _match_list_fence(text):
+        cur = text
+        extra_cols = []
+        base = 0
+        while True:
+            cur_indent = len(cur) - len(cur.lstrip(" "))
+            if cur_indent >= 4:
+                return None
+            fm = fence_re.match(cur)
+            bq_depth = 0
+            if not fm:
+                got_bq, rest = _strip_bq(cur)
+                if got_bq > 0 and (len(rest) - len(rest.lstrip(" "))) < 4:
+                    fm = fence_re.match(rest)
+                    if fm:
+                        bq_depth = got_bq
+            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+                return fm.group(1)[0], len(fm.group(1)), bq_depth, extra_cols
+            sub_col = _list_content_col(cur)
+            if sub_col is None:
+                return None
+            base += sub_col
+            extra_cols.append(base)
+            cur = cur[sub_col:]
+
     n = len(lines)
     mask = [False] * n
     fn_fence_mask = [False] * n
@@ -915,6 +993,13 @@ def _code_and_fn_fence_masks(lines):
                     while fn_list_stack and indent < fn_list_stack[-1]:
                         fn_list_stack.pop()
                     fn_list_stack.append(col)
+                    lf = _match_list_fence(expanded[col:])
+                    if lf:
+                        for ec in lf[3]:
+                            fn_list_stack.append(col + ec)
+                        mask[i] = True
+                        fn_fence_mask[i] = True
+                        fence = (lf[0], lf[1], True, lf[2])
                     prev_blank = False
                     continue
             if prev_blank and indent >= code_thresh:
@@ -967,6 +1052,12 @@ def _code_and_fn_fence_masks(lines):
                 while list_stack and indent < list_stack[-1]:
                     list_stack.pop()
                 list_stack.append(col)
+                lf = _match_list_fence(expanded[col:])
+                if lf:
+                    for ec in lf[3]:
+                        list_stack.append(col + ec)
+                    mask[i] = True
+                    fence = (lf[0], lf[1], False, lf[2])
                 prev_blank = False
                 continue
 
@@ -983,9 +1074,32 @@ def _code_line_mask(lines):
     return _code_and_fn_fence_masks(lines)[0]
 
 
-def _mask_footnote_text(line):
-    """Mask inline code, // comments, and backslash-escaped brackets/parens, keeping offsets."""
-    clean = list(_mask_code_and_comments(line))
+def _fenced_code_mask(lines):
+    """Return list[bool] marking fenced code blocks (``` or ~~~, matching char and >= length)."""
+    fence_re = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})(.*)$")
+    close_re = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*$")
+    mask = [False] * len(lines)
+    fence = None
+    for i, line in enumerate(lines):
+        if fence is not None:
+            mask[i] = True
+            cm = close_re.match(line)
+            if cm and cm.group(1)[0] == fence[0] and len(cm.group(1)) >= fence[1]:
+                fence = None
+            continue
+        fm = fence_re.match(line)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            mask[i] = True
+            fence = (fm.group(1)[0], len(fm.group(1)))
+    return mask
+
+
+def _mask_footnote_escapes_and_comments(line):
+    """Mask // comments and backslash-escaped brackets/parens on a line already stripped of inline code."""
+    comment = COMMENT_RE.search(line)
+    if comment:
+        line = line[:comment.start()] + " " * (len(line) - comment.start())
+    clean = list(line)
     i = 0
     n = len(clean)
     while i < n - 1:
@@ -1000,6 +1114,80 @@ def _mask_footnote_text(line):
                 continue
         i += 1
     return "".join(clean)
+
+
+def _mask_footnote_text(line):
+    """Mask inline code, // comments, and backslash-escaped brackets/parens, keeping offsets."""
+    return _mask_footnote_escapes_and_comments(_mask_code_and_comments(line))
+
+
+def _mask_footnote_lines(lines, code_mask):
+    """Mask multiline paragraph inline code spans, // comments, and escaped brackets/parens per line."""
+    n = len(lines)
+    out = [""] * n
+    fn_start_re = re.compile(r"^[ \t]{0,3}\[\^\d+\]:")
+    list_start_re = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+")
+
+    def _flush(run):
+        if not run:
+            return
+        joined = "\n".join(lines[idx] for idx in run)
+        chars = list(joined)
+        pos = 0
+        m_len = len(joined)
+        while pos < m_len:
+            if joined[pos] != "`":
+                pos += 1
+                continue
+            end = pos + 1
+            while end < m_len and joined[end] == "`":
+                end += 1
+            run_len = end - pos
+            scan = end
+            close = -1
+            while scan < m_len:
+                if joined[scan] == "`":
+                    cend = scan + 1
+                    while cend < m_len and joined[cend] == "`":
+                        cend += 1
+                    if cend - scan == run_len:
+                        close = scan
+                        break
+                    scan = cend
+                else:
+                    scan += 1
+            if close < 0:
+                pos = end
+                continue
+            stop = close + run_len
+            for k in range(pos, stop):
+                if chars[k] != "\n":
+                    chars[k] = " "
+            pos = stop
+        for idx, masked_line in zip(run, "".join(chars).split("\n")):
+            out[idx] = _mask_footnote_escapes_and_comments(masked_line)
+
+    run = []
+    for i, line in enumerate(lines):
+        if code_mask[i]:
+            _flush(run)
+            run = []
+            out[i] = " " * len(line)
+        elif not line.strip():
+            _flush(run)
+            run = []
+            out[i] = _mask_footnote_escapes_and_comments(line)
+        elif HEADING_RE.match(line):
+            _flush(run)
+            run = []
+            _flush([i])
+        elif fn_start_re.match(line) or list_start_re.match(line):
+            _flush(run)
+            run = [i]
+        else:
+            run.append(i)
+    _flush(run)
+    return out
 
 
 _FN_REF_RE = re.compile(r"\[\^(\d+)\](?!:)")
@@ -1024,13 +1212,13 @@ _CUE_CHAIN_CONT_RE = re.compile(
 )
 _LOC_NOTE_RE = re.compile(r"\bnote\s+(\d+)\s+(?:above|below|supra|infra|ante|post)\b", re.I)
 _CAP_PREFIX_RE = re.compile(r"\b[A-Z][A-Za-z'-]*\s+$")
-_RANGE_OP = r"(?:[-–—]\s*\d+|,\s*\d+|(?:and|&|to|through)\s+\d+)"
+_RANGE_OP = r"(?:[-–—]\s*\d+\b|,\s*\d+\b|(?:and|&|to|through)\s+\d+\b)"
 _AMBIGUOUS_REF_RE = re.compile(
     rf"(?:\(\s*(?:see\s+)?nn?\.?\s+\d+\s*{_RANGE_OP}"
     rf"|\b(?:footnotes?|fns?\.?|nn\.?)\s+\d+\s*{_RANGE_OP}"
     rf"|\bnotes\s+\d+\s*{_RANGE_OP}"
     rf"|(?:\(\s*|\b{_FN_CUE_WORDS}\s+)notes?\s+\d+\s*{_RANGE_OP}"
-    rf"|\bnotes?\s+\d+\s*(?:[-–—]\s*\d+|(?:and|&|to|through)\s+\d+)\s+(?:above|below|supra|infra|ante|post)\b)",
+    rf"|\bnotes?\s+\d+\s*(?:[-–—]\s*\d+\b|(?:and|&|to|through)\s+\d+\b)\s+(?:above|below|supra|infra|ante|post)\b)",
     re.I,
 )
 
@@ -1089,13 +1277,14 @@ def renumber_footnotes_checked(lines):
     ibid_re = re.compile(r"\bibid\.?\b", re.I)
 
     code_mask, fn_fence_mask = _code_and_fn_fence_masks(lines)
+    masked_lines = _mask_footnote_lines(lines, code_mask)
     # Segment lines into ("def", old_num, line_indices) and ("line", idx) entries.
     segments = []
     i = 0
     n_lines = len(lines)
     while i < n_lines:
         if not code_mask[i]:
-            clean_i = _mask_footnote_text(lines[i])
+            clean_i = masked_lines[i]
             dm = fn_def.match(clean_i)
             if dm:
                 old_num = int(dm.group(2))
@@ -1138,9 +1327,9 @@ def renumber_footnotes_checked(lines):
     ambiguous_refs = []
 
     def _scan_clean(clean, offset=0):
-        amb = _AMBIGUOUS_REF_RE.search(clean[offset:])
-        if amb:
-            ambiguous_refs.append(amb.group(0).strip())
+        for amb in _AMBIGUOUS_REF_RE.finditer(clean[offset:]):
+            nums = [int(d) for d in re.findall(r"\d+", amb.group(0))]
+            ambiguous_refs.append((amb.group(0).strip(), nums))
         for _, _, num, kind, ref_text in _iter_footnote_refs(clean, offset=offset, with_text=True):
             if kind == "defref":
                 body_refs.add(num)
@@ -1155,7 +1344,7 @@ def renumber_footnotes_checked(lines):
             idx = seg[1]
             if code_mask[idx]:
                 continue
-            _scan_clean(_mask_footnote_text(lines[idx]))
+            _scan_clean(masked_lines[idx])
         else:
             _, old_num, blk = seg
             if old_num in seen_def:
@@ -1166,7 +1355,7 @@ def renumber_footnotes_checked(lines):
             for bi, li in enumerate(blk):
                 if code_mask[li]:
                     continue
-                clean = _mask_footnote_text(lines[li])
+                clean = masked_lines[li]
                 if bi == 0:
                     dm = fn_def.match(clean)
                     offset = dm.end(3) if dm else 0
@@ -1185,8 +1374,9 @@ def renumber_footnotes_checked(lines):
     changed = any(old != new for old, new in mapping.items())
     defs_in_order = (def_order == sorted(def_order))
     if changed or not defs_in_order:
-        if ambiguous_refs:
-            return list(lines), {}, f"Cannot renumber: ambiguous multi-footnote reference “{ambiguous_refs[0]}”"
+        real_ambiguous = [txt for txt, nums in ambiguous_refs if nums and all(n in seen_def for n in nums)]
+        if real_ambiguous:
+            return list(lines), {}, f"Cannot renumber: ambiguous multi-footnote reference “{real_ambiguous[0]}”"
         for num in sorted(body_refs):
             if num not in seen_def:
                 return list(lines), {}, f"Cannot renumber: unresolved footnote reference [^{num}]"
@@ -1211,8 +1401,7 @@ def renumber_footnotes_checked(lines):
             if code_mask[idx]:
                 rewritten_segments.append(("line", lines[idx]))
             else:
-                clean = _mask_footnote_text(lines[idx])
-                rewritten_segments.append(("line", _rewrite_footnote_spans(lines[idx], clean, mapping)))
+                rewritten_segments.append(("line", _rewrite_footnote_spans(lines[idx], masked_lines[idx], mapping)))
         else:
             _, old_num, blk = seg
             new_num = mapping.get(old_num, old_num)
@@ -1222,7 +1411,7 @@ def renumber_footnotes_checked(lines):
                 if code_mask[li]:
                     new_blk.append(orig)
                     continue
-                clean = _mask_footnote_text(orig)
+                clean = masked_lines[li]
                 if bi == 0:
                     dm = fn_def.match(clean)
                     if dm:
@@ -1373,7 +1562,7 @@ ITALIC_RE = re.compile(r"(?<![*\w])[*_][^*_\s][^*_]*[*_](?![*\w])")
 def link_name(rel):
     """A note's name as links write it: Folder/Name, without .md."""
     rel = rel.replace(os.sep, "/")
-    return rel[:-3] if rel.endswith(".md") else rel
+    return rel[:-3] if rel.lower().endswith(".md") else rel
 
 
 def link_index(rels):
@@ -1392,7 +1581,7 @@ def link_matches(target, index):
     note of that name, in any folder. Exactly one: the link works."""
     exact, names = index
     t = "/".join(p for p in target.strip().lower().split("/") if p)
-    for cand in ((t,) if t.endswith(NOTE_EXTS) else (t + ".md", t + ".txt")):
+    for cand in ((t,) if t.lower().endswith(NOTE_EXTS) else (t + ".md", t + ".txt")):
         if cand in exact:
             return [exact[cand]]
     return list(names.get(t, ())) if t and "/" not in t else []
@@ -1678,9 +1867,8 @@ def moved_col(line, cx, find, repl):
 def read_note(path):
     """(lines, encoding message or None, mtime_ns) for a note, exactly as Buffer.load sees it.
     Raises OSError if the file can't be read."""
-    with open(path, "rb") as f:
-        data = f.read()
-    mtime = os.stat(path).st_mtime_ns
+    data, st = _safe_read_bytes(path, tutorial=TUTORIAL_MODE, root=NOTES_DIR)
+    mtime = st.st_mtime_ns
     label = None
     for enc, label in (("utf-8-sig", None), ("cp1252", "Windows-1252"), ("latin-1", "Latin-1")):
         try:
@@ -2462,16 +2650,13 @@ def irac_issues(lines):
     stage_re = re.compile(r"^(?:#{1,6}\s+|[-*]\s+\*\*|\*\*)(Issue|Rule|Application|Conclusion)\b", re.I)
     heading_stage_re = re.compile(r"^#{1,6}\s+(?:Issue|Rule|Application|Conclusion)\b", re.I)
     prob_re = re.compile(r"^#{1,2}\s+(?:Problem|Question|Q\d+)\b", re.I)
-    in_fence = False
+    fence_mask = _fenced_code_mask(lines)
     prob_starts = []
     heading_stage = False
     distinct_stages = set()
 
     for i, line in enumerate(lines):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if fence_mask[i]:
             continue
         if prob_re.match(line):
             prob_starts.append(i)
@@ -2497,14 +2682,10 @@ def irac_issues(lines):
     for start, end in blocks:
         found = {}
         stage_lines = []
-        in_fence = False
         for i in range(start, end):
+            if fence_mask[i]:
+                continue
             line = lines[i]
-            if FENCE_RE.match(line):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
             sm = stage_re.match(line)
             if sm:
                 sname = sm.group(1).capitalize()
@@ -2519,14 +2700,10 @@ def irac_issues(lines):
             seg_end = stage_lines[pos + 1][1] if pos + 1 < len(stage_lines) else end
             first = stage_re.sub("", COMMENT_RE.sub("", lines[si]), count=1).lstrip(":* ").strip()
             body_parts = [first] if first else []
-            fence = False
             for j in range(si + 1, seg_end):
+                if fence_mask[j]:
+                    continue
                 l = lines[j]
-                if FENCE_RE.match(l):
-                    fence = not fence
-                    continue
-                if fence:
-                    continue
                 c = COMMENT_RE.sub("", l).strip()
                 c = re.sub(r"^[-*+]\s*$", "", c)
                 if c:
@@ -2558,13 +2735,10 @@ def condense_attack_sheet(notes, title=None):
         seen_hi = set()
         rules = []
         seen_ru = set()
-        in_fence = False
+        fence_mask = _fenced_code_mask(lines)
         non_fence_lines = []
-        for line in lines:
-            if FENCE_RE.match(line):
-                in_fence = not in_fence
-                continue
-            if in_fence:
+        for idx, line in enumerate(lines):
+            if fence_mask[idx]:
                 continue
             non_fence_lines.append(line)
             if FOOTNOTE_DEF_RE.match(line):
@@ -2929,14 +3103,13 @@ def load_abbreviations(path=None):
     if TUTORIAL_MODE and not _tutorial_path_safe(target, NOTES_DIR):
         return out
     try:
-        with open(target, encoding="utf-8") as f:
-            for line in f:
-                short, sep, long = line.partition("=")
-                if sep and short.strip() and not short.strip().startswith("#") and not abbreviation_problem(short.strip()):
-                    if long.strip():
-                        out[short.strip()] = long.strip()
-                    else:
-                        out.pop(short.strip(), None)  # "CL =" turns a built-in one off
+        for line in _safe_read_text(target, tutorial=TUTORIAL_MODE, root=NOTES_DIR).splitlines():
+            short, sep, long = line.partition("=")
+            if sep and short.strip() and not short.strip().startswith("#") and not abbreviation_problem(short.strip()):
+                if long.strip():
+                    out[short.strip()] = long.strip()
+                else:
+                    out.pop(short.strip(), None)  # "CL =" turns a built-in one off
     except (OSError, UnicodeError):
         pass
     return out
@@ -2964,12 +3137,11 @@ def abbreviation_rejects(path=None):
     if TUTORIAL_MODE and not _tutorial_path_safe(target, NOTES_DIR):
         return out
     try:
-        with open(target, encoding="utf-8") as f:
-            for line in f:
-                short, sep, _ = line.partition("=")
-                short = short.strip()
-                if sep and short and not short.startswith("#") and abbreviation_problem(short):
-                    out.append(f"{short} ({abbreviation_problem(short)})")
+        for line in _safe_read_text(target, tutorial=TUTORIAL_MODE, root=NOTES_DIR).splitlines():
+            short, sep, _ = line.partition("=")
+            short = short.strip()
+            if sep and short and not short.startswith("#") and abbreviation_problem(short):
+                out.append(f"{short} ({abbreviation_problem(short)})")
     except (OSError, UnicodeError):
         pass
     return out
@@ -3189,8 +3361,7 @@ def read_progress(path, strict=False):
     if TUTORIAL_MODE and not _tutorial_path_safe(path, NOTES_DIR):
         return None if strict else {}
     try:
-        with open(path, encoding="utf-8") as f:
-            cards = json.load(f).get("cards")
+        cards = json.loads(_safe_read_text(path, tutorial=TUTORIAL_MODE, root=NOTES_DIR)).get("cards")
         # schedule() writes flat records; nested values can outgrow the JSON encoder's stack.
         if (isinstance(cards, dict)
                 and all(isinstance(rec, dict) and all(type(v) in (str, int, float, bool, type(None))
@@ -3198,7 +3369,7 @@ def read_progress(path, strict=False):
             return cards
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, AttributeError, RecursionError):
+    except (OSError, ValueError, UnicodeError, AttributeError, RecursionError):
         pass
     return None if strict else {}
 
@@ -3339,7 +3510,8 @@ class History:
             capture_output=True, timeout=60)
 
     def _ensure(self):
-        if (self.isolated or TUTORIAL_MODE) and not self._tutorial_history_safe():
+        is_tut = bool(self.isolated or TUTORIAL_MODE)
+        if is_tut and not self._tutorial_history_safe():
             raise PermissionError("tutorial history path escapes sandbox")
         if not os.path.exists(os.path.join(HISTORY_DIR, "HEAD")):
             os.makedirs(os.path.dirname(HISTORY_DIR), exist_ok=True)
@@ -3347,12 +3519,23 @@ class History:
         exclude = os.path.join(HISTORY_DIR, "info", "exclude")
         os.makedirs(os.path.dirname(exclude), exist_ok=True)
         try:
-            current = open(exclude).read()
-        except OSError:
+            current = _safe_read_text(exclude, tutorial=is_tut, root=HISTORY_DIR)
+        except FileNotFoundError:
+            current = ""
+        except (OSError, UnicodeError):
+            if is_tut:
+                raise
             current = ""
         if current != HISTORY_EXCLUDE:
-            with open(exclude, "w") as f:
-                f.write(HISTORY_EXCLUDE)
+            _atomic_write_text(
+                exclude,
+                HISTORY_EXCLUDE,
+                prefix=".exclude-",
+                suffix=".tmp",
+                fsync=False,
+                tutorial=is_tut,
+                root=HISTORY_DIR,
+            )
             self.git("rm", "-r", "-q", "--cached", "--ignore-unmatch", ".")  # forget non-notes added before
 
     def snapshot(self, wait=False):
@@ -3543,6 +3726,7 @@ class Tab:
         self.resizing = None
         self.pinned = pinned
         self.last_used = time.monotonic()
+        self.last_note_path = None
 
 
 def format_exam_left(remaining):
@@ -4059,7 +4243,7 @@ class App:
             else:
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
             for f in files:
-                if f.endswith(NOTE_EXTS) and not f.startswith("."):
+                if is_note_name(f):
                     p = os.path.join(root, f)
                     if in_tut and (os.path.islink(p) or not _tutorial_path_safe(p, NOTES_DIR)):
                         continue
@@ -4076,9 +4260,10 @@ class App:
         if tut and (os.path.islink(POSITIONS_FILE) or not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR)):
             return
         try:
-            with open(POSITIONS_FILE) as f:
-                positions = json.load(f)
-        except (OSError, ValueError):
+            positions = json.loads(_safe_read_text(POSITIONS_FILE, tutorial=tut, root=NOTES_DIR))
+            if not isinstance(positions, dict):
+                positions = {}
+        except (OSError, ValueError, UnicodeError):
             positions = {}
         key = os.path.realpath(b.path)
         positions.pop(key, None)
@@ -4097,15 +4282,16 @@ class App:
             pass
 
     def recall_position(self):
-        if (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE) and not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR):
+        tut = bool(getattr(self, "tutorial_mode", False) or TUTORIAL_MODE)
+        if tut and not _tutorial_path_safe(POSITIONS_FILE, NOTES_DIR):
             return
         try:
-            with open(POSITIONS_FILE) as f:
-                cy, cx = json.load(f)[os.path.realpath(self.buf.path)]
+            positions = json.loads(_safe_read_text(POSITIONS_FILE, tutorial=tut, root=NOTES_DIR))
+            cy, cx = positions[os.path.realpath(self.buf.path)]
             b = self.buf
             b.cy = max(0, min(int(cy), len(b.lines) - 1))
             b.cx = max(0, min(int(cx), len(b.lines[b.cy])))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, UnicodeError, KeyError, TypeError):
             pass
 
     def open(self, path, create=True):
@@ -4135,6 +4321,8 @@ class App:
         if not shared and not os.path.exists(path) and not create:
             return False
         self.buf = new_buf
+        if getattr(self, "tabs", None) and os.path.realpath(new_buf.path) != os.path.realpath(ABBREV_FILE):
+            self.tabs[self.tab_index].last_note_path = os.path.abspath(new_buf.path)
         if leaving:
             self.pane.exam = None  # the exam was for the note this pane is leaving
         if shared:
@@ -4270,6 +4458,7 @@ class App:
     MAX_OSC_PARTS = 64
     _SESSION_FENCED_RE = re.compile(r"^fenced-(\d+)-.+\.json$")
     _SESSION_SEQ_RE = re.compile(r"^(\d+)(?:-|\.)")
+    _NAV_SESSION_CMDS = ("open", "new_tab", "switch_tab")
 
     def _run_session_cmd(self, cmd):
         if not isinstance(cmd, dict):
@@ -4296,6 +4485,14 @@ class App:
         has_pinned = "pinned" in cmd
         raw_pinned = cmd.get("pinned")
         if has_pinned and not isinstance(raw_pinned, bool):
+            return
+        has_fb_path = "fallback_path" in cmd
+        raw_fb_path = cmd.get("fallback_path")
+        if has_fb_path and not (isinstance(raw_fb_path, str) and raw_fb_path):
+            return
+        has_fb_pinned = "fallback_pinned" in cmd
+        raw_fb_pinned = cmd.get("fallback_pinned")
+        if has_fb_pinned and not isinstance(raw_fb_pinned, bool):
             return
         cmd_id, cmd_idx, cmd_path, cmd_line = raw_id, raw_idx, raw_path, raw_line
         target = cmd_id if cmd_id is not None else (cmd_idx if cmd_idx is not None else cmd_path)
@@ -4329,7 +4526,10 @@ class App:
             if target is not None:
                 self.switch_tab(target)
         elif name == "close_tab":
-            self.close_tab(target)
+            fb_path = None
+            if raw_fb_path is not None:
+                fb_path = session_note_path(raw_fb_path, allow_create=False, tutorial=getattr(self, "tutorial_mode", False))
+            self.close_tab(target, fallback_path=fb_path, fallback_pinned=bool(raw_fb_pinned))
         elif name == "pin_tab":
             self.pin_tab(target, pinned=raw_pinned)
         elif name == "reorder_tab":
@@ -4348,6 +4548,10 @@ class App:
             self.export_authority_matrix()
         elif name == "export_attack_sheet":
             self.export_attack_sheet()
+        elif name == "tutorial_event":
+            ev = cmd.get("event")
+            if isinstance(ev, str) and self.tutorial:
+                self.tutorial.mark(ev)
 
     def _safe_read_spool(self, fpath, label):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -4541,30 +4745,37 @@ class App:
             eligible, reached_eof = _scan_spool(start_cursor)
             if eligible is None:
                 return False, []
-            if not reached_eof:
-                self._scan_cursor = start_cursor + self.SESSION_MAX_SCAN_ENTRIES
-                self._inbox_signal = True
-            else:
-                self._scan_cursor = 0
-                if not eligible and start_cursor > 0:
-                    eligible, reached_eof = _scan_spool(0)
-                    if eligible is None:
-                        return False, []
-                    if not reached_eof:
-                        self._scan_cursor = self.SESSION_MAX_SCAN_ENTRIES
-                        self._inbox_signal = True
+            if reached_eof and not eligible and start_cursor > 0:
+                start_cursor = 0
+                eligible, reached_eof = _scan_spool(0)
+                if eligible is None:
+                    return False, []
+
+            def _finish_cursor(window_has_leftover):
+                if window_has_leftover:
+                    self._scan_cursor = start_cursor
+                    self._inbox_signal = True
+                elif not reached_eof:
+                    self._scan_cursor = start_cursor + self.SESSION_MAX_SCAN_ENTRIES
+                    self._inbox_signal = True
+                else:
+                    self._scan_cursor = 0
+
             if not eligible:
+                _finish_cursor(False)
                 return False, []
             eligible.sort(key=lambda item: item[0])
+            window_leftover = False
             if len(eligible) > self.SESSION_MAX_FILES_PER_PASS:
                 eligible = eligible[:self.SESSION_MAX_FILES_PER_PASS]
-                self._inbox_signal = True
+                window_leftover = True
             if discard:
                 for _, fpath, _ in eligible:
                     try:
                         os.remove(fpath)
                     except OSError:
                         pass
+                _finish_cursor(window_leftover)
                 return True, []
             cmds = []
             had_any = False
@@ -4579,7 +4790,7 @@ class App:
                     continue
                 file_cmds = self._parse_chunk_unbounded(text)
                 if cmds and len(cmds) + len(file_cmds) > self.SESSION_MAX_CMDS_PER_PASS:
-                    self._inbox_signal = True
+                    window_leftover = True
                     break
                 had_any = True
                 if not cmds and len(file_cmds) > self.SESSION_MAX_CMDS_PER_PASS:
@@ -4587,8 +4798,8 @@ class App:
                     tail = file_cmds[self.SESSION_MAX_CMDS_PER_PASS:]
                     log(f"session cmd pass deferred {len(tail)} of {len(file_cmds)} cmds in {name}")
                     cmds.extend(head)
-                    rem_text = "\n".join(json.dumps(c) for c in tail) + "\n"
                     try:
+                        rem_text = json.dumps({"cmds": tail}) + "\n"
                         _atomic_write_text(
                             fpath,
                             rem_text,
@@ -4597,17 +4808,18 @@ class App:
                             mode=0o600,
                             fsync=False,
                         )
-                    except OSError as e:
+                    except (OSError, RecursionError, ValueError, TypeError) as e:
                         log(f"session spool rewrite failed for {name}: {e}")
                         with contextlib.suppress(OSError):
                             os.remove(fpath)
-                    self._inbox_signal = True
+                    window_leftover = True
                     break
                 cmds.extend(file_cmds)
                 try:
                     os.remove(fpath)
                 except OSError:
                     pass
+            _finish_cursor(window_leftover)
             return had_any, cmds
         chunks = self._read_session_chunks(max_seq=max_seq)
         if not chunks:
@@ -4658,7 +4870,7 @@ class App:
                 self.report_tabs(note=False)
             return []
         first_nav = next(
-            (i for i, c in enumerate(cmds) if isinstance(c, dict) and c.get("cmd") in ("open", "new_tab", "switch_tab")),
+            (i for i, c in enumerate(cmds) if isinstance(c, dict) and c.get("cmd") in self._NAV_SESSION_CMDS),
             None,
         )
         if first_nav is None:
@@ -4667,6 +4879,10 @@ class App:
             if REPORT_TABS:
                 self.report_tabs(note=False)
             return []
+        if first_nav > 0:
+            self._set_modal_msg("Close this dialog first", 3)
+            if REPORT_TABS:
+                self.report_tabs(note=False)
         return cmds[first_nav:]
 
     def check_inbox(self):
@@ -4748,10 +4964,16 @@ class App:
             return False
         if isinstance(choice, tuple) and choice[0] == "_session_nav":
             nav_cmds = list(choice[1])
+            if nav_cmds:
+                pending = getattr(self, "_pending_nav_cmds", None)
+                if pending is None:
+                    self._pending_nav_cmds = list(nav_cmds)
+                else:
+                    pending.extend(nav_cmds)
             if defer_nav:
-                self._deferred_nav_cmds = nav_cmds
+                self._has_deferred_nav = True
                 return False
-            self._drain_pending_cmds(extra=nav_cmds, prepend=True)
+            self._drain_pending_cmds()
             return self.buf is not None
         action, arg = choice
         if action == "new":
@@ -4872,10 +5094,26 @@ class App:
             b = self.buf if p is self.pane else p.buf
             if b is None:
                 continue
+            leaves = t.layout.leaves()
+            rep_buf = b
             path = os.path.abspath(b.path)
             if os.path.realpath(path) == abbrev_real:
-                continue
-            leaves = t.layout.leaves()
+                other_buf = None
+                for leaf in leaves:
+                    lb = self.buf if leaf is self.pane else leaf.buf
+                    if lb is not None and os.path.realpath(lb.path) != abbrev_real:
+                        other_buf = lb
+                        break
+                if other_buf is not None:
+                    rep_buf = other_buf
+                    path = os.path.abspath(other_buf.path)
+                elif getattr(t, "last_note_path", None):
+                    rep_buf = None
+                    path = t.last_note_path
+                else:
+                    continue
+            else:
+                t.last_note_path = path
             dirty = False
             exam_left = ""
             for leaf in leaves:
@@ -4885,8 +5123,13 @@ class App:
                 if leaf.exam and not exam_left:
                     exam_left = format_exam_left(leaf.exam["end"] - time.time())
             title = os.path.splitext(os.path.basename(path))[0]
-            lines = [ln.strip() for ln in b.lines if ln.strip()][:3]
-            preview = "\n".join(lines)[:220]
+            if rep_buf is not None:
+                lines = [ln.strip() for ln in rep_buf.lines if ln.strip()][:3]
+                preview = "\n".join(lines)[:220]
+                oscola_count = self.tab_oscola_count(rep_buf)
+            else:
+                preview = ""
+                oscola_count = 0
             if idx == self.tab_index:
                 active_id = t.id
             items.append({
@@ -4897,7 +5140,7 @@ class App:
                 "pinned": bool(t.pinned),
                 "pane_count": len(leaves),
                 "exam_left": exam_left,
-                "oscola_count": self.tab_oscola_count(b),
+                "oscola_count": oscola_count,
                 "preview": preview,
             })
         def _encode_tabs(tab_items):
@@ -5134,21 +5377,33 @@ class App:
         self.tabs.remove(tab)
         self.tab_index = self.tabs.index(prev_tab)
         self.load_view(self.tabs[self.tab_index].pane)
-        nav_cmds = getattr(self, "_deferred_nav_cmds", None)
-        if nav_cmds:
-            self._deferred_nav_cmds = None
-            self._drain_pending_cmds(extra=nav_cmds, prepend=True)
+        if getattr(self, "_has_deferred_nav", False):
+            self._has_deferred_nav = False
+            self._drain_pending_cmds()
             return self.buf is not None
         return False
 
-    def close_tab(self, ref=None):
+    def close_tab(self, ref=None, fallback_path=None, fallback_pinned=False):
         idx = self.tab_index if ref is None else self._resolve_tab(ref)
         if idx is None:
             return False
-        if len(self.tabs) == 1:
-            self.say("This is the last open tab" if REPORT_TABS else "This is the only tab", 3)
-            return False
         target = self.tabs[idx]
+        if len(self.tabs) == 1:
+            if not fallback_path or not os.path.isfile(fallback_path):
+                self.say("This is the last open tab" if REPORT_TABS else "This is the only tab", 3)
+                return False
+            for p in target.layout.leaves():
+                b = self.buf if p is self.pane else p.buf
+                if b and b.dirty and not self.save_pane_buffer(p):
+                    return False
+            if not self.new_tab(fallback_path, pinned=bool(fallback_pinned)) or len(self.tabs) < 2:
+                return False
+            new_tab = self.tabs[self.tab_index]
+            if target in self.tabs:
+                self.tabs.remove(target)
+            self.tab_index = self.tabs.index(new_tab)
+            self.store_view()
+            return True
         other_bufs = {id(self.buf if p is self.pane else p.buf)
                       for j, t in enumerate(self.tabs) if j != idx for p in t.layout.leaves()}
         for p in target.layout.leaves():
@@ -5784,9 +6039,9 @@ class App:
         query, sel, off, pressed_on = "", 0, 0, None
         while True:
             pending = getattr(self, "_pending_nav_cmds", None)
-            if (allow_nav and pending and isinstance(pending[0], dict)
-                    and pending[0].get("cmd") in ("open", "new_tab", "switch_tab")):
-                return ("_session_nav", [pending.pop(0)])
+            if (allow_nav and pending
+                    and any(isinstance(c, dict) and c.get("cmd") in self._NAV_SESSION_CMDS for c in pending)):
+                return ("_session_nav", [])
             if allow_nav and (getattr(self, "_inbox_signal", False) or SESSION_FILE):
                 self._inbox_signal = False
                 nav = self._drain_modal_inbox(allow_nav=True)
@@ -6769,7 +7024,7 @@ class App:
         for _, rel, path in self.list_notes():
             real = os.path.realpath(path)
             name = os.path.basename(real)
-            if name.startswith(".") or not name.endswith(NOTE_EXTS):  # links too
+            if not is_note_name(name):  # links too
                 continue
             try:
                 st = os.stat(path)
@@ -7253,7 +7508,10 @@ class App:
         elif not same(self.buf.path):
             if not os.path.exists(ABBREV_FILE) or not any(same(b.path) for _, b in self.buffers()):
                 try:  # refresh the suggestions, unless the list is open with changes of yours
-                    text = open(ABBREV_FILE, encoding="utf-8").read() if os.path.exists(ABBREV_FILE) else ""
+                    try:
+                        text = _safe_read_text(ABBREV_FILE, tutorial=tut, root=NOTES_DIR)
+                    except FileNotFoundError:
+                        text = ""
                     suggested = abbreviation_suggestions([lines for _, _, lines in self.all_notes()],
                                                          self.abbreviations)
                     new = abbreviations_text(text, suggested)
@@ -8156,7 +8414,7 @@ def requested_note(req):
             and time.time() - float(req.get("time", 0)) < 120):
         return None
     path = resolve_note(req["note"])
-    if inside_notes(path) or (os.path.isfile(path) and path.endswith(NOTE_EXTS)):
+    if inside_notes(path) or (os.path.isfile(path) and path.lower().endswith(NOTE_EXTS)):
         return path
     log("ignored a request to open " + repr(path) + " (not a note)")
     return None
@@ -8319,7 +8577,7 @@ def main():
                     for dp, dirs, fns in os.walk(cand_dir):
                         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                         for fn in sorted(fns):
-                            if fn.endswith((".md", ".txt")) and not fn.startswith("."):
+                            if is_note_name(fn):
                                 p = os.path.join(dp, fn)
                                 collected.append((os.path.relpath(p, cand_dir), Buffer(p).lines))
                     title = f"{base_title} Exam Attack Sheet"
@@ -8336,7 +8594,7 @@ def main():
                 for dp, dirs, fns in os.walk(NOTES_DIR):
                     dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                     for fn in sorted(fns):
-                        if fn.endswith((".md", ".txt")) and not fn.startswith("."):
+                        if is_note_name(fn):
                             p = os.path.join(dp, fn)
                             collected.append((os.path.relpath(p, NOTES_DIR), Buffer(p).lines))
                 title = "Exam Attack Sheet"
