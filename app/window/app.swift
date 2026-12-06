@@ -459,6 +459,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         view?.perform(chord)
     }
 
+    private func sendStudySessionCommand(_ cmd: String) {
+        host?.sendSessionCommand(["cmd": cmd])
+        if let v = view { window?.makeFirstResponder(v) }
+    }
+
+    @objc func renumberFootnotes(_ sender: Any?) { sendStudySessionCommand("renumber_footnotes") }
+    @objc func checkIrac(_ sender: Any?) { sendStudySessionCommand("check_irac") }
+    @objc func exportAuthorityMatrix(_ sender: Any?) { sendStudySessionCommand("export_matrix") }
+    @objc func exportAttackSheet(_ sender: Any?) { sendStudySessionCommand("export_attack_sheet") }
+
     private func buildPaletteEntries() -> [CommandPaletteController.Entry] {
         var entries: [CommandPaletteController.Entry] = [
             .init(action: PaletteAction(id: "new-note", title: "New Note…", category: "Notes", shortcut: "⌘N", symbol: "doc.badge.plus")) { [weak self] in self?.newNote(nil) },
@@ -470,9 +480,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             .init(action: PaletteAction(id: "find", title: "Find in Note…", category: "Search", shortcut: "⌘F", symbol: "magnifyingglass")) { [weak self] in self?.sendEditor("cmd+f") },
             .init(action: PaletteAction(id: "replace", title: "Find and Replace…", category: "Search", shortcut: "⌥R", symbol: "arrow.2.squarepath")) { [weak self] in self?.sendEditor("opt+r") },
             .init(action: PaletteAction(id: "oscola", title: "Check OSCOLA…", category: "Study", shortcut: "⌥K", keywords: "citation slips", symbol: "checkmark.circle")) { [weak self] in self?.sendEditor("opt+k") },
+            .init(action: PaletteAction(id: "insert-footnote", title: "Insert Footnote", category: "Writing", shortcut: "⌥N", keywords: "oscola reference footnote", symbol: "text.badge.plus")) { [weak self] in self?.sendEditor("opt+n") },
+            .init(action: PaletteAction(id: "renumber-footnotes", title: "Renumber Footnotes", category: "Writing", shortcut: "", keywords: "oscola cross-reference", symbol: "list.number")) { [weak self] in self?.renumberFootnotes(nil) },
+            .init(action: PaletteAction(id: "check-irac", title: "Check IRAC Structure…", category: "Study", shortcut: "", keywords: "problem question issue rule application conclusion", symbol: "list.bullet.rectangle")) { [weak self] in self?.checkIrac(nil) },
             .init(action: PaletteAction(id: "todos", title: "Open To-dos…", category: "Study", shortcut: "⌥J", symbol: "checklist")) { [weak self] in self?.sendEditor("opt+j") },
             .init(action: PaletteAction(id: "cards", title: "Revision Cards…", category: "Study", shortcut: "⌥C", keywords: "flashcards active recall", symbol: "rectangle.stack")) { [weak self] in self?.sendEditor("opt+c") },
             .init(action: PaletteAction(id: "exam", title: "Exam / Essay Mode…", category: "Study", shortcut: "⌥X", keywords: "timer word limit", symbol: "clock")) { [weak self] in self?.sendEditor("opt+x") },
+            .init(action: PaletteAction(id: "export-matrix", title: "Export Case & Statute Matrix…", category: "Study", shortcut: "", keywords: "authority hub table markdown", symbol: "tablecells")) { [weak self] in self?.exportAuthorityMatrix(nil) },
+            .init(action: PaletteAction(id: "export-attack-sheet", title: "Export Exam Attack Sheet…", category: "Study", shortcut: "", keywords: "condense ratios highlights", symbol: "doc.text.magnifyingglass")) { [weak self] in self?.exportAttackSheet(nil) },
             .init(action: PaletteAction(id: "template", title: "Insert Template…", category: "Writing", shortcut: "^T", keywords: "irac brief statute", symbol: "doc.richtext")) { [weak self] in self?.sendEditor("ctrl+t") },
             .init(action: PaletteAction(id: "links", title: "Links & Backlinks…", category: "Writing", shortcut: "⌥L", symbol: "link")) { [weak self] in self?.sendEditor("opt+l") },
             .init(action: PaletteAction(id: "abbreviations", title: "Abbreviations…", category: "Writing", shortcut: "⌥A", symbol: "textformat.abc")) { [weak self] in self?.sendEditor("opt+a") },
@@ -609,6 +624,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case #selector(newTab(_:)): return host?.state == .running
         case #selector(closeTab(_:)): return host?.tabs.list.activePath != nil
         case #selector(closeSmart(_:)): return host?.state == .running
+        case #selector(renumberFootnotes(_:)), #selector(checkIrac(_:)),
+             #selector(exportAuthorityMatrix(_:)), #selector(exportAttackSheet(_:)):
+            return host?.state == .running
         case #selector(nextTab(_:)), #selector(previousTab(_:)): return (host?.tabs.list.tabs.count ?? 0) > 1
         case #selector(moreTransparent(_:)): return !reduceTransparency && transparency.enabled && transparency.canIncreaseTransparency
         case #selector(lessTransparent(_:)): return !reduceTransparency && transparency.enabled && transparency.canDecreaseTransparency
@@ -780,9 +798,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         add(notesMenu, "Outline… (^L)", #selector(sendShortcut(_:)), "", [], shortcut: "ctrl+l")
         notesMenu.addItem(.separator())
         add(notesMenu, "Check OSCOLA… (⌥K)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+k")
+        add(notesMenu, "Insert Footnote (⌥N)", #selector(sendShortcut(_:)), "f", [.command, .option], shortcut: "opt+n")
+        add(notesMenu, "Renumber Footnotes", #selector(renumberFootnotes(_:)))
+        add(notesMenu, "Check IRAC Structure…", #selector(checkIrac(_:)))
         add(notesMenu, "Open To-dos… (⌥J)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+j")
         add(notesMenu, "Revision Cards… (⌥C)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+c")
         add(notesMenu, "Exam / Essay Mode… (⌥X)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+x")
+        notesMenu.addItem(.separator())
+        add(notesMenu, "Export Case & Statute Matrix…", #selector(exportAuthorityMatrix(_:)))
+        add(notesMenu, "Export Exam Attack Sheet…", #selector(exportAttackSheet(_:)))
         notesMenu.addItem(.separator())
         add(notesMenu, "Find and Replace… (⌥R)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+r")
         add(notesMenu, "Abbreviations… (⌥A)", #selector(sendShortcut(_:)), "", [], shortcut: "opt+a")

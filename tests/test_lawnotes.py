@@ -4667,5 +4667,204 @@ class WorkspaceTabsTests(unittest.TestCase):
                     pass
 
 
+class LegalStudyTests(unittest.TestCase):
+    """Footnote guard, Authority Hub & Matrix, IRAC checker, and Attack-Sheet condenser."""
+
+    def _make_app(self, notes_dir):
+        scr = mock.Mock(getmaxyx=lambda: (35, 100), getch=lambda: -1)
+        with mock.patch("curses.has_colors", return_value=False), \
+             mock.patch("curses.raw"), \
+             mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
+            app = lawnotes.App(scr)
+        app.speller = None
+        return app
+
+    def test_insert_footnote_and_renumber_updates_refs_defs_and_cross_refs(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        note = os.path.join(notes_dir, "Essay.md")
+        with open(note, "w") as fh:
+            fh.write("# Essay\nFirst point.\nSecond point.\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "POSITIONS_FILE", os.path.join(TMP, "pos.json")):
+            app = self._make_app(notes_dir)
+            app.open(note)
+            app.buf.cy, app.buf.cx = 1, len("First point.")
+            app.insert_footnote()
+            self.assertEqual(app.buf.lines[1], "First point.[^1]")
+            self.assertEqual(app.buf.lines[-1], "[^1]: ")
+            self.assertEqual(app.buf.cy, len(app.buf.lines) - 1)
+            app.buf.lines[app.buf.cy] += "Donoghue v Stevenson [1932] AC 562."
+
+            app.buf.cy, app.buf.cx = 2, len("Second point.")
+            app.insert_footnote()
+            self.assertEqual(app.buf.lines[2], "Second point.[^2]")
+            self.assertEqual(app.buf.lines[-1], "[^2]: ")
+
+        raw_lines = [
+            "Alpha[^5] then Beta[^2].",
+            "",
+            "[^2]: Carlill v Carbolic Smoke Ball Co [1893] 1 QB 256.",
+            "[^5]: Donoghue v Stevenson [1932] AC 562; see (n 2) and later note.",
+        ]
+        renumbered, mapping = lawnotes.renumber_footnotes(raw_lines)
+        self.assertEqual(mapping, {5: 1, 2: 2})
+        self.assertEqual(renumbered[0], "Alpha[^1] then Beta[^2].")
+        self.assertEqual(renumbered[2], "[^1]: Donoghue v Stevenson [1932] AC 562; see (n 2) and later note.")
+        self.assertEqual(renumbered[3], "[^2]: Carlill v Carbolic Smoke Ball Co [1893] 1 QB 256.")
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "POSITIONS_FILE", os.path.join(TMP, "pos.json")):
+            app = self._make_app(notes_dir)
+            app.open(note)
+            app.buf.lines = list(raw_lines)
+            app.renumber_note_footnotes()
+            self.assertEqual(app.buf.lines[0], "Alpha[^1] then Beta[^2].")
+            app.buf.undo()
+            self.assertEqual(app.buf.lines[0], "Alpha[^5] then Beta[^2].")
+
+    def test_oscola_ibid_and_footnote_cross_reference_guards(self):
+        # Preserve OscolaTests standalone-definition behaviour
+        self.assertEqual(lawnotes.oscola_issues(["[^1]: Donoghue v Stevenson [1932] AC 562."]), [])
+        self.assertEqual(lawnotes.oscola_issues(["[^2]: ‘ibid.’"]), [])
+
+        issues = lawnotes.oscola_issues([
+            "Point A[^1], point B[^2], missing[^3], point C[^5].",
+            "",
+            "[^1]: ibid 565.",
+            "[^2]: Ibid.",
+            "[^4]: Orphan ref to (n 9) and forward (n 5).",
+            "[^5]: Later note.",
+        ])
+        msgs = [m[3] for m in issues]
+        self.assertIn("Cannot use ibid in footnote 1", msgs)
+        self.assertIn("Missing definition for footnote [^3]", msgs)
+        self.assertIn("Unused footnote definition [^4]", msgs)
+        self.assertIn("Broken footnote cross-reference (n 9)", msgs)
+        self.assertIn("Cross-reference (n 5) should point to an earlier footnote", msgs)
+
+        ambig = lawnotes.oscola_issues([
+            "One[^1], two[^2].",
+            "",
+            "[^1]: Donoghue v Stevenson [1932] AC 562; Caparo Industries plc v Dickman [1990] 2 AC 605.",
+            "[^2]: ibid.",
+        ])
+        self.assertTrue(any("Ambiguous ibid" in m[3] for m in ambig))
+
+    def test_authority_hub_matrix_statute_index_and_implicit_backlinks(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        donoghue = os.path.join(notes_dir, "Donoghue v Stevenson.md")
+        other = os.path.join(notes_dir, "Negligence.md")
+        with open(donoghue, "w") as fh:
+            fh.write("# Donoghue v Stevenson\nEstablished neighbour principle.\n")
+        with open(other, "w") as fh:
+            fh.write("# Duty of Care\nUnder Human Rights Act 1998, see Donoghue v Stevenson [1932] AC 562.\n")
+
+        with open(donoghue) as fh1, open(other) as fh2:
+            notes = [
+                (donoghue, "Donoghue v Stevenson.md", fh1.read().splitlines()),
+                (other, "Negligence.md", fh2.read().splitlines()),
+            ]
+        hub = lawnotes.authority_hub_entries(notes)
+        self.assertEqual([c["name"] for c in hub["cases"]], ["Donoghue v Stevenson"])
+        self.assertEqual(hub["cases"][0]["cite"], "[1932] AC 562")
+        self.assertEqual([s["name"] for s in hub["statutes"]], ["Human Rights Act 1998"])
+
+        md = lawnotes.authority_matrix_markdown(notes)
+        self.assertIn("| Donoghue v Stevenson | [1932] AC 562 | Donoghue v Stevenson.md, Negligence.md | 2 |", md)
+        self.assertIn("| Human Rights Act 1998 | Negligence.md | 1 |", md)
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "POSITIONS_FILE", os.path.join(TMP, "pos.json")):
+            app = self._make_app(notes_dir)
+            app.open(donoghue)
+            picked_index_titles = []
+
+            def fake_pick_index(title, build, *args, **kwargs):
+                picked_index_titles.extend(lbl for lbl, _ in build(""))
+                return None
+
+            with mock.patch.object(app, "pick", side_effect=fake_pick_index):
+                app.case_index()
+            self.assertTrue(any("[Statute] Human Rights Act 1998" in t for t in picked_index_titles))
+            self.assertTrue(any("Donoghue v Stevenson" in t for t in picked_index_titles))
+
+            picked_backlinks = []
+
+            def fake_pick_links(title, build, *args, **kwargs):
+                picked_backlinks.extend(lbl for lbl, _ in build(""))
+                return None
+
+            with mock.patch.object(app, "pick", side_effect=fake_pick_links):
+                app.backlinks()
+            self.assertTrue(any("[implicit] Negligence.md:2" in t for t in picked_backlinks))
+
+    def test_irac_checker_detects_missing_empty_uncited_and_brief_sections(self):
+        self.assertEqual(lawnotes.irac_issues(["# Lecture Notes", "Plain prose only."]), [])
+        clean_irac = [
+            "## Problem 1",
+            "### Issue",
+            "- Whether Alex owes Sam a duty of care.",
+            "### Rule",
+            "- Under Donoghue v Stevenson [1932] AC 562, a neighbour is owed reasonable care.",
+            "### Application",
+            "- Alex foresaw physical injury to Sam when selling defective ginger beer.",
+            "### Conclusion",
+            "- Therefore Alex owes a duty of care.",
+        ]
+        self.assertEqual(lawnotes.irac_issues(clean_irac), [])
+
+        flawed = [
+            "## Problem 1",
+            "### Issue",
+            "- ",
+            "### Rule",
+            "- Reasonable care must always be taken.",
+            "### Application",
+            "- Briefly yes.",
+        ]
+        msgs = [m[3] for m in lawnotes.irac_issues(flawed)]
+        self.assertIn("Missing Conclusion section", msgs)
+        self.assertIn("Empty Issue section", msgs)
+        self.assertIn("Rule section cites no case or statute", msgs)
+        self.assertIn("Application section is too brief", msgs)
+
+    def test_attack_sheet_condenser_and_cli_export(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        tort_dir = os.path.join(notes_dir, "Tort")
+        os.makedirs(tort_dir)
+        duty = os.path.join(tort_dir, "Duty.md")
+        with open(duty, "w") as fh:
+            fh.write(
+                "# Duty of Care\n"
+                "- **Ratio:** Foreseeability and proximity create ==a duty of care==.\n"
+                "- Donoghue v Stevenson [1932] AC 562 established the modern neighbour principle.\n"
+                "- Human Rights Act 1998 informs public authority claims.\n"
+            )
+        export_dir = tempfile.mkdtemp(dir=TMP)
+        with open(duty) as fh:
+            duty_lines = fh.read().splitlines()
+        md = lawnotes.condense_attack_sheet(
+            [("Duty.md", duty_lines)],
+            title="Tort Exam Attack Sheet",
+        )
+        self.assertIn("# Tort Exam Attack Sheet", md)
+        self.assertIn("==a duty of care==", md)
+        self.assertIn("Donoghue v Stevenson [1932] AC 562", md)
+        self.assertIn("Human Rights Act 1998", md)
+
+        env = dict(os.environ, LAWNOTES_DIR=notes_dir, LAWNOTES_EXPORT_DIR=export_dir,
+                   LAWNOTES_NO_UPDATE="1", LAWNOTES_SPELL="0")
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "lawnotes.py"), "--attack-sheet", "Tort"],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        out_path = proc.stdout.strip()
+        self.assertTrue(os.path.isfile(out_path))
+        with open(out_path, encoding="utf-8") as fh:
+            exported = fh.read()
+        self.assertIn("# Tort Exam Attack Sheet", exported)
+        self.assertIn("==a duty of care==", exported)
+
+
 if __name__ == "__main__":
     unittest.main()

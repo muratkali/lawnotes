@@ -541,6 +541,28 @@ HEADING_RE = re.compile(r"^(#{1,6})\s")
 COMMENT_RE = re.compile(r"(?:^|(?<=\s))//.*$")
 
 
+def _mask_code_and_comments(line):
+    """Replace inline code spans and // comments with spaces, keeping column offsets."""
+    clean = list(line)
+    pos = 0
+    while pos < len(line):
+        if line[pos] != "`":
+            pos += 1
+            continue
+        end = pos + 1
+        while end < len(line) and line[end] == "`":
+            end += 1
+        close = line.find(line[pos:end], end)
+        stop = len(line) if close < 0 else close + end - pos
+        clean[pos:stop] = " " * (stop - pos)
+        pos = stop
+    out = "".join(clean)
+    comment = COMMENT_RE.search(out)
+    if comment:
+        out = out[:comment.start()] + " " * (len(out) - comment.start())
+    return out
+
+
 def oscola_issues(lines):
     """Likely OSCOLA slips in one note: (line, start, end, problem, replacement)."""
     issues = []
@@ -549,25 +571,17 @@ def oscola_issues(lines):
     dotted_series = re.compile(r"\b(?:A\.C\.|Q\.B\.|W\.L\.R\.)(?!\w)")
     provision_stop = re.compile(r"\b(?:ss?|para)\.(?=\s*\d)")
     footnote = re.compile(r"^\s*\[\^[^\]]+\]:\s*\S")
+    fn_def = re.compile(r"^([ \t]*\[\^(\d+)\]:[ \t]*)(.*)$")
+    fn_ref = re.compile(r"\[\^(\d+)\](?!:)")
+    ibid_re = re.compile(r"\bibid\.?\b", re.I)
+    cross_ref_re = re.compile(r"\(\s*n\s+(\d+)\s*\)", re.I)
+
+    refs = {}
+    defs = {}
+    in_fence = False
 
     for i, line in enumerate(lines):
-        clean = list(line)
-        pos = 0
-        while pos < len(line):
-            if line[pos] != "`":
-                pos += 1
-                continue
-            end = pos + 1
-            while end < len(line) and line[end] == "`":
-                end += 1
-            close = line.find(line[pos:end], end)
-            stop = len(line) if close < 0 else close + end - pos
-            clean[pos:stop] = " " * (stop - pos)
-            pos = stop
-        clean = "".join(clean)
-        comment = COMMENT_RE.search(clean)
-        if comment:
-            clean = clean[:comment.start()] + " " * (len(clean) - comment.start())
+        clean = _mask_code_and_comments(line)
 
         for m in case_slip.finditer(clean):
             start, end = m.span(1)
@@ -589,7 +603,152 @@ def oscola_issues(lines):
         if footnote.match(clean) and not re.search(r"\.[\"'’”\])_*]*\s*$", clean):
             end = len(clean.rstrip())
             issues.append((i, end, end, "Add final full stop", "."))
+
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        dm = fn_def.match(clean)
+        if dm:
+            defs.setdefault(int(dm.group(2)), (i, dm.end(1), dm.group(3)))
+        else:
+            for rm in fn_ref.finditer(clean):
+                refs.setdefault(int(rm.group(1)), []).append((i, rm.start(), rm.end()))
+
+    if 1 in defs:
+        li, col, body = defs[1]
+        m = ibid_re.search(body)
+        if m:
+            issues.append((li, col + m.start(), col + m.end(), "Cannot use ibid in footnote 1", None))
+
+    for num, (li, col, body) in defs.items():
+        if num > 1:
+            m = ibid_re.search(body)
+            if m:
+                if (num - 1) in defs:
+                    prev_body = defs[num - 1][2]
+                    auth_count = len(list(CASE_RE.finditer(prev_body))) + len(list(STATUTE_RE.finditer(prev_body)))
+                    if auth_count >= 2:
+                        issues.append((li, col + m.start(), col + m.end(),
+                                       f"Ambiguous ibid: footnote {num - 1} cites multiple authorities", None))
+                elif refs:
+                    issues.append((li, col + m.start(), col + m.end(),
+                                   f"ibid has no preceding footnote {num - 1}", None))
+        for cm in cross_ref_re.finditer(body):
+            target = int(cm.group(1))
+            if target not in defs:
+                issues.append((li, col + cm.start(), col + cm.end(),
+                               f"Broken footnote cross-reference (n {target})", None))
+            elif target >= num:
+                issues.append((li, col + cm.start(), col + cm.end(),
+                               f"Cross-reference (n {target}) should point to an earlier footnote", None))
+
+    for num, occs in refs.items():
+        if num not in defs:
+            for li, s, e in occs:
+                issues.append((li, s, e, f"Missing definition for footnote [^{num}]", None))
+
+    if refs:
+        for num, (li, _, _) in defs.items():
+            if num not in refs:
+                marker_end = lines[li].find(":", 0) + 1
+                issues.append((li, 0, max(len(f"[^{num}]:"), marker_end), f"Unused footnote definition [^{num}]", None))
+
     return sorted(issues, key=lambda issue: (issue[0], issue[1]))
+
+
+def renumber_footnotes(lines):
+    """Renumber [^N] refs, [^N]: defs, and (n X) cross-references sequentially; return (lines, mapping)."""
+    fn_def = re.compile(r"^([ \t]*\[\^)(\d+)(\]:)")
+    fn_ref = re.compile(r"\[\^(\d+)\](?!:)")
+    cross_ref = re.compile(r"(\(\s*n\s+)(\d+)(\s*\))", re.I)
+
+    ref_order = []
+    def_order = []
+    seen_ref = set()
+    seen_def = set()
+    in_fence = False
+
+    for line in lines:
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        clean = _mask_code_and_comments(line)
+        dm = fn_def.match(clean)
+        if dm:
+            n = int(dm.group(2))
+            if n not in seen_def:
+                seen_def.add(n)
+                def_order.append(n)
+        else:
+            for rm in fn_ref.finditer(clean):
+                n = int(rm.group(1))
+                if n not in seen_ref:
+                    seen_ref.add(n)
+                    ref_order.append(n)
+
+    ordered = ref_order + [n for n in def_order if n not in seen_ref]
+    mapping = {old: idx + 1 for idx, old in enumerate(ordered)}
+    if not mapping:
+        return list(lines), mapping
+
+    out = []
+    in_fence = False
+    for line in lines:
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        clean = _mask_code_and_comments(line)
+        dm = fn_def.match(clean)
+        if dm:
+            old_n = int(dm.group(2))
+            new_n = mapping.get(old_n, old_n)
+            prefix = dm.group(1) + str(new_n) + dm.group(3)
+            rest = line[dm.end(3):]
+            rest_clean = clean[dm.end(3):]
+            spans = [(m.start(2), m.end(2), str(mapping[int(m.group(2))]))
+                     for m in cross_ref.finditer(rest_clean) if int(m.group(2)) in mapping]
+            for s, e, rep in reversed(spans):
+                rest = rest[:s] + rep + rest[e:]
+            out.append(prefix + rest)
+        else:
+            spans = [(m.start(1), m.end(1), str(mapping[int(m.group(1))]))
+                     for m in fn_ref.finditer(clean) if int(m.group(1)) in mapping]
+            new_line = line
+            for s, e, rep in reversed(spans):
+                new_line = new_line[:s] + rep + new_line[e:]
+            out.append(new_line)
+
+    # Sort contiguous footnote definition blocks (outside fences) by their new number
+    sorted_out = []
+    in_fence = False
+    i = 0
+    while i < len(out):
+        if FENCE_RE.match(out[i]):
+            in_fence = not in_fence
+            sorted_out.append(out[i])
+            i += 1
+            continue
+        if not in_fence and fn_def.match(out[i]):
+            j = i
+            while j < len(out) and not FENCE_RE.match(out[j]) and fn_def.match(out[j]):
+                j += 1
+            block = out[i:j]
+            block.sort(key=lambda l: int(fn_def.match(l).group(2)))
+            sorted_out.extend(block)
+            i = j
+            continue
+        sorted_out.append(out[i])
+        i += 1
+
+    return sorted_out, mapping
 # Highlighted text: ==like this== (exported as a yellow highlight in Word)
 MARK_RE = re.compile(r"==(?=\S).+?(?<=\S)==")
 # A link to another note: [[Folder/Name]], [[Folder/Name#Heading]], [[Folder/Name|shown text]];
@@ -1721,6 +1880,203 @@ def tables_markdown(found):
     return "\n".join(out)
 
 
+def authority_hub_entries(notes):
+    """Collect every case and statutory/treaty authority across notes: {'cases': [...], 'statutes': [...]}."""
+    cases = {}
+    statutes = {}
+    for path, rel, lines in notes:
+        for i, line in enumerate(lines):
+            clean = COMMENT_RE.sub("", line)
+            for m in CASE_RE.finditer(clean):
+                name = re.sub(r"\bv\.(?=\s)", "v", " ".join(m.group().split()))
+                key = name.lower().replace("’", "'")
+                entry = cases.setdefault(key, {"kind": "case", "name": name, "cite": "", "hits": []})
+                if not entry["cite"]:
+                    rest = clean[m.end():]
+                    cm = CITE_RE.match(clean, m.end() + len(rest) - len(rest.lstrip(" ,*_")))
+                    if cm:
+                        cite = " ".join(cm.group().split())
+                        entry["cite"] = re.sub(r"\b(?:[A-Z]\.){2,}", lambda d: d.group().replace(".", ""), cite)
+                entry["hits"].append((path, rel, i, m.start(), len(m.group())))
+            for m in STATUTE_RE.finditer(clean):
+                text = " ".join(m.group().split())
+                key = text.lower().replace("’", "'")
+                entry = statutes.setdefault(key, {"kind": "statute", "name": text, "cite": "", "hits": []})
+                entry["hits"].append((path, rel, i, m.start(), len(m.group())))
+    sort_fn = lambda e: (_sort_key(e["name"]), e["name"].lower())
+    return {
+        "cases": sorted(cases.values(), key=sort_fn),
+        "statutes": sorted(statutes.values(), key=sort_fn),
+    }
+
+
+def authority_matrix_markdown(notes, title="Case & Statute Matrix"):
+    """Markdown matrix mapping every case and statute to the notes citing it."""
+    hub = authority_hub_entries(notes)
+    esc = lambda s: re.sub(r"\s+", " ", str(s)).strip().replace("|", "\\|")
+    out = [f"# {title}", ""]
+    if not hub["cases"] and not hub["statutes"]:
+        out.append("_No cases or legislation found._")
+        return "\n".join(out)
+    if hub["cases"]:
+        out += ["## Cases", "", "| Case | Citation | Notes | Mentions |", "| --- | --- | --- | --- |"]
+        for c in hub["cases"]:
+            seen = list(dict.fromkeys(h[1] for h in c["hits"]))
+            out.append(f"| {esc(c['name'])} | {esc(c['cite'] or '—')} | {esc(', '.join(seen))} | {len(c['hits'])} |")
+        out.append("")
+    if hub["statutes"]:
+        out += ["## Legislation", "", "| Statute / Provision | Notes | Mentions |", "| --- | --- | --- |"]
+        for s in hub["statutes"]:
+            seen = list(dict.fromkeys(h[1] for h in s["hits"]))
+            out.append(f"| {esc(s['name'])} | {esc(', '.join(seen))} | {len(s['hits'])} |")
+        out.append("")
+    return "\n".join(out)
+
+
+def irac_issues(lines):
+    """Inspect Problem Question / IRAC sections for missing, empty, or uncited elements."""
+    stage_re = re.compile(r"^(?:#{1,6}\s+|[-*]\s+\*\*|\*\*)(Issue|Rule|Application|Conclusion)\b", re.I)
+    prob_re = re.compile(r"^#{1,2}\s+(?:Problem|Question|Q\d+)\b", re.I)
+    in_fence = False
+    prob_starts = []
+    has_any_stage = False
+
+    for i, line in enumerate(lines):
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if prob_re.match(line):
+            prob_starts.append(i)
+        if stage_re.match(line):
+            has_any_stage = True
+
+    if not prob_starts and not has_any_stage:
+        return []
+
+    blocks = []
+    if prob_starts:
+        for idx, start in enumerate(prob_starts):
+            end = prob_starts[idx + 1] if idx + 1 < len(prob_starts) else len(lines)
+            blocks.append((start, end))
+    else:
+        blocks.append((0, len(lines)))
+
+    issues = []
+    stages = ("Issue", "Rule", "Application", "Conclusion")
+    for start, end in blocks:
+        found = {}
+        stage_lines = []
+        in_fence = False
+        for i in range(start, end):
+            line = lines[i]
+            if FENCE_RE.match(line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            sm = stage_re.match(line)
+            if sm:
+                sname = sm.group(1).capitalize()
+                found.setdefault(sname, []).append(i)
+                stage_lines.append((sname, i))
+
+        for sname in stages:
+            if sname not in found:
+                issues.append((start, 0, len(lines[start]), f"Missing {sname} section"))
+
+        for pos, (sname, si) in enumerate(stage_lines):
+            seg_end = stage_lines[pos + 1][1] if pos + 1 < len(stage_lines) else end
+            first = stage_re.sub("", lines[si], count=1).lstrip(":* ").strip()
+            body_parts = [first] if first else []
+            fence = False
+            for j in range(si + 1, seg_end):
+                l = lines[j]
+                if FENCE_RE.match(l):
+                    fence = not fence
+                    continue
+                if fence:
+                    continue
+                c = COMMENT_RE.sub("", l).strip()
+                c = re.sub(r"^[-*+]\s*$", "", c)
+                if c:
+                    body_parts.append(c)
+            body = "\n".join(body_parts).strip()
+            if not body:
+                issues.append((si, 0, len(lines[si]), f"Empty {sname} section"))
+                continue
+            if sname == "Rule":
+                if not (CASE_RE.search(body) or STATUTE_RE.search(body) or CITE_RE.search(body)):
+                    issues.append((si, 0, len(lines[si]), "Rule section cites no case or statute"))
+            elif sname == "Application":
+                if len(re.findall(r"\b[\w'’]+\b", body)) < 5:
+                    issues.append((si, 0, len(lines[si]), "Application section is too brief"))
+    return sorted(issues, key=lambda item: (item[0], item[1]))
+
+
+def condense_attack_sheet(notes, title=None):
+    """Condense highlights, ratio/rule bullets, and authorities from notes into a compact exam sheet."""
+    rule_re = re.compile(r"^\s*[-*]\s+\*\*(?:Ratio|Held|Principle|Rule|Test|Key terms|Purpose):?\*\*\s*(.+)$", re.I)
+    bullet_re = re.compile(r"^\s*[-*]\s+(.+)$")
+    out = [f"# {title or 'Exam Attack Sheet'}", ""]
+    any_content = False
+
+    for item in notes:
+        rel, lines = item[-2], item[-1]
+        note_name = os.path.splitext(rel)[0]
+        highlights = []
+        seen_hi = set()
+        rules = []
+        seen_ru = set()
+        in_fence = False
+        for line in lines:
+            if FENCE_RE.match(line):
+                in_fence = not in_fence
+                continue
+            if in_fence or FOOTNOTE_DEF_RE.match(line):
+                continue
+            clean = COMMENT_RE.sub("", line)
+            for hm in MARK_RE.finditer(clean):
+                txt = " ".join(hm.group()[2:-2].split())
+                if txt and txt not in seen_hi:
+                    seen_hi.add(txt)
+                    highlights.append(txt)
+            rm = rule_re.match(clean)
+            if rm and rm.group(1).strip():
+                txt = " ".join(clean.strip().split())
+                if txt not in seen_ru:
+                    seen_ru.add(txt)
+                    rules.append(txt.lstrip("-* ").strip())
+            else:
+                bm = bullet_re.match(clean)
+                if bm and CASE_RE.search(bm.group(1)):
+                    rest_words = re.findall(r"\b\w+\b", CITE_RE.sub(" ", CASE_RE.sub(" ", bm.group(1))))
+                    if len(rest_words) >= 3:
+                        txt = " ".join(bm.group(1).split())
+                        if txt not in seen_ru:
+                            seen_ru.add(txt)
+                            rules.append(txt)
+        found = authorities(lines)
+        auth_items = [f"{name} {cite}".strip() for _, items in found["cases"] for name, cite in items]
+        auth_items += [it for _, items in found["legislation"] for it in items]
+        auth_items = list(dict.fromkeys(auth_items))
+        if not (highlights or rules or auth_items):
+            continue
+        any_content = True
+        out += [f"## {note_name}", ""]
+        if highlights:
+            out += ["### Highlights", ""] + [f"- =={h}==" for h in highlights] + [""]
+        if rules:
+            out += ["### Rules & Ratios", ""] + [f"- {r}" for r in rules] + [""]
+        if auth_items:
+            out += ["### Key Authorities", ""] + [f"- {a}" for a in auth_items] + [""]
+
+    if not any_content:
+        out.append("_No highlights, ratios, or authorities found._")
+    return "\n".join(out)
+
+
 def compiled_helper(name):
     """A small Swift helper shipped as app/<name>.swift, compiled once into the cache."""
     if HELPERS_DIR:  # the Mac app ships them built, and must never start the compiler
@@ -2638,6 +2994,7 @@ HELP = [
     ("Shift+Enter", "New line under the same bullet, without a new bullet. Option+Enter does the same."),
     ("Tab", "At the end of 3 or more letters starting a case name, complete its name and most used citation. Choose from a list if several match; Esc leaves your text. Otherwise indent a bullet or add four spaces. Shift+Tab outdents. Selected lines indent / outdent together. ^Z undoes a completion."),
     ("^T", "Insert a template: case brief, problem question (IRAC), statute, essay plan, lecture notes."),
+    ("Option+N", "Insert the next numbered footnote [^N] at the cursor and jump to its definition at the bottom of the note."),
     ("^W", "Spelling: on a misspelt word the status bar shows the correction; ^W makes it, ^W again tries the next suggestion, then the full list (add to your dictionary, ignore). Away from one, ^W goes to the next mistake."),
     ("#", "Searching"),
     ("^P", "Search all notes: every line that mentions what you type, in every note. Enter jumps there."),
@@ -2773,6 +3130,11 @@ COMMANDS = [
     Command(("pin-tab",), "pin_tab", "Pin / unpin tab"),
     Command(("duplicate-tab",), "duplicate_tab", "Duplicate tab"),
     Command(("close-other-tabs",), "close_other_tabs", "Close other tabs"),
+    Command(("footnote",), "insert_footnote", "Insert footnote", "Option+N"),
+    Command(("renumber-footnotes",), "renumber_note_footnotes", "Renumber footnotes"),
+    Command(("check-irac",), "check_irac", "Check IRAC structure"),
+    Command(("export-matrix",), "export_authority_matrix", "Export case & statute matrix"),
+    Command(("export-attack-sheet",), "export_attack_sheet", "Export exam attack sheet"),
     Command(("palette",), "command_palette", "Command palette…", "Option+P"),
 ]
 COMMAND_BY_KEY = {key: c for c in COMMANDS for key in c.keys}
@@ -3257,6 +3619,14 @@ class App:
             self.close_other_tabs(target)
         elif name == "duplicate_tab":
             self.duplicate_tab(target)
+        elif name == "renumber_footnotes":
+            self.renumber_note_footnotes()
+        elif name == "check_irac":
+            self.check_irac()
+        elif name == "export_matrix":
+            self.export_authority_matrix()
+        elif name == "export_attack_sheet":
+            self.export_attack_sheet()
 
     def _consume_session_file(self):
         if not SESSION_FILE:
@@ -4182,7 +4552,7 @@ class App:
             first = self.get_key()
             if first in ("\r", "\n"):
                 return ("key", "shift-enter")  # Option+Enter on terminals using Option as Meta
-            if first in ("b", "f", "e", "d", "D", "w", "o", "h", "t", "c", "r", "l", "a", "j", "k", "x", "p", "\x7f", "\x08"):
+            if first in ("b", "f", "e", "d", "D", "w", "o", "h", "t", "c", "r", "l", "a", "j", "k", "x", "p", "n", "\x7f", "\x08"):
                 return ("alt", first)
             if isinstance(first, int):  # Esc + an arrow curses already decoded: Option+arrow
                 return ("key", OPTION_ARROWS.get(first))
@@ -4644,6 +5014,59 @@ class App:
         if choice:
             self.goto(b.path, choice[0], choice[1])
 
+    def insert_footnote(self):
+        """Option+N: insert the next numbered footnote [^N] and jump to its bottom definition."""
+        b = self.buf
+        existing = [int(m.group(1)) for line in b.lines for m in re.finditer(r"\[\^(\d+)\]", line)]
+        next_n = (max(existing) + 1) if existing else 1
+        ref = f"[^{next_n}]"
+        defn = f"[^{next_n}]: "
+        b.checkpoint("footnote")
+        line = b.lines[b.cy]
+        b.lines[b.cy] = line[:b.cx] + ref + line[b.cx:]
+        while len(b.lines) > 1 and not b.lines[-1].strip():
+            b.lines.pop()
+        if b.lines and FOOTNOTE_DEF_RE.match(b.lines[-1]):
+            b.lines.append(defn)
+        else:
+            b.lines.extend(["", defn])
+        b.cy = len(b.lines) - 1
+        b.cx = len(b.lines[b.cy])
+        self.want_x = None
+        self.say(f"Inserted footnote {ref}", 3)
+
+    def renumber_note_footnotes(self):
+        """Renumber all footnotes and OSCOLA (n X) cross-references sequentially from 1."""
+        b = self.buf
+        new_lines, mapping = renumber_footnotes(b.lines)
+        if not mapping:
+            self.say("No numbered footnotes found in this note")
+            return
+        if new_lines == b.lines:
+            self.say("Footnotes are already numbered in order")
+            return
+        b.checkpoint("renumber-footnotes")
+        b.lines = new_lines
+        b.cy = min(b.cy, len(b.lines) - 1)
+        b.cx = min(b.cx, len(b.lines[b.cy]))
+        self.want_x = None
+        self.say(f"Renumbered {len(mapping)} footnote{'s' * (len(mapping) != 1)}")
+
+    def check_irac(self):
+        """Check Problem Question / IRAC structure for missing, empty, or uncited sections."""
+        b = self.buf
+        issues = irac_issues(b.lines)
+        if not issues:
+            self.say("No IRAC gaps found in this note")
+            return
+        items = [(f"{i + 1}  {msg}  {self.snippet(b.lines[i], col, max(1, end - col))}", (i, col))
+                 for i, col, end, msg in issues]
+        choice = self.pick(f"IRAC check — {len(items)} item{'s' * (len(items) != 1)}",
+                           lambda q: [it for it in items if all(w in it[0].lower() for w in q.lower().split())],
+                           enter="jump")
+        if choice:
+            self.goto(b.path, choice[0], choice[1])
+
     @staticmethod
     def snippet(line, j, n):
         a = max(0, j - 30)
@@ -4832,14 +5255,21 @@ class App:
         return True
 
     def case_index(self):
-        entries = self.case_entries()
+        case_entries = self.case_entries()
+        statutes = authority_hub_entries(self.all_notes())["statutes"]
+        statute_entries = []
+        for s in statutes:
+            n_notes = len({h[1] for h in s["hits"]})
+            label = f"[Statute] {s['name']}   · {n_notes} note{'s' * (n_notes != 1)}"
+            statute_entries.append((label, s))
+        entries = list(case_entries) + statute_entries
 
         def build(query):
             words = query.lower().split()
             return [e for e in entries if all(w in e[0].lower() for w in words)]
 
-        c = self.pick(f"Case index — {len(entries)} cases across all notes", build,
-                      "No cases found yet. Case names like  Donoghue v Stevenson  are picked up automatically.",
+        c = self.pick(f"Case index — {len(case_entries)} cases, {len(statute_entries)} statutes across all notes", build,
+                      "No cases or statutes found yet. Case names like  Donoghue v Stevenson  are picked up automatically.",
                       enter="open")
         if not c:
             return
@@ -5337,9 +5767,14 @@ class App:
             ("Find in note…", "Search", "^F", "\x06"),
             ("Find and replace…", "Search", "Option+R", "replace"),
             ("Check OSCOLA…", "Study", "Option+K", "oscola"),
+            ("Insert footnote", "Writing", "Option+N", "footnote"),
+            ("Renumber footnotes", "Writing", "", "renumber-footnotes"),
+            ("Check IRAC structure…", "Study", "", "check-irac"),
             ("Open to-dos…", "Study", "Option+J", "todos"),
             ("Revision cards…", "Study", "Option+C", "cards"),
             ("Exam / essay timer…", "Study", "Option+X", "exam"),
+            ("Export Case & Statute Matrix…", "Study", "", "export-matrix"),
+            ("Export Exam Attack Sheet…", "Study", "", "export-attack-sheet"),
             ("Insert template…", "Writing", "^T", "\x14"),
             ("Notes linking here…", "Writing", "Option+L", "links"),
             ("Abbreviations…", "Writing", "Option+A", "abbreviations"),
@@ -5518,14 +5953,49 @@ class App:
             return
         index = link_index(rel for _, rel, _ in notes)
         items = []
+        seen_lines = set()
         for path, rel, lines in notes:
             for i, line in enumerate(lines):
                 if "[[" not in line:
                     continue
                 for m in LINK_RE.finditer(line):
                     if link_matches(m.group(1), index) == [mine]:
+                        seen_lines.add((os.path.realpath(path), i))
                         items.append((f"{rel}:{i + 1}   {self.snippet(line, m.start(), len(m.group()))}",
                                       (path, i, m.start())))
+        # Implicit mentions of any case or statute named in this note's title or headings
+        featured = set()
+        probe_lines = [link_name(mine)] + [l for l in self.buf.lines if HEADING_RE.match(l)]
+        for probe in probe_lines:
+            clean = COMMENT_RE.sub("", probe)
+            for m in CASE_RE.finditer(clean):
+                featured.add(("case", re.sub(r"\bv\.(?=\s)", "v", " ".join(m.group().split())).lower().replace("’", "'")))
+            for m in STATUTE_RE.finditer(clean):
+                featured.add(("statute", " ".join(m.group().split()).lower().replace("’", "'")))
+        if featured:
+            for path, rel, lines in notes:
+                if os.path.realpath(path) == me:
+                    continue
+                for i, line in enumerate(lines):
+                    if (os.path.realpath(path), i) in seen_lines:
+                        continue
+                    clean = COMMENT_RE.sub("", line)
+                    matched = None
+                    for m in CASE_RE.finditer(clean):
+                        key = ("case", re.sub(r"\bv\.(?=\s)", "v", " ".join(m.group().split())).lower().replace("’", "'"))
+                        if key in featured:
+                            matched = m
+                            break
+                    if not matched:
+                        for m in STATUTE_RE.finditer(clean):
+                            key = ("statute", " ".join(m.group().split()).lower().replace("’", "'"))
+                            if key in featured:
+                                matched = m
+                                break
+                    if matched:
+                        seen_lines.add((os.path.realpath(path), i))
+                        items.append((f"[implicit] {rel}:{i + 1}   {self.snippet(line, matched.start(), len(matched.group()))}",
+                                      (path, i, matched.start())))
         count = len({it[1][0] for it in items})
         choice = self.pick(f"Notes linking here — {count} note{'s' * (count != 1)} link to {link_name(mine)}",
                            lambda q: [it for it in items if all(w in it[0].lower() for w in q.lower().split())],
@@ -5633,6 +6103,40 @@ class App:
             notes.append((name, lines))
         return notes
 
+    def _write_markdown_export(self, name, content, label):
+        self.safe_save()
+        try:
+            def render(tmp):
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(content)
+            out, reason = write_export(name, "md", render)
+            self.say(os.path.basename(out) + " saved" + (": " + reason if reason else ""), 10)
+            log(f"exported {label}")
+            return out
+        except OSError as e:
+            self.say(f"Export failed: {e}", 12)
+            return None
+
+    def export_authority_matrix(self):
+        """Export a Case & Statute Matrix across all notes to Markdown."""
+        notes = self.all_notes()
+        md = authority_matrix_markdown(notes)
+        return self._write_markdown_export("Case and Statute Matrix", md, "authority matrix")
+
+    def export_attack_sheet(self):
+        """Condense highlights, rules/ratios, and authorities from the active folder or all notes."""
+        folder = note_folder(self.buf.path)
+        if folder:
+            notes = self.folder_notes(folder)
+            if not notes:
+                self.say(f"No notes in {folder}", 8)
+                return None
+            md = condense_attack_sheet(notes, title=f"{folder} Exam Attack Sheet")
+            return self._write_markdown_export(f"{folder} Attack Sheet", md, f"{folder} attack sheet")
+        notes = [(rel, lines) for _, rel, lines in self.all_notes()]
+        md = condense_attack_sheet(notes, title="Exam Attack Sheet")
+        return self._write_markdown_export("Exam Attack Sheet", md, "attack sheet")
+
     def export(self):
         formats = (
             ("Word document (.docx) — footnotes stay footnotes", ("docx", False)),
@@ -5645,11 +6149,19 @@ class App:
         label = f"Revision pack: every note in {folder}" if folder else ""
         if folder:
             items.append((label, ("pack",)))
+        items.append(("Case & Statute Matrix (.md) — every note", ("matrix",)))
+        items.append(("Exam Attack Sheet (.md) — condensed rules & highlights", ("attack",)))
         # At 40 columns a long folder is cut off the row, so the guide (which wraps) repeats it.
         guide = label if len(label) > 38 else ""
         choice = self.pick("Export this note — saved to " + EXPORT_DIR.replace(os.path.expanduser("~"), "~", 1),
                            lambda q: [it for it in items if q.lower() in it[0].lower()], guide=guide, enter="export")
         if not choice:
+            return
+        if choice[0] == "matrix":
+            self.export_authority_matrix()
+            return
+        if choice[0] == "attack":
+            self.export_attack_sheet()
             return
         notes = None
         if choice[0] == "pack":
@@ -6014,7 +6526,7 @@ class App:
                 return {"b": "word-left", "f": "word-right", "e": "export", "d": "split-right",
                         "D": "split-down", "w": "close-pane", "o": "next-pane", "h": "highlight", "t": "themes",
                         "c": "cards", "r": "replace", "l": "links", "a": "abbreviations", "j": "todos",
-                        "k": "oscola", "x": "exam", "p": "palette",
+                        "k": "oscola", "x": "exam", "p": "palette", "n": "footnote",
                         "\x7f": "delete-word-left", "\x08": "delete-word-left"}[r[1]]
             return r[1]  # a curses key, a name, or None for keys we don't use
         if key == curses.KEY_MOUSE:
@@ -6486,6 +6998,50 @@ def main():
         try:
             note = resolve_note(args[1])
             print(export_note(note, Buffer(note).lines, args[2], tables=len(args) == 4))
+        except (ExportError, ValueError, OSError) as e:
+            print(f"lawnotes: {e}", file=sys.stderr)
+            sys.exit(1)
+        return
+    if args and args[0] == "--attack-sheet":
+        if len(args) > 2:
+            print("usage: lawnotes --attack-sheet [NOTE_OR_FOLDER]", file=sys.stderr)
+            sys.exit(2)
+        try:
+            if len(args) == 2:
+                arg = args[1]
+                cand_dir = arg if os.path.isdir(arg) else os.path.join(NOTES_DIR, arg)
+                if os.path.isdir(cand_dir):
+                    base_title = os.path.basename(os.path.abspath(cand_dir)) or "Folder"
+                    collected = []
+                    for dp, _, fns in os.walk(cand_dir):
+                        for fn in sorted(fns):
+                            if fn.endswith((".md", ".txt")):
+                                p = os.path.join(dp, fn)
+                                collected.append((os.path.relpath(p, cand_dir), Buffer(p).lines))
+                    title = f"{base_title} Exam Attack Sheet"
+                    out_name = f"{base_title} Attack Sheet"
+                else:
+                    note = resolve_note(arg)
+                    rel = os.path.relpath(note, NOTES_DIR) if inside_notes(note) else os.path.basename(note)
+                    collected = [(rel, Buffer(note).lines)]
+                    stem = os.path.splitext(os.path.basename(note))[0]
+                    title = f"{stem} Exam Attack Sheet"
+                    out_name = f"{stem} Attack Sheet"
+            else:
+                collected = []
+                for dp, _, fns in os.walk(NOTES_DIR):
+                    for fn in sorted(fns):
+                        if fn.endswith((".md", ".txt")):
+                            p = os.path.join(dp, fn)
+                            collected.append((os.path.relpath(p, NOTES_DIR), Buffer(p).lines))
+                title = "Exam Attack Sheet"
+                out_name = "Exam Attack Sheet"
+            md = condense_attack_sheet(collected, title=title)
+            def _write_md(tmp):
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(md)
+            out, _ = write_export(out_name, "md", _write_md)
+            print(out)
         except (ExportError, ValueError, OSError) as e:
             print(f"lawnotes: {e}", file=sys.stderr)
             sys.exit(1)
