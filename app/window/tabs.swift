@@ -5,22 +5,63 @@
 // active tab goes.
 import Foundation
 
+struct ReportedTab: Codable, Equatable, Sendable {
+    var id: String
+    var path: String
+    var title: String
+    var dirty: Bool
+    var pinned: Bool
+    var paneCount: Int
+    var examLeft: String
+    var oscolaCount: Int
+    var preview: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, title, dirty, pinned, preview
+        case paneCount = "pane_count"
+        case examLeft = "exam_left"
+        case oscolaCount = "oscola_count"
+    }
+}
+
+struct TabsReport: Codable, Equatable, Sendable {
+    var active: String
+    var tabs: [ReportedTab]
+}
+
 struct TabEntry: Equatable, Sendable {
     var path: String
     var key: String           // the resolved path: two spellings of one file are one tab
+    var id: String = ""       // Python tab id when reported via OSC 7770; empty when dormant / OSC 7 only
+    var dirty: Bool = false
+    var pinned: Bool = false
+    var paneCount: Int = 1
+    var examLeft: String = ""
+    var oscolaCount: Int = 0
+    var preview: String = ""
+
+    var pillKey: String { id.isEmpty ? "k:" + key : "id:" + id }
 }
 
 struct TabList: Equatable, Sendable {
     var tabs: [TabEntry] = []
     var active: String?       // a key
+    var activeID: String?     // live tab id when OSC 7770 is active
     fileprivate var stamps: [String: Int] = [:]   // key -> when it was last active; the lowest is dropped at the cap
     fileprivate var clock = 0
 
     func index(of key: String) -> Int? { tabs.firstIndex { $0.key == key } }
-    var activePath: String? { active.flatMap { k in tabs.first { $0.key == k }?.path } }
+    func index(ofID id: String) -> Int? { !id.isEmpty ? tabs.firstIndex { $0.id == id } : nil }
+    func matchIndex(_ idOrPathKey: String) -> Int? { index(ofID: idOrPathKey) ?? index(of: idOrPathKey) }
+    var activeEntry: TabEntry? {
+        if let aid = activeID, let e = tabs.first(where: { $0.id == aid }) { return e }
+        return active.flatMap { k in tabs.first { $0.key == k } }
+    }
+    var activePath: String? { activeEntry?.path }
 
-    fileprivate mutating func touch(_ key: String) {
+    fileprivate mutating func touch(_ key: String, id: String? = nil) {
         active = key
+        activeID = id
         clock += 1
         stamps[key] = clock
     }
@@ -67,25 +108,143 @@ struct TabBook: Sendable {
     }
 
     /// Make a tab that is on the strip the active one (without a report from the editor).
-    mutating func activate(_ path: String) {
-        let k = Self.key(path)
-        edit { l in if l.index(of: k) != nil { l.touch(k) } }
+    mutating func activate(_ pathOrID: String) {
+        let k = Self.key(pathOrID)
+        edit { l in
+            if let i = l.index(ofID: pathOrID) ?? l.index(of: k) {
+                let entry = l.tabs[i]
+                l.touch(entry.key, id: entry.id.isEmpty ? nil : entry.id)
+            }
+        }
+    }
+
+    /// Reconcile a full OSC 7770 workspace-tab report from Python while preserving dormant restored tabs and order.
+    mutating func applyReport(_ report: TabsReport) {
+        edit { l in
+            var reportEntries: [TabEntry] = report.tabs.map { r in
+                TabEntry(
+                    path: r.path,
+                    key: Self.key(r.path),
+                    id: r.id,
+                    dirty: r.dirty,
+                    pinned: r.pinned,
+                    paneCount: max(1, r.paneCount),
+                    examLeft: r.examLeft,
+                    oscolaCount: max(0, r.oscolaCount),
+                    preview: r.preview
+                )
+            }
+            var usedIDs = Set<String>()
+            var byID = [String: TabEntry]()
+            var byKey = [String: [TabEntry]]()
+            for entry in reportEntries {
+                byID[entry.id] = entry
+                byKey[entry.key, default: []].append(entry)
+            }
+            let liveKeys = Set(reportEntries.map(\.key))
+            var combined: [TabEntry] = []
+            var seenDormantKeys = Set<String>()
+
+            for old in l.tabs {
+                if old.id.isEmpty {
+                    if let matched = byKey[old.key]?.first(where: { !usedIDs.contains($0.id) }) {
+                        usedIDs.insert(matched.id)
+                        combined.append(matched)
+                    } else if !liveKeys.contains(old.key), seenDormantKeys.insert(old.key).inserted {
+                        combined.append(old)
+                    }
+                } else if let matched = byID[old.id] {
+                    usedIDs.insert(matched.id)
+                    if old.key != matched.key, matched.paneCount > 1,
+                       !liveKeys.contains(old.key), seenDormantKeys.insert(old.key).inserted {
+                        combined.append(TabEntry(path: old.path, key: old.key))
+                    }
+                    combined.append(matched)
+                }
+            }
+            for entry in reportEntries where !usedIDs.contains(entry.id) {
+                combined.append(entry)
+                usedIDs.insert(entry.id)
+            }
+            reportEntries = combined.filter(\.pinned) + combined.filter { !$0.pinned }
+            l.tabs = reportEntries
+            if !report.active.isEmpty, let activeEntry = reportEntries.first(where: { $0.id == report.active }) {
+                l.touch(activeEntry.key, id: activeEntry.id)
+            } else {
+                l.activeID = report.active.isEmpty ? nil : report.active
+            }
+        }
+    }
+
+    /// Toggle pinned state and keep pinned tabs first.
+    mutating func togglePin(_ pathOrID: String) {
+        let k = Self.key(pathOrID)
+        edit { l in
+            guard let i = l.index(ofID: pathOrID) ?? l.index(of: k) else { return }
+            l.tabs[i].pinned.toggle()
+            l.tabs = l.tabs.filter(\.pinned) + l.tabs.filter { !$0.pinned }
+        }
+    }
+
+    /// Reorder a tab within its pinned/unpinned partition.
+    mutating func reorder(_ pathOrID: String, to destinationIndex: Int) {
+        let k = Self.key(pathOrID)
+        edit { l in
+            guard let src = l.index(ofID: pathOrID) ?? l.index(of: k) else { return }
+            let item = l.tabs[src]
+            let pinCount = l.tabs.filter(\.pinned).count
+            let low = item.pinned ? 0 : pinCount
+            let high = item.pinned ? max(0, pinCount - 1) : max(pinCount, l.tabs.count - 1)
+            let dest = min(max(destinationIndex, low), high)
+            l.tabs.remove(at: src)
+            l.tabs.insert(item, at: dest)
+        }
+    }
+
+    /// Close all non-pinned tabs other than the given one; returns paths that were closed.
+    @discardableResult
+    mutating func closeOthers(keeping pathOrID: String) -> [String] {
+        let k = Self.key(pathOrID)
+        var removed: [String] = []
+        edit { l in
+            guard let keepIdx = l.index(ofID: pathOrID) ?? l.index(of: k) else { return }
+            let keep = l.tabs[keepIdx]
+            removed = l.tabs.enumerated().compactMap { idx, e in
+                (idx != keepIdx && !e.pinned) ? e.path : nil
+            }
+            l.tabs.removeAll { $0 != keep && !$0.pinned }
+            l.touch(keep.key, id: keep.id.isEmpty ? nil : keep.id)
+        }
+        return removed
+    }
+
+    func tabPath(at index: Int) -> String? {
+        let l = list
+        guard index >= 0 && index < l.tabs.count else { return nil }
+        return l.tabs[index].path
+    }
+
+    func entry(at index: Int) -> TabEntry? {
+        let l = list
+        guard index >= 0 && index < l.tabs.count else { return nil }
+        return l.tabs[index]
     }
 
     /// Take a tab off the strip. Returns the note the editor should show instead when the active tab was closed
     /// (the neighbour on the right, else on the left); nil when nothing needs asking, and for the last tab.
     @discardableResult
-    mutating func close(_ path: String) -> String? {
-        let k = Self.key(path)
+    mutating func close(_ pathOrID: String) -> String? {
+        let k = Self.key(pathOrID)
         var next: String?
         edit { l in
-            guard let i = l.index(of: k) else { return }
-            l.tabs.remove(at: i)
-            l.stamps[k] = nil
-            guard l.active == k else { return }
-            if l.tabs.isEmpty { l.active = nil; return }
+            guard let i = l.index(ofID: pathOrID) ?? l.index(of: k) else { return }
+            let removing = l.tabs.remove(at: i)
+            if !l.tabs.contains(where: { $0.key == removing.key }) { l.stamps[removing.key] = nil }
+            let wasActive = (!removing.id.isEmpty && l.activeID == removing.id) || (l.activeID == nil && l.active == removing.key)
+            guard wasActive else { return }
+            if l.tabs.isEmpty { l.active = nil; l.activeID = nil; return }
             let n = l.tabs[min(i, l.tabs.count - 1)]
-            l.touch(n.key)
+            l.touch(n.key, id: n.id.isEmpty ? nil : n.id)
             next = n.path
         }
         return next
@@ -105,21 +264,30 @@ struct TabBook: Sendable {
         if gone.isEmpty { return }
         l.tabs.removeAll { gone.contains($0.key) }
         for k in gone { l.stamps[k] = nil }
+        if let aid = l.activeID, !l.tabs.contains(where: { $0.id == aid }) { l.activeID = nil }
         if let a = l.active, gone.contains(a) { l.active = nil }
         lists[space] = l
     }
 
     /// Restore a saved list (oldest first, the active one last in recency): the cap applies and missing notes are dropped.
-    mutating func load(space: String, paths: [String], active: String?, exists: (String) -> Bool) {
+    mutating func load(space: String, entries: [(path: String, pinned: Bool)], active: String?, exists: (String) -> Bool) {
         var l = TabList()
-        for p in paths where exists(p) {
-            let k = Self.key(p)
-            if l.index(of: k) == nil { l.tabs.append(TabEntry(path: p, key: k)); l.stamps[k] = l.tabs.count }
+        for entry in entries where exists(entry.path) {
+            let k = Self.key(entry.path)
+            if l.index(of: k) == nil {
+                l.tabs.append(TabEntry(path: entry.path, key: k, pinned: entry.pinned))
+                l.stamps[k] = l.tabs.count
+            }
         }
         while l.tabs.count > Self.cap { l.stamps[l.tabs.removeFirst().key] = nil }
+        l.tabs = l.tabs.filter(\.pinned) + l.tabs.filter { !$0.pinned }
         l.clock = l.tabs.count
         if let a = active.map(Self.key), l.index(of: a) != nil { l.touch(a) }
         lists[space] = l
+    }
+
+    mutating func load(space: String, paths: [String], active: String?, exists: (String) -> Bool) {
+        load(space: space, entries: paths.map { ($0, false) }, active: active, exists: exists)
     }
 
     // MARK: titles
@@ -144,15 +312,41 @@ struct TabBook: Sendable {
     }
 
     struct Item: Equatable, Sendable {
+        var id: String = ""
         var path: String
         var title: String
         var active: Bool
+        var dirty: Bool = false
+        var pinned: Bool = false
+        var paneCount: Int = 1
+        var examLeft: String = ""
+        var oscolaCount: Int = 0
+        var preview: String = ""
+        var key: String = ""
+
+        var pillKey: String { id.isEmpty ? "k:" + (key.isEmpty ? TabBook.key(path) : key) : "id:" + id }
     }
 
     var items: [Item] {
         let l = list
         let titles = Self.titles(l.tabs)
-        return l.tabs.enumerated().map { Item(path: $1.path, title: titles[$0], active: $1.key == l.active) }
+        let hasActiveID = l.activeID.map { aid in l.tabs.contains { $0.id == aid } } ?? false
+        return l.tabs.enumerated().map { idx, e in
+            let isActive = hasActiveID ? (e.id == l.activeID) : (e.key == l.active)
+            return Item(
+                id: e.id,
+                path: e.path,
+                title: titles[idx],
+                active: isActive,
+                dirty: e.dirty,
+                pinned: e.pinned,
+                paneCount: e.paneCount,
+                examLeft: e.examLeft,
+                oscolaCount: e.oscolaCount,
+                preview: e.preview,
+                key: e.key
+            )
+        }
     }
 }
 
@@ -173,7 +367,11 @@ func tabsCommand() {
     var gone = Set<String>()
     var requests: [String] = []
     func show() {
-        let tabs = book.items.map { ["path": $0.path, "title": $0.title, "active": $0.active] as [String: Any] }
+        let tabs = book.items.map {
+            ["id": $0.id, "path": $0.path, "title": $0.title, "active": $0.active,
+             "dirty": $0.dirty, "pinned": $0.pinned, "paneCount": $0.paneCount,
+             "examLeft": $0.examLeft, "oscolaCount": $0.oscolaCount] as [String: Any]
+        }
         let all = book.lists.mapValues { $0.tabs.map(\.path) }
         print(jsonLine(["space": book.current, "tabs": tabs, "requests": requests, "lists": all] as [String: Any]))
     }
@@ -184,7 +382,17 @@ func tabsCommand() {
         switch command {
         case "space": book.use(rest)
         case "open": book.reported(rest)
+        case "report":
+            if let r = try? JSONDecoder().decode(TabsReport.self, from: Data(rest.utf8)) { book.applyReport(r) }
         case "active": book.activate(rest)
+        case "pin": book.togglePin(rest)
+        case "reorder":
+            let parts = rest.split(separator: " ")
+            if parts.count >= 2, let idx = Int(parts.last!) {
+                let target = parts.dropLast().joined(separator: " ")
+                book.reorder(target, to: idx)
+            }
+        case "closeothers": book.closeOthers(keeping: rest)
         case "close": if let n = book.close(rest) { requests.append(n) }
         case "click": requests.append(rest)
         case "next", "prev": if let n = book.neighbour(command == "next" ? 1 : -1) { requests.append(n) }

@@ -53,28 +53,50 @@ final class TabPill: NSView {
     private(set) var item: TabBook.Item
     var onSelect: (String) -> Void = { _ in }
     var onClose: (String) -> Void = { _ in }
+    var onPin: (String) -> Void = { _ in }
+    var onDuplicate: (String) -> Void = { _ in }
+    var onCloseOthers: (String) -> Void = { _ in }
+    var onCopyWikilink: (String) -> Void = { _ in }
+    var onReveal: (String) -> Void = { _ in }
+    var onDragFinish: (String, CGFloat) -> Void = { _, _ in }
+
+    private let pinIcon = NSImageView()
+    private let dirtyDot = NSTextField(labelWithString: "●")
     private let label = NSTextField(labelWithString: "")
+    private let splitBadge = NSTextField(labelWithString: "")
+    private let examBadge = NSTextField(labelWithString: "")
+    private let oscolaDot = NSView()
     private let close = StripButton(symbols: ["xmark"], fallback: "×", tip: "Close Tab")
-    private var hovering = false { didSet { restyle() } }
+    private var hovering = false { didSet { restyle(); scheduleHoverPreview() } }
     private var dark = true
+    private var hoverTask: Task<Void, Never>?
+    private var popover: NSPopover?
+    private var dragStart: NSPoint?
+    private var dragging = false
+
+    private var actionTarget: String { item.id.isEmpty ? item.path : item.id }
 
     init(item: TabBook.Item) {
         self.item = item
         super.init(frame: .zero)
         wantsLayer = true
+        pinIcon.image = symbolImage(["pin.fill"], "Pinned")?.withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        pinIcon.imageScaling = .scaleProportionallyDown
+        dirtyDot.font = .systemFont(ofSize: 8, weight: .bold)
         label.font = .systemFont(ofSize: 12, weight: .medium)
         label.lineBreakMode = .byTruncatingMiddle
-        label.stringValue = item.title
-        label.toolTip = item.path
+        splitBadge.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        examBadge.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+        examBadge.alignment = .center
+        examBadge.wantsLayer = true
+        oscolaDot.wantsLayer = true
+        oscolaDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
         close.image = symbolImage(["xmark"], "Close Tab")?.withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
         close.target = self
         close.action = #selector(closeClicked)
-        close.isHidden = true
-        addSubview(label)
-        addSubview(close)
+        for v: NSView in [pinIcon, dirtyDot, label, splitBadge, examBadge, oscolaDot, close] { addSubview(v) }
         setAccessibilityRole(.button)
-        setAccessibilityLabel(item.title)
-        restyle()
+        update(item: item)
     }
     required init?(coder: NSCoder) { fatalError("not used") }
 
@@ -82,23 +104,77 @@ final class TabPill: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    func update(item new: TabBook.Item) {
+        item = new
+        label.stringValue = item.title
+        label.toolTip = item.path
+        setAccessibilityLabel(item.title)
+        pinIcon.isHidden = !item.pinned
+        dirtyDot.isHidden = !item.dirty
+        splitBadge.stringValue = "\(item.paneCount)⊞"
+        splitBadge.isHidden = item.paneCount <= 1
+        examBadge.stringValue = item.examLeft
+        examBadge.isHidden = item.examLeft.isEmpty
+        oscolaDot.isHidden = item.oscolaCount <= 0
+        restyle()
+        needsLayout = true
+    }
+
     func style(dark: Bool) { self.dark = dark; restyle() }
 
     private func restyle() {
         let base: NSColor = dark ? .white : .black
         let fill: CGFloat = item.active ? (dark ? 0.16 : 0.10) : (hovering ? (dark ? 0.08 : 0.05) : 0)
         layer?.backgroundColor = base.withAlphaComponent(fill).cgColor
-        label.textColor = base.withAlphaComponent(item.active ? 0.95 : 0.6)
+        alphaValue = dragging ? 0.72 : (item.id.isEmpty && !item.active ? 0.78 : 1.0)
+        let fgAlpha: CGFloat = item.active ? 0.95 : 0.62
+        label.textColor = base.withAlphaComponent(fgAlpha)
+        pinIcon.contentTintColor = base.withAlphaComponent(item.active ? 0.8 : 0.55)
+        dirtyDot.textColor = NSColor.systemOrange
+        splitBadge.textColor = base.withAlphaComponent(0.65)
+        examBadge.textColor = dark ? NSColor.systemYellow : NSColor.systemOrange
+        examBadge.layer?.backgroundColor = (dark ? NSColor.systemYellow : NSColor.systemOrange).withAlphaComponent(0.16).cgColor
         close.contentTintColor = base.withAlphaComponent(0.7)
         close.isHidden = !hovering
     }
 
     override func layout() {
         super.layout()
-        layer?.cornerRadius = bounds.height / 2
         let h = bounds.height
-        label.frame = NSRect(x: 12, y: (h - 16) / 2, width: max(0, bounds.width - 12 - 24), height: 16)
-        close.frame = NSRect(x: bounds.width - 24, y: (h - 18) / 2, width: 18, height: 18)
+        layer?.cornerRadius = h / 2
+        examBadge.layer?.cornerRadius = 6
+        oscolaDot.layer?.cornerRadius = 2.5
+
+        var lx: CGFloat = 9
+        if !pinIcon.isHidden {
+            pinIcon.frame = NSRect(x: lx, y: (h - 11) / 2, width: 11, height: 11)
+            lx += 13
+        }
+        if !dirtyDot.isHidden {
+            dirtyDot.frame = NSRect(x: lx, y: (h - 11) / 2, width: 9, height: 11)
+            lx += 10
+        }
+
+        var rx = bounds.width - 8
+        if !close.isHidden {
+            close.frame = NSRect(x: bounds.width - 23, y: (h - 18) / 2, width: 18, height: 18)
+            rx = bounds.width - 24
+        }
+        if !oscolaDot.isHidden {
+            oscolaDot.frame = NSRect(x: rx - 6, y: (h - 5) / 2, width: 5, height: 5)
+            rx -= 9
+        }
+        if !examBadge.isHidden {
+            let ew = min(38, max(24, examBadge.intrinsicContentSize.width + 8))
+            examBadge.frame = NSRect(x: rx - ew, y: (h - 14) / 2, width: ew, height: 14)
+            rx -= ew + 4
+        }
+        if !splitBadge.isHidden {
+            let sw = max(16, splitBadge.intrinsicContentSize.width)
+            splitBadge.frame = NSRect(x: rx - sw, y: (h - 14) / 2, width: sw, height: 14)
+            rx -= sw + 4
+        }
+        label.frame = NSRect(x: lx, y: (h - 16) / 2, width: max(0, rx - lx), height: 16)
     }
 
     override func updateTrackingAreas() {
@@ -106,10 +182,118 @@ final class TabPill: NSView {
         for a in trackingAreas { removeTrackingArea(a) }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
+
+    private func scheduleHoverPreview() {
+        hoverTask?.cancel()
+        hoverTask = nil
+        if !hovering {
+            closePopover()
+            return
+        }
+        guard !item.preview.isEmpty else { return }
+        hoverTask = Task { @MainActor [weak self] in
+            await pause(milliseconds: 350)
+            guard !Task.isCancelled, let self, self.hovering, !self.dragging else { return }
+            self.showPreviewPopover()
+        }
+    }
+
+    private func showPreviewPopover() {
+        guard popover == nil, window != nil, !item.preview.isEmpty else { return }
+        let vc = NSViewController()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 10))
+        let head = NSTextField(labelWithString: item.title)
+        head.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        head.lineBreakMode = .byTruncatingMiddle
+        let body = NSTextField(wrappingLabelWithString: item.preview)
+        body.font = .systemFont(ofSize: 11)
+        body.textColor = .secondaryLabelColor
+        body.maximumNumberOfLines = 4
+        head.translatesAutoresizingMaskIntoConstraints = false
+        body.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(head)
+        root.addSubview(body)
+        NSLayoutConstraint.activate([
+            root.widthAnchor.constraint(equalToConstant: 280),
+            head.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            head.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            head.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            body.topAnchor.constraint(equalTo: head.bottomAnchor, constant: 4),
+            body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            body.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
+        ])
+        vc.view = root
+        let p = NSPopover()
+        p.contentViewController = vc
+        p.behavior = .transient
+        p.show(relativeTo: bounds, of: self, preferredEdge: .minY)
+        popover = p
+    }
+
+    private func closePopover() {
+        popover?.performClose(nil)
+        popover = nil
+    }
+
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
-    override func mouseDown(with event: NSEvent) { onSelect(item.path) }
-    @objc private func closeClicked() { onClose(item.path) }
+
+    override func mouseDown(with event: NSEvent) {
+        closePopover()
+        dragStart = convert(event.locationInWindow, from: nil)
+        dragging = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart else { return }
+        let cur = convert(event.locationInWindow, from: nil)
+        if !dragging && abs(cur.x - start.x) >= 8 {
+            dragging = true
+            restyle()
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDragging = dragging
+        dragStart = nil
+        dragging = false
+        restyle()
+        if wasDragging {
+            onDragFinish(item.pillKey, event.locationInWindow.x)
+        } else if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onSelect(actionTarget)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        closePopover()
+        let m = NSMenu()
+        let entries: [(String, Selector)] = [
+            (item.pinned ? "Unpin Tab" : "Pin Tab", #selector(pinClicked)),
+            ("Duplicate Tab", #selector(duplicateClicked)),
+            ("-", #selector(pinClicked)),
+            ("Close Tab", #selector(closeClicked)),
+            ("Close Other Tabs", #selector(closeOthersClicked)),
+            ("-", #selector(pinClicked)),
+            ("Copy [[Wikilink]]", #selector(copyWikilinkClicked)),
+            ("Show in Finder", #selector(revealClicked)),
+        ]
+        for (title, sel) in entries {
+            if title == "-" { m.addItem(.separator()); continue }
+            let mi = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            mi.target = self
+            m.addItem(mi)
+        }
+        return m
+    }
+
+    @objc private func pinClicked() { onPin(actionTarget) }
+    @objc private func duplicateClicked() { onDuplicate(actionTarget) }
+    @objc private func closeClicked() { onClose(actionTarget) }
+    @objc private func closeOthersClicked() { onCloseOthers(actionTarget) }
+    @objc private func copyWikilinkClicked() { onCopyWikilink(item.path) }
+    @objc private func revealClicked() { onReveal(item.path) }
 }
 
 /// A horizontal scroll view that also scrolls sideways for an ordinary mouse wheel.
@@ -133,11 +317,19 @@ final class TabsBar: NSView {
     private let gap: CGFloat = 2, inset: CGFloat = 3
     private let scroll = SidewaysScrollView()
     private let document = NSView()
+    private let pinDivider = NSView()
+    private var pillByKey: [String: TabPill] = [:]
     private var pills: [TabPill] = []
     private var items: [TabBook.Item] = []
     private var dark = true
     var onSelect: (String) -> Void = { _ in }
     var onClose: (String) -> Void = { _ in }
+    var onPin: (String) -> Void = { _ in }
+    var onDuplicate: (String) -> Void = { _ in }
+    var onCloseOthers: (String) -> Void = { _ in }
+    var onReorder: (String, Int) -> Void = { _, _ in }
+    var onCopyWikilink: (String) -> Void = { _ in }
+    var onReveal: (String) -> Void = { _ in }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -148,6 +340,9 @@ final class TabsBar: NSView {
         scroll.horizontalScrollElasticity = .none
         scroll.verticalScrollElasticity = .none
         scroll.documentView = document
+        pinDivider.wantsLayer = true
+        pinDivider.isHidden = true
+        document.addSubview(pinDivider)
         addSubview(scroll)
         restyle()
     }
@@ -168,22 +363,53 @@ final class TabsBar: NSView {
     }
 
     private func restyle() {
-        layer?.backgroundColor = (dark ? NSColor.white : NSColor.black).withAlphaComponent(dark ? 0.07 : 0.06).cgColor
+        let base: NSColor = dark ? .white : .black
+        layer?.backgroundColor = base.withAlphaComponent(dark ? 0.07 : 0.06).cgColor
+        pinDivider.layer?.backgroundColor = base.withAlphaComponent(0.18).cgColor
     }
 
     func set(items new: [TabBook.Item]) {
         guard new != items else { return }
         items = new
-        pills.forEach { $0.removeFromSuperview() }
+        let keepKeys = Set(new.map(\.pillKey))
+        for (k, pill) in pillByKey where !keepKeys.contains(k) {
+            pill.removeFromSuperview()
+            pillByKey.removeValue(forKey: k)
+        }
         pills = new.map { item in
+            if let existing = pillByKey[item.pillKey] {
+                existing.update(item: item)
+                return existing
+            }
             let p = TabPill(item: item)
             p.style(dark: dark)
             p.onSelect = { [weak self] in self?.onSelect($0) }
             p.onClose = { [weak self] in self?.onClose($0) }
+            p.onPin = { [weak self] in self?.onPin($0) }
+            p.onDuplicate = { [weak self] in self?.onDuplicate($0) }
+            p.onCloseOthers = { [weak self] in self?.onCloseOthers($0) }
+            p.onCopyWikilink = { [weak self] in self?.onCopyWikilink($0) }
+            p.onReveal = { [weak self] in self?.onReveal($0) }
+            p.onDragFinish = { [weak self] key, windowX in self?.finishDrag(key: key, windowX: windowX) }
+            pillByKey[item.pillKey] = p
             document.addSubview(p)
             return p
         }
         needsLayout = true
+    }
+
+    private func finishDrag(key: String, windowX: CGFloat) {
+        guard let src = pills.firstIndex(where: { $0.item.pillKey == key }) else { return }
+        let docX = document.convert(NSPoint(x: windowX, y: 0), from: nil).x
+        var dest = pills.count - 1
+        for (i, p) in pills.enumerated() where docX < p.frame.midX {
+            dest = i
+            break
+        }
+        if dest != src {
+            let item = items[src]
+            onReorder(item.id.isEmpty ? item.path : item.id, dest)
+        }
     }
 
     override func layout() {
@@ -191,14 +417,24 @@ final class TabsBar: NSView {
         layer?.cornerRadius = bounds.height / 2
         scroll.frame = bounds
         let n = pills.count
-        guard n > 0 else { return }
-        let room = bounds.width - 2 * inset - CGFloat(n - 1) * gap
+        guard n > 0 else { pinDivider.isHidden = true; return }
+        let pinCount = items.filter(\.pinned).count
+        let hasSplit = pinCount > 0 && pinCount < n
+        let divExtra: CGFloat = hasSplit ? 7 : 0
+        let room = bounds.width - 2 * inset - CGFloat(n - 1) * gap - divExtra
         let width = min(Self.maxWidth, max(Self.minWidth, room / CGFloat(n)))
-        let total = CGFloat(n) * width + CGFloat(n - 1) * gap + 2 * inset
+        let total = CGFloat(n) * width + CGFloat(n - 1) * gap + divExtra + 2 * inset
         document.frame = NSRect(x: 0, y: 0, width: max(bounds.width, total), height: bounds.height)
         let pillHeight = max(0, bounds.height - 2 * inset)
+        var x = inset
+        pinDivider.isHidden = !hasSplit
         for (i, p) in pills.enumerated() {
-            p.frame = NSRect(x: inset + CGFloat(i) * (width + gap), y: inset, width: width, height: pillHeight)
+            if hasSplit && i == pinCount {
+                pinDivider.frame = NSRect(x: x + 2, y: inset + 4, width: 1, height: max(0, pillHeight - 8))
+                x += divExtra
+            }
+            p.frame = NSRect(x: x, y: inset, width: width, height: pillHeight)
+            x += width + gap
         }
         if let active = pills.first(where: { $0.item.active }) { document.scrollToVisible(active.frame.insetBy(dx: -inset, dy: 0)) }
     }
@@ -224,6 +460,12 @@ final class TitleStrip: NSView {
     var onSplit: () -> Void = {}
     var onSelectTab: (String) -> Void = { _ in }
     var onCloseTab: (String) -> Void = { _ in }
+    var onPinTab: (String) -> Void = { _ in }
+    var onDuplicateTab: (String) -> Void = { _ in }
+    var onCloseOtherTabs: (String) -> Void = { _ in }
+    var onReorderTab: (String, Int) -> Void = { _, _ in }
+    var onCopyTabWikilink: (String) -> Void = { _ in }
+    var onRevealTab: (String) -> Void = { _ in }
     var onUpdate: () -> Void = {}
     private var tabCount = 0
 
@@ -239,8 +481,14 @@ final class TitleStrip: NSView {
         addSubview(updatePill)
         updatePill.target = self
         updatePill.action = #selector(updateClicked)
-        tabs.onSelect = { [weak self] path in self?.onSelectTab(path); self?.returnFocus() }
-        tabs.onClose = { [weak self] path in self?.onCloseTab(path); self?.returnFocus() }
+        tabs.onSelect = { [weak self] target in self?.onSelectTab(target); self?.returnFocus() }
+        tabs.onClose = { [weak self] target in self?.onCloseTab(target); self?.returnFocus() }
+        tabs.onPin = { [weak self] target in self?.onPinTab(target); self?.returnFocus() }
+        tabs.onDuplicate = { [weak self] target in self?.onDuplicateTab(target); self?.returnFocus() }
+        tabs.onCloseOthers = { [weak self] target in self?.onCloseOtherTabs(target); self?.returnFocus() }
+        tabs.onReorder = { [weak self] target, idx in self?.onReorderTab(target, idx); self?.returnFocus() }
+        tabs.onCopyWikilink = { [weak self] path in self?.onCopyTabWikilink(path); self?.returnFocus() }
+        tabs.onReveal = { [weak self] path in self?.onRevealTab(path); self?.returnFocus() }
     }
     required init?(coder: NSCoder) { fatalError("not used") }
 

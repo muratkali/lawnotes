@@ -737,6 +737,26 @@ class SpacesFileTests(SpacesCase):
         os.chmod(cfg, 0o700)
         self.assertEqual(self.names(), ["Law Notes"])
 
+    def test_saved_tabs_persist_pinned_state_with_version_one(self):
+        a = self.folder("A")
+        self.spaces("add", "A", a)
+        cfg = os.path.join(self.home, ".config", "lawnotes", "spaces.json")
+        with open(cfg) as f:
+            data = json.load(f)
+        self.assertEqual(data["version"], 1)
+        data["spaces"][1]["savedTabs"] = [{"path": "Tort/Duty.md", "pinned": True}, {"path": "Contract.md", "pinned": False}]
+        data["spaces"][1]["tabs"] = ["Tort/Duty.md", "Contract.md"]
+        data["spaces"][1]["activeTab"] = "Contract.md"
+        with open(cfg, "w") as f:
+            json.dump(data, f)
+        self.spaces("last", "A", "Tort/Duty.md")
+        with open(cfg) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["version"], 1)
+        self.assertEqual(saved["spaces"][1]["savedTabs"],
+                         [{"path": "Tort/Duty.md", "pinned": True}, {"path": "Contract.md", "pinned": False}])
+        self.assertEqual(saved["spaces"][1]["tabs"], ["Tort/Duty.md", "Contract.md"])
+
     def test_the_editor_names_itself_and_the_window_can_say_so(self):
         code, out, _ = self.spaces("version")
         self.assertEqual(code, 0)
@@ -1013,6 +1033,23 @@ class NoteReportParserTests(unittest.TestCase):
         self.assertEqual(got, ["/n/B.md"])
         self.assertEqual(grid[0].rstrip(), "xy")
 
+    def test_osc_7770_workspace_tabs_report_is_parsed_up_to_64k_without_touching_grid(self):
+        preview = "x" * 200
+        payload = json.dumps({
+            "active": "tab-1",
+            "tabs": [{"id": "tab-1", "path": "/n/One.md", "title": "One", "dirty": True,
+                      "pinned": True, "pane_count": 2, "exam_left": "12m", "oscola_count": 1, "preview": preview}] * 25
+        }).encode()
+        self.assertGreater(len(payload), 8192)
+        stream = b"hi\x1b]7770;" + payload + b"\x07!"
+        r = subprocess.run([EXE, "--render", "40", "4", "--osc"], input=stream, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        lines = r.stdout.decode("utf-8").split("\n")
+        self.assertEqual(lines[0].rstrip(), "hi!")
+        tab_reports = [line[2:] for line in lines[5:] if line.startswith("T ")]
+        self.assertEqual(len(tab_reports), 1)
+        self.assertEqual(json.loads(tab_reports[0])["active"], "tab-1")
+
 
 class TabModelTests(unittest.TestCase):
     """`window --tabs`: every rule of the tab strip, headless."""
@@ -1114,6 +1151,23 @@ class TabModelTests(unittest.TestCase):
         s = self.ask("open /n/A.md", "open /n/B.md", "open /n/C.md", "next", "prev", "active /n/A.md", "prev")
         self.assertEqual(s["requests"], ["/n/A.md", "/n/B.md", "/n/C.md"])
         self.assertEqual(self.ask("open /n/A.md", "next")["requests"], [])   # one tab: nothing to show
+
+    def test_apply_report_pin_reorder_close_others_and_split_preservation(self):
+        rep1 = json.dumps({"active": "t1", "tabs": [
+            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "alpha"},
+            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": True, "pinned": False, "pane_count": 1, "exam_left": "12m", "oscola_count": 2, "preview": "beta"},
+        ]})
+        rep_split = json.dumps({"active": "t1", "tabs": [
+            {"id": "t1", "path": "/n/C.md", "title": "C", "dirty": False, "pinned": False, "pane_count": 2, "exam_left": "", "oscola_count": 0, "preview": "gamma"},
+            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": True, "pinned": False, "pane_count": 1, "exam_left": "12m", "oscola_count": 2, "preview": "beta"},
+        ]})
+        s = self.ask(f"report {rep1}", "pin /n/B.md")
+        self.assertEqual([t["path"] for t in s["tabs"]], ["/n/B.md", "/n/A.md"])
+        self.assertEqual([t["pinned"] for t in s["tabs"]], [True, False])
+        s2 = self.ask(f"report {rep1}", "pin /n/B.md", "closeothers /n/A.md")
+        self.assertEqual([t["path"] for t in s2["tabs"]], ["/n/B.md", "/n/A.md"])  # pinned B survives closeothers
+        s3 = self.ask(f"report {rep1}", f"report {rep_split}")
+        self.assertIn("/n/A.md", [t["path"] for t in s3["tabs"]])  # dormant A preserved on split
 
 
 class ColourHelperTests(unittest.TestCase):

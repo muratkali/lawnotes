@@ -18,6 +18,8 @@ final class EditorHost {
     private(set) var openNote: String?          // relative path of the note the editor shows (its own report; the screen only as a fallback)
     private(set) var tabs = TabBook()
     private var reportSeen = false              // the editor has reported a note this run: the screen is no longer read
+    private var tabsReportSeen = false          // OSC 7770 workspace tabs report has arrived this run
+    private let sessionFilePath: String
     private var restored = Set<String>()        // spaces whose saved tabs were loaded this session
     private var generation = 0
     private var pending: Space?
@@ -40,7 +42,10 @@ final class EditorHost {
         self.store = store
         self.environment = environment
         self.stopTimeout = stopTimeout
+        let homeDir = environment["HOME"] ?? NSHomeDirectory()
+        self.sessionFilePath = homeDir + "/.cache/lawnotes/session-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8)).json"
         terminal.onNoteReport = { [weak self] in self?.noteReported($0) }
+        terminal.onTabsReport = { [weak self] in self?.tabsReported($0) }
     }
 
     var home: String { environment["HOME"] ?? NSHomeDirectory() }
@@ -67,6 +72,7 @@ final class EditorHost {
         terminal.feed([0x1b, 0x63])               // a clean screen for the next editor
         openNote = nil
         reportSeen = false
+        tabsReportSeen = false
         useTabs(of: space)
         var note: [String] = extraArguments
         let isTutorial = extraArguments.contains("--tutorial") || space.folder == Self.tutorialFolder(environment: environment)
@@ -76,6 +82,8 @@ final class EditorHost {
         }
         var env = bridge.editorEnvironment(environment)
         env["LAWNOTES_DIR"] = space.folder
+        env["LAWNOTES_SESSION"] = sessionFilePath
+        try? FileManager.default.removeItem(atPath: sessionFilePath)
         if let history = historyPath(for: space, primaryFolder: store.primaryFolder, environment: environment) {
             env["LAWNOTES_HISTORY"] = history
         }
@@ -124,6 +132,7 @@ final class EditorHost {
             stopTimer?.cancel()
             session = nil
             state = .idle
+            try? FileManager.default.removeItem(atPath: sessionFilePath)
             if let r = running { remember(r) }
             if let next = pending {
                 let nextArgs = pendingArguments
@@ -175,12 +184,51 @@ final class EditorHost {
         if state == .running { state = .stopping; session?.hangUp() } else if state == .idle { onEditorExit() }
     }
 
-    func kill() { session?.kill9() }
+    func kill() {
+        try? FileManager.default.removeItem(atPath: sessionFilePath)
+        session?.kill9()
+    }
 
     // MARK: asking the editor for a note, and learning which one it shows
 
-    /// The editor's own mechanism: a request file it watches (see take_request / check_inbox in lawnotes.py).
+    func sendSessionCommand(_ payload: [String: Any]) {
+        let dir = (sessionFilePath as NSString).deletingLastPathComponent
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            var data = try JSONSerialization.data(withJSONObject: payload)
+            data.append(0x0a)
+            let url = URL(fileURLWithPath: sessionFilePath)
+            if FileManager.default.fileExists(atPath: sessionFilePath),
+               let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try fh.write(contentsOf: data)
+            } else {
+                try data.write(to: url, options: .atomic)
+            }
+            session?.sendSignal(SIGUSR1)
+        } catch {
+            onError("couldn't send editor command: \(error.localizedDescription)")
+        }
+    }
+
+    /// Ask the editor to open or focus a note; running editors switch/open a tab via the per-instance session file.
     func requestNote(path: String) {
+        if state == .running {
+            let k = TabBook.key(path)
+            let l = tabs.list
+            if let i = l.index(of: k) {
+                let entry = l.tabs[i]
+                if !entry.id.isEmpty {
+                    sendSessionCommand(["cmd": "switch_tab", "id": entry.id])
+                } else {
+                    sendSessionCommand(["cmd": "new_tab", "path": path, "pinned": entry.pinned])
+                }
+            } else {
+                sendSessionCommand(["cmd": "open", "path": path, "new_tab": true])
+            }
+            return
+        }
         let dir = home + "/.cache/lawnotes"
         let body: [String: Any] = ["note": path, "time": Date().timeIntervalSince1970]
         do {
@@ -192,14 +240,30 @@ final class EditorHost {
         }
     }
 
+    /// The editor reports all open workspace tabs & badges via OSC 7770.
+    private func tabsReported(_ data: Data) {
+        guard let report = try? JSONDecoder().decode(TabsReport.self, from: data) else { return }
+        tabsReportSeen = true
+        reportSeen = true
+        tabs.applyReport(report)
+        saveTabs()
+        onTabsChanged()
+        if let running, let path = tabs.list.activePath, let rel = Self.relative(path, in: running.folder), rel != openNote {
+            openNote = rel
+            onNoteChanged()
+        }
+    }
+
     /// The editor reports the note its active pane shows (OSC 7, see LAWNOTES_REPORT_NOTE). A report joins the tab
     /// strip; an empty one (a list or help is up) changes nothing, so the sidebar keeps its highlight.
     private func noteReported(_ path: String) {
         reportSeen = true
         guard let running, !path.isEmpty, let rel = Self.relative(path, in: running.folder) else { return }
-        tabs.reported(path)
-        saveTabs()
-        onTabsChanged()
+        if !tabsReportSeen {
+            tabs.reported(path)
+            saveTabs()
+            onTabsChanged()
+        }
         if rel != openNote {
             openNote = rel
             onNoteChanged()
@@ -222,8 +286,8 @@ final class EditorHost {
     private func useTabs(of space: Space) {
         tabs.use(space.name)
         if restored.insert(space.name).inserted {
-            let saved = store.savedTabs(space.name)
-            tabs.load(space: space.name, paths: saved.paths.map { space.folder + "/" + $0 },
+            let saved = store.savedTabEntries(space.name)
+            tabs.load(space: space.name, entries: saved.entries.map { (space.folder + "/" + $0.path, $0.pinned) },
                       active: saved.active.map { space.folder + "/" + $0 }) { FileManager.default.fileExists(atPath: $0) }
         }
         onTabsChanged()
@@ -232,24 +296,113 @@ final class EditorHost {
     private func saveTabs() {
         guard let space = running else { return }
         let l = tabs.list
-        let rels = l.tabs.compactMap { Self.relative($0.path, in: space.folder) }
+        let savedEntries = l.tabs.compactMap { entry in
+            Self.relative(entry.path, in: space.folder).map { SavedTab(path: $0, pinned: entry.pinned) }
+        }
         let active = l.activePath.flatMap { Self.relative($0, in: space.folder) }
-        try? mutate { try $0.setTabs(space.name, paths: rels, active: active) }
+        try? mutate { try $0.setSavedTabs(space.name, entries: savedEntries, active: active) }
     }
 
-    /// The user picked a tab: ask the editor for that note (it saves the one it is leaving).
-    func selectTab(_ path: String) { requestNote(path: path) }
+    private func matchedTab(_ idOrPath: String) -> TabEntry? {
+        let l = tabs.list
+        let k = TabBook.key(idOrPath)
+        guard let i = l.index(ofID: idOrPath) ?? l.index(of: k) else { return nil }
+        return l.tabs[i]
+    }
 
-    /// Take a tab off the strip. The editor is only asked for something when the active tab goes: its neighbour.
-    func closeTab(_ path: String) {
-        let next = tabs.close(path)
+    func newTab() {
+        guard state == .running else { return }
+        sendSessionCommand(["cmd": "new_tab"])
+    }
+
+    /// The user picked a tab: switch instantly to a live tab or open a dormant one.
+    func selectTab(_ idOrPath: String) {
+        if let entry = matchedTab(idOrPath) {
+            if !entry.id.isEmpty {
+                sendSessionCommand(["cmd": "switch_tab", "id": entry.id])
+            } else if state == .running {
+                sendSessionCommand(["cmd": "new_tab", "path": entry.path, "pinned": entry.pinned])
+            } else {
+                requestNote(path: entry.path)
+            }
+            return
+        }
+        requestNote(path: idOrPath)
+    }
+
+    /// Close a tab by id or path; live tabs close in Python cleanly, dormant tabs drop locally.
+    func closeTab(_ idOrPath: String) {
+        let entry = matchedTab(idOrPath)
+        let liveCount = tabs.list.tabs.filter { !$0.id.isEmpty }.count
+        let next = tabs.close(idOrPath)
         saveTabs()
         onTabsChanged()
-        if let next { requestNote(path: next) }
+        if let entry, !entry.id.isEmpty {
+            if liveCount > 1 {
+                sendSessionCommand(["cmd": "close_tab", "id": entry.id])
+            } else if let next {
+                sendSessionCommand(["cmd": "open", "path": next, "in_active": true])
+            }
+        } else if let next {
+            requestNote(path: next)
+        }
     }
 
     func showTab(_ step: Int) {
-        if let next = tabs.neighbour(step) { requestNote(path: next) }
+        let l = tabs.list
+        guard l.tabs.count > 1, let active = l.activeEntry, let idx = l.tabs.firstIndex(of: active) else { return }
+        let targetIdx = ((idx + step) % l.tabs.count + l.tabs.count) % l.tabs.count
+        let t = l.tabs[targetIdx]
+        selectTab(t.id.isEmpty ? t.path : t.id)
+    }
+
+    func selectTabAt(index: Int) {
+        let l = tabs.list
+        guard !l.tabs.isEmpty else { return }
+        let idx = (index == 8) ? (l.tabs.count - 1) : index
+        guard idx >= 0 && idx < l.tabs.count else { return }
+        let t = l.tabs[idx]
+        selectTab(t.id.isEmpty ? t.path : t.id)
+    }
+
+    func pinTab(_ idOrPath: String) {
+        guard let before = matchedTab(idOrPath) else { return }
+        tabs.togglePin(idOrPath)
+        saveTabs()
+        onTabsChanged()
+        if !before.id.isEmpty {
+            sendSessionCommand(["cmd": "pin_tab", "id": before.id, "pinned": !before.pinned])
+        }
+    }
+
+    func reorderTab(_ idOrPath: String, to destinationIndex: Int) {
+        guard let entry = matchedTab(idOrPath) else { return }
+        tabs.reorder(idOrPath, to: destinationIndex)
+        saveTabs()
+        onTabsChanged()
+        if !entry.id.isEmpty,
+           let liveIdx = tabs.list.tabs.filter({ !$0.id.isEmpty }).firstIndex(where: { $0.id == entry.id }) {
+            sendSessionCommand(["cmd": "reorder_tab", "id": entry.id, "index": liveIdx])
+        }
+    }
+
+    func closeOtherTabs(keeping idOrPath: String) {
+        let entry = matchedTab(idOrPath)
+        tabs.closeOthers(keeping: idOrPath)
+        saveTabs()
+        onTabsChanged()
+        if let entry, !entry.id.isEmpty {
+            sendSessionCommand(["cmd": "close_others", "id": entry.id])
+        }
+    }
+
+    func duplicateTab(_ idOrPath: String) {
+        guard let entry = matchedTab(idOrPath) else { return }
+        if !entry.id.isEmpty {
+            sendSessionCommand(["cmd": "duplicate_tab", "id": entry.id])
+        } else {
+            sendSessionCommand(["cmd": "new_tab", "path": entry.path])
+        }
     }
 
     /// After the sidebar's rescan: tabs whose notes are no longer in `listed` and no longer on disk are dropped.

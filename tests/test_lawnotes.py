@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests -v
 Uses only temporary folders; never touches your notes, history or install.
 """
 import datetime
+import io
 import json
 import os
 import pty
@@ -4538,6 +4539,124 @@ class TutorialTests(unittest.TestCase):
             quit_ok = s.quit()
             self.assertTrue(quit_ok)
             self.assertEqual(os.listdir(primary), [])
+        finally:
+            if not quit_ok:
+                try:
+                    if os.waitpid(s.pid, os.WNOHANG)[0] == 0:
+                        os.kill(s.pid, 9)
+                        os.waitpid(s.pid, 0)
+                except ChildProcessError:
+                    pass
+
+
+class WorkspaceTabsTests(unittest.TestCase):
+    def _make_app(self, notes_dir):
+        scr = mock.Mock(getmaxyx=lambda: (35, 100), getch=lambda: -1)
+        with mock.patch("curses.has_colors", return_value=False), \
+             mock.patch("curses.raw"), \
+             mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
+            app = lawnotes.App(scr)
+        app.speller = None
+        return app
+
+    def test_tabs_lifecycle_pin_reorder_duplicate_close_and_osc7770(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        a = os.path.join(notes_dir, "Alpha.md")
+        b = os.path.join(notes_dir, "Beta.md")
+        with open(a, "w") as fh:
+            fh.write("# Alpha\nFirst line\n")
+        with open(b, "w") as fh:
+            fh.write("# Beta\nDonoghue v. Stevenson [1932] AC 562\n")
+
+        session_file = os.path.join(TMP, "ws-session.json")
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True), \
+             mock.patch.object(lawnotes, "SESSION_FILE", session_file), \
+             mock.patch.object(lawnotes, "POSITIONS_FILE", os.path.join(TMP, "pos.json")):
+            app = self._make_app(notes_dir)
+            app.open(a)
+            self.assertEqual(len(app.tabs), 1)
+            self.assertTrue(app.new_tab(b))
+            self.assertEqual(len(app.tabs), 2)
+            self.assertEqual(app.tab_index, 1)
+
+            # Dirty edit on Alpha autosaves when close_others closes Alpha's only open tab
+            app.switch_tab(app.tabs[0].id)
+            app.buf.insert("Alpha rule")
+            self.assertTrue(app.buf.dirty)
+            app.switch_tab(app.tabs[1].id)
+
+            # Dirty edit on Beta stays live across pin + duplicate
+            app.buf.insert("Extra rule")
+            self.assertTrue(app.buf.dirty)
+
+            # Pin Beta -> moves before Alpha
+            app.pin_tab()
+            self.assertEqual([t.pinned for t in app.tabs], [True, False])
+            self.assertEqual(os.path.realpath(app.buf.path), os.path.realpath(b))
+
+            # Duplicate Beta -> now 3 tabs (Beta pinned, Beta duplicate unpinned, Alpha unpinned)
+            self.assertTrue(app.duplicate_tab())
+            self.assertEqual(len(app.tabs), 3)
+
+            # Reorder unpinned tabs (index 2 -> index 1)
+            last_id = app.tabs[2].id
+            app.reorder_tab(last_id, 1)
+            self.assertEqual(app.tabs[1].id, last_id)
+
+            # OSC 7770 output contains expected fields and OSCOLA count
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                app.report_tabs(note=True)
+            raw = out.getvalue()
+            self.assertIn("\x1b]7770;", raw)
+            payload = json.loads(raw.split("\x1b]7770;", 1)[1].split("\x07", 1)[0])
+            self.assertEqual(len(payload["tabs"]), 3)
+            beta_entries = [t for t in payload["tabs"] if t["title"] == "Beta"]
+            self.assertTrue(all(t["oscola_count"] >= 1 for t in beta_entries))
+            self.assertTrue(any(t["pinned"] for t in beta_entries))
+
+            # Session inbox command: switch_tab + close_others (pinned Beta survives; Alpha closes & autosaves)
+            with open(session_file, "w") as fh:
+                fh.write(json.dumps({"cmd": "switch_tab", "id": app.tabs[1].id}) + "\n")
+                fh.write(json.dumps({"cmd": "close_others", "id": app.tabs[1].id}) + "\n")
+            app.check_inbox()
+            self.assertEqual(len(app.tabs), 2)
+            self.assertTrue(any(t.pinned for t in app.tabs))
+            with open(a) as fh:
+                self.assertIn("Alpha rule", fh.read())
+
+            # Close active duplicate tab (pinned Beta remains open and keeps unsaved Beta edits)
+            self.assertTrue(app.close_tab())
+            self.assertEqual(len(app.tabs), 1)
+            self.assertTrue(app.buf.dirty)
+            self.assertTrue(app.safe_save())
+            with open(b) as fh:
+                self.assertIn("Extra rule", fh.read())
+
+    def test_report_tabs_and_session_commands_work_end_to_end_in_pty(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        a = os.path.join(notes_dir, "One.md")
+        b = os.path.join(notes_dir, "Two.md")
+        with open(a, "w") as fh:
+            fh.write("# One\nDuty body\n")
+        with open(b, "w") as fh:
+            fh.write("# Two\nContract body\n")
+        sess_file = os.path.join(TMP, "pty-session.json")
+        env = {"LAWNOTES_DIR": notes_dir, "LAWNOTES_REPORT_NOTE": "1",
+               "LAWNOTES_REPORT_TABS": "1", "LAWNOTES_SESSION": sess_file}
+        s = Session(a, env=env, size=(30, 85))
+        quit_ok = False
+        try:
+            self.assertIn(b"\x1b]7770;", s.out)
+            with open(sess_file, "w") as fh:
+                json.dump({"cmd": "open", "path": b, "new_tab": True}, fh)
+            os.kill(s.pid, lawnotes.signal.SIGUSR1)
+            screen = s.repaint(0.8)
+            self.assertIn("Contract body", screen)
+            self.assertEqual(s.out.count(b"\x1b]7770;") >= 2, True)
+            quit_ok = s.quit()
+            self.assertTrue(quit_ok)
         finally:
             if not quit_ok:
                 try:

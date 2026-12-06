@@ -58,6 +58,7 @@ func render(arguments: [String]) {
         let t = Terminal(cols: cols, rows: rows)
         var reports: [String] = []
         t.onNoteReport = { reports.append("R " + $0) }
+        t.onTabsReport = { if let s = String(data: $0, encoding: .utf8) { reports.append("T " + s) } }
         for p in pieces { t.feed(Array(p)) }
         return ([dump(t, attrs: true)] + reports).joined(separator: "\n")
     }
@@ -78,6 +79,7 @@ func render(arguments: [String]) {
     let t = Terminal(cols: cols, rows: rows)
     var reports: [String] = []
     t.onNoteReport = { reports.append("R " + $0) }
+    t.onTabsReport = { if let s = String(data: $0, encoding: .utf8) { reports.append("T " + s) } }
     if chunk > 0 {
         for start in stride(from: 0, to: bytes.count, by: chunk) { t.feed(Array(bytes[start..<min(start + chunk, bytes.count)])) }
     } else {

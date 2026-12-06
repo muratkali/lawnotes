@@ -96,6 +96,8 @@ HELPERS_DIR = os.environ.get("LAWNOTES_HELPERS")             # folder of prebuil
 GIT_PATH = os.environ.get("LAWNOTES_GIT")                    # the git to use ("" = none), instead of searching PATH
 IGNORE_UPDATE_MESSAGE = bool(os.environ.get("LAWNOTES_NO_UPDATE_MESSAGE"))  # that file belongs to the Terminal product
 REPORT_NOTE = bool(os.environ.get("LAWNOTES_REPORT_NOTE"))   # tell the host window which note the active pane shows (OSC 7)
+REPORT_TABS = bool(os.environ.get("LAWNOTES_REPORT_TABS"))   # tell the host window rich workspace tab state (OSC 7770)
+SESSION_FILE = os.environ.get("LAWNOTES_SESSION", "")        # per-window command inbox for instant tab/study actions
 POSITIONS_FILE = os.path.join(CACHE_DIR, "positions.json")   # where each note was left
 ABBREV_FILE = os.path.join(NOTES_DIR, ".abbreviations.txt")  # in the notes folder, so it syncs
 LOG_FILE = os.path.join(CACHE_DIR, "lawnotes.log")           # starts, exits and why, crashes
@@ -2593,8 +2595,29 @@ class Layout:
             self.ratio = h1 / max(1, nh)
 
 
-# --- Terminal UI -------------------------------------------------------------
+class Tab:
+    """One workspace tab: owns its own split Layout tree, active pane, and pinned state."""
 
+    def __init__(self, tab_id, pane=None, pinned=False):
+        self.id = tab_id
+        self.pane = pane if pane is not None else Pane()
+        self.layout = Layout.leaf(self.pane)
+        self.borders = []
+        self.resizing = None
+        self.pinned = pinned
+
+
+def format_exam_left(remaining):
+    """Compact exam time remaining string for tab badges."""
+    if remaining <= 0:
+        return exam_over(-remaining)
+    mins = int(remaining) // 60
+    if mins >= 10:
+        return f"{mins}m"
+    return exam_clock(remaining)
+
+
+# --- Terminal UI -------------------------------------------------------------
 HINTS = [("^G", "Help"), ("^S", "Save"), ("^O", "Open"), ("^P", "Search all"), ("^B", "Cases"),
          ("^F", "Find"), ("^T", "Template"), ("^W", "Spelling"), ("^R", "History"), ("⌥D", "Split"),
          ("^Q", "Quit"), ("⌥E", "Export"), ("⌥C", "Cards"), ("⌥J", "To-dos"), ("⌥K", "OSCOLA"), ("⌥X", "Exam")]
@@ -2743,6 +2766,13 @@ COMMANDS = [
     Command(("\x17",), "fix_spelling"),
     Command(("\x14",), "insert_template"),
     Command(("\x0c",), "outline"),
+    Command(("new-tab",), "new_tab", "New tab…"),
+    Command(("close-tab",), "close_tab", "Close tab"),
+    Command(("next-tab",), "next_tab", "Next tab"),
+    Command(("prev-tab",), "next_tab", "Previous tab", "", (-1,)),
+    Command(("pin-tab",), "pin_tab", "Pin / unpin tab"),
+    Command(("duplicate-tab",), "duplicate_tab", "Duplicate tab"),
+    Command(("close-other-tabs",), "close_other_tabs", "Close other tabs"),
     Command(("palette",), "command_palette", "Command palette…", "Option+P"),
 ]
 COMMAND_BY_KEY = {key: c for c in COMMANDS for key in c.keys}
@@ -2786,14 +2816,89 @@ def command_item(key, label=None):
 
 
 class App:
+    def _ensure_tabs(self):
+        if "tabs" not in self.__dict__:
+            self._tab_seq = getattr(self, "_tab_seq", 0) + 1
+            self.tabs = [Tab(f"tab-{self._tab_seq}")]
+            self.tab_index = 0
+
+    @property
+    def tab(self):
+        self._ensure_tabs()
+        return self.tabs[self.tab_index]
+
+    @property
+    def layout(self):
+        self._ensure_tabs()
+        return self.tabs[self.tab_index].layout
+
+    @layout.setter
+    def layout(self, value):
+        self._ensure_tabs()
+        self.tabs[self.tab_index].layout = value
+
+    @property
+    def pane(self):
+        self._ensure_tabs()
+        return self.tabs[self.tab_index].pane
+
+    @pane.setter
+    def pane(self, value):
+        self._ensure_tabs()
+        self.tabs[self.tab_index].pane = value
+
+    @property
+    def borders(self):
+        self._ensure_tabs()
+        return self.tabs[self.tab_index].borders
+
+    @borders.setter
+    def borders(self, value):
+        self._ensure_tabs()
+        self.tabs[self.tab_index].borders = value
+
+    @property
+    def resizing(self):
+        self._ensure_tabs()
+        return self.tabs[self.tab_index].resizing
+
+    @resizing.setter
+    def resizing(self, value):
+        self._ensure_tabs()
+        self.tabs[self.tab_index].resizing = value
+
     def __init__(self, scr, tutorial=False):
         self.scr = scr
         self.buf = None
-        self.pane = Pane()
-        self.layout = Layout.leaf(self.pane)
-        self.borders, self.resizing = [], None  # pane borders, and the one being dragged
+        self._tab_seq = 0
+        self._inbox_signal = False
+        self._reported_tabs = None
+        self._oscola_cache = {}
+        self.tab_row = None
+        self._tab_clicks = []
+        self.tabs = [self._make_tab()]
+        self.tab_index = 0
         self.tutorial = TutorialTracker() if tutorial else None
         self.top_offset = 0
+        self.tab_row = None
+        self._tab_clicks = []
+        if not REPORT_TABS and len(self.tabs) > 1 and H >= 6:
+            self.tab_row = self.top_offset
+            self.top_offset += 1
+            tx = 0
+            self.put(self.tab_row, 0, " " * (W - 1), self.A["bar_off"])
+            for idx, t in enumerate(self.tabs):
+                tb = self.buf if t.pane is self.pane else t.pane.buf
+                tname = os.path.splitext(os.path.basename(tb.path))[0] if tb else "New tab"
+                prefix = "📌 " if t.pinned else ""
+                dot = "● " if tb and tb.dirty else ""
+                label = f" {prefix}{dot}{tname} "
+                if tx + len(label) >= W - 1:
+                    break
+                look = self.A["bar"] if idx == self.tab_index else self.A["bar_off"]
+                self.put(self.tab_row, tx, label, look)
+                self._tab_clicks.append((tx, tx + len(label), idx))
+                tx += len(label) + 1
         self.tutorial_row = None
         self.top = self.top_seg = 0
         self.want_x = None
@@ -3118,8 +3223,74 @@ class App:
             self._cases = (0.0, None, None)
             self.say("This note changed on another Mac or in another app — reloaded", 8)
 
+    def _run_session_cmd(self, cmd):
+        if not isinstance(cmd, dict):
+            return
+        name = cmd.get("cmd")
+        target = cmd.get("id") if cmd.get("id") is not None else cmd.get("index")
+        if target is None:
+            target = cmd.get("path")
+        if name == "open":
+            path = cmd.get("path")
+            if not path:
+                return
+            if cmd.get("new_tab"):
+                self.new_tab(path, pinned=bool(cmd.get("pinned", False)))
+                return
+            idx = self._resolve_tab(path)
+            if idx is not None and not cmd.get("in_active"):
+                self.switch_tab(idx)
+                return
+            self.goto(path, cmd.get("line"))
+        elif name == "new_tab":
+            self.new_tab(cmd.get("path"), pinned=bool(cmd.get("pinned", False)))
+        elif name == "switch_tab":
+            self.switch_tab(target)
+        elif name == "close_tab":
+            self.close_tab(target)
+        elif name == "pin_tab":
+            self.pin_tab(target, pinned=cmd.get("pinned"))
+        elif name == "reorder_tab":
+            if target is not None and cmd.get("index") is not None:
+                self.reorder_tab(target, cmd.get("index"))
+        elif name == "close_others":
+            self.close_other_tabs(target)
+        elif name == "duplicate_tab":
+            self.duplicate_tab(target)
+
+    def _consume_session_file(self):
+        if not SESSION_FILE:
+            return
+        try:
+            with open(SESSION_FILE) as f:
+                raw = f.read()
+            os.remove(SESSION_FILE)
+        except OSError:
+            return
+        text = raw.strip()
+        if not text:
+            return
+        try:
+            parsed = json.loads(text)
+            cmds = parsed.get("cmds", [parsed]) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+            for item in cmds:
+                self._run_session_cmd(item)
+            return
+        except (ValueError, TypeError):
+            pass
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                self._run_session_cmd(json.loads(line))
+            except (ValueError, TypeError):
+                pass
+
     def check_inbox(self):
-        """Requests from the launcher ("open this note") and messages from the updater."""
+        """Requests from the launcher ("open this note") and host-window session commands."""
+        self._inbox_signal = False
+        self._consume_session_file()
         try:
             with open(REQUEST_FILE) as f:
                 req = json.load(f)
@@ -3292,11 +3463,67 @@ class App:
         sys.stdout.write("\x1b]7;" + ("file://" + quote(path, safe="/") if path else "") + "\x07")
         sys.stdout.flush()
 
+    def tab_oscola_count(self, b):
+        key = os.path.realpath(b.path)
+        cached = self._oscola_cache.get(key)
+        if cached and cached[0] == b.version:
+            return cached[1]
+        count = len(oscola_issues(b.lines))
+        self._oscola_cache[key] = (b.version, count)
+        return count
+
+    def report_tabs(self, note=True):
+        """Tell a host window (LAWNOTES_REPORT_TABS) the open workspace tabs as OSC 7770;<json>."""
+        abbrev_real = os.path.realpath(ABBREV_FILE)
+        items = []
+        active_id = ""
+        for idx, t in enumerate(self.tabs):
+            p = t.pane
+            b = self.buf if p is self.pane else p.buf
+            if b is None:
+                continue
+            path = os.path.abspath(b.path)
+            if os.path.realpath(path) == abbrev_real:
+                continue
+            leaves = t.layout.leaves()
+            dirty = False
+            exam_left = ""
+            for leaf in leaves:
+                lb = self.buf if leaf is self.pane else leaf.buf
+                if lb and lb.dirty:
+                    dirty = True
+                if leaf.exam and not exam_left:
+                    exam_left = format_exam_left(leaf.exam["end"] - time.time())
+            title = os.path.splitext(os.path.basename(path))[0]
+            lines = [ln.strip() for ln in b.lines if ln.strip()][:3]
+            preview = "\n".join(lines)[:220]
+            if idx == self.tab_index:
+                active_id = t.id
+            items.append({
+                "id": t.id,
+                "path": path,
+                "title": title,
+                "dirty": dirty,
+                "pinned": bool(t.pinned),
+                "pane_count": len(leaves),
+                "exam_left": exam_left,
+                "oscola_count": self.tab_oscola_count(b),
+                "preview": preview,
+            })
+        payload = json.dumps({"active": active_id, "tabs": items}, separators=(",", ":"), sort_keys=True)
+        if payload == self._reported_tabs:
+            return
+        self._reported_tabs = payload
+        sys.stdout.write("\x1b]7770;" + payload + "\x07")
+        sys.stdout.flush()
+
     def refresh(self, note=True):
         """Send the screen as one synchronised update, so the terminal never shows a half-drawn
         frame (lists and menus scrolled with the wheel flickered without it). Ignored where unsupported."""
         if REPORT_NOTE:
             self.report_note(note)
+        if REPORT_TABS:
+            self.report_tabs(note)
         sys.stdout.write("\x1b[?2026h")
         sys.stdout.flush()
         self.scr.refresh()
@@ -3333,14 +3560,153 @@ class App:
         if pane is self.pane:
             yield
             return
+        active_tab = self.tab_index
         active = self.pane
         self.store_view()
+        self.tab_index = next((i for i, t in enumerate(self.tabs) if pane in t.layout.leaves()), active_tab)
         self.load_view(pane)
         try:
             yield
         finally:
             self.store_view()
+            self.tab_index = active_tab
             self.load_view(active)
+
+    def _make_tab(self, pane=None, pinned=False):
+        self._tab_seq += 1
+        return Tab(f"tab-{self._tab_seq}", pane=pane, pinned=pinned)
+
+    def _resolve_tab(self, ref):
+        if ref is None:
+            return None
+        if isinstance(ref, int):
+            return ref if 0 <= ref < len(self.tabs) else None
+        if isinstance(ref, str):
+            for i, t in enumerate(self.tabs):
+                if t.id == ref:
+                    return i
+            target_real = os.path.realpath(ref)
+            target_abs = os.path.abspath(ref)
+            for i, t in enumerate(self.tabs):
+                b = self.buf if t.pane is self.pane else t.pane.buf
+                if b and (os.path.abspath(b.path) == target_abs or os.path.realpath(b.path) == target_real):
+                    return i
+        return None
+
+    def switch_tab(self, ref):
+        idx = self._resolve_tab(ref)
+        if idx is None or idx == self.tab_index:
+            return False
+        self.store_view()
+        self.tab_index = idx
+        self.load_view(self.tabs[idx].pane)
+        return True
+
+    def next_tab(self, step=1):
+        if len(self.tabs) > 1:
+            return self.switch_tab((self.tab_index + step) % len(self.tabs))
+        return False
+
+    def new_tab(self, path=None, pinned=False):
+        self.store_view()
+        prev_tab = self.tabs[self.tab_index]
+        tab = self._make_tab(pinned=pinned)
+        if pinned:
+            pin_end = sum(1 for t in self.tabs if t.pinned)
+            self.tabs.insert(pin_end, tab)
+            self.tab_index = pin_end
+        else:
+            self.tabs.append(tab)
+            self.tab_index = len(self.tabs) - 1
+        self.load_view(tab.pane)
+        if path:
+            self.goto(path, None, create=True)
+            if self.buf is not None:
+                return True
+        elif self.open_picker():
+            return True
+        self.tabs.remove(tab)
+        self.tab_index = self.tabs.index(prev_tab)
+        self.load_view(self.tabs[self.tab_index].pane)
+        return False
+
+    def close_tab(self, ref=None):
+        idx = self.tab_index if ref is None else self._resolve_tab(ref)
+        if idx is None:
+            return False
+        if len(self.tabs) == 1:
+            self.say("This is the last open tab" if REPORT_TABS else "This is the only tab", 3)
+            return False
+        target = self.tabs[idx]
+        other_bufs = {id(self.buf if p is self.pane else p.buf)
+                      for j, t in enumerate(self.tabs) if j != idx for p in t.layout.leaves()}
+        for p in target.layout.leaves():
+            b = self.buf if p is self.pane else p.buf
+            if b and b.dirty and id(b) not in other_bufs:
+                if not self.save_pane_buffer(p):
+                    return False
+        active_tab = self.tabs[self.tab_index]
+        closing_active = (idx == self.tab_index)
+        self.tabs.pop(idx)
+        if closing_active:
+            self.tab_index = min(idx, len(self.tabs) - 1)
+            self.load_view(self.tabs[self.tab_index].pane)
+        else:
+            self.tab_index = self.tabs.index(active_tab)
+        return True
+
+    def pin_tab(self, ref=None, pinned=None):
+        idx = self.tab_index if ref is None else self._resolve_tab(ref)
+        if idx is None:
+            return False
+        active_tab = self.tabs[self.tab_index]
+        target = self.tabs[idx]
+        target.pinned = (not target.pinned) if pinned is None else bool(pinned)
+        self.tabs = [t for t in self.tabs if t.pinned] + [t for t in self.tabs if not t.pinned]
+        self.tab_index = self.tabs.index(active_tab)
+        return True
+
+    def reorder_tab(self, src_ref, dest_index):
+        src_idx = self._resolve_tab(src_ref)
+        if src_idx is None:
+            return False
+        active_tab = self.tabs[self.tab_index]
+        target = self.tabs[src_idx]
+        pin_count = sum(1 for t in self.tabs if t.pinned)
+        low, high = (0, max(0, pin_count - 1)) if target.pinned else (pin_count, len(self.tabs) - 1)
+        dest = max(low, min(int(dest_index), high))
+        self.tabs.pop(src_idx)
+        self.tabs.insert(dest, target)
+        self.tab_index = self.tabs.index(active_tab)
+        return True
+
+    def close_other_tabs(self, keep_ref=None):
+        keep_idx = self.tab_index if keep_ref is None else self._resolve_tab(keep_ref)
+        if keep_idx is None:
+            return False
+        keep_tab = self.tabs[keep_idx]
+        victims = [t.id for t in self.tabs if t is not keep_tab and not t.pinned]
+        for tid in victims:
+            if not self.close_tab(tid):
+                return False
+        return True
+
+    def duplicate_tab(self, ref=None):
+        idx = self.tab_index if ref is None else self._resolve_tab(ref)
+        if idx is None:
+            return False
+        src = self.tabs[idx]
+        b = self.buf if src.pane is self.pane else src.pane.buf
+        if not b:
+            return False
+        cy = self.buf.cy if src.pane is self.pane else src.pane.cy
+        cx = self.buf.cx if src.pane is self.pane else src.pane.cx
+        if not self.new_tab(b.path):
+            return False
+        if self.buf:
+            self.buf.cy = min(cy, len(self.buf.lines) - 1)
+            self.buf.cx = min(cx, len(self.buf.lines[self.buf.cy]))
+        return True
 
     def activate(self, pane):
         if pane is not self.pane:
@@ -3351,13 +3717,14 @@ class App:
         return self.layout.leaves()
 
     def buffers(self):
-        """(pane, buffer) for each note on screen, once per note."""
+        """(pane, buffer) for each note open across tabs, once per note."""
         seen, out = set(), []
-        for p in self.panes():
-            b = self.buf if p is self.pane else p.buf
-            if b and id(b) not in seen:
-                seen.add(id(b))
-                out.append((p, b))
+        for tab in self.tabs:
+            for p in tab.layout.leaves():
+                b = self.buf if p is self.pane else p.buf
+                if b and id(b) not in seen:
+                    seen.add(id(b))
+                    out.append((p, b))
         return out
 
     def split(self, kind, path=None):
@@ -3419,6 +3786,25 @@ class App:
             self.refresh()
             return
         self.top_offset = 0
+        self.tab_row = None
+        self._tab_clicks = []
+        if not REPORT_TABS and len(self.tabs) > 1 and H >= 6:
+            self.tab_row = self.top_offset
+            self.top_offset += 1
+            tx = 0
+            self.put(self.tab_row, 0, " " * (W - 1), self.A["bar_off"])
+            for idx, t in enumerate(self.tabs):
+                tb = self.buf if t.pane is self.pane else t.pane.buf
+                tname = os.path.splitext(os.path.basename(tb.path))[0] if tb else "New tab"
+                prefix = "📌 " if t.pinned else ""
+                dot = "● " if tb and tb.dirty else ""
+                label = f" {prefix}{dot}{tname} "
+                if tx + len(label) >= W - 1:
+                    break
+                look = self.A["bar"] if idx == self.tab_index else self.A["bar_off"]
+                self.put(self.tab_row, tx, label, look)
+                self._tab_clicks.append((tx, tx + len(label), idx))
+                tx += len(label) + 1
         self.tutorial_row = None
         if self.tutorial and not self.tutorial.dismissed and H >= 6:
             self.tutorial_row = self.top_offset
@@ -3739,7 +4125,7 @@ class App:
         while True:
             try:
                 c = self.scr.getch()
-            except curses.error:
+            except (curses.error, InterruptedError):
                 return None
             if c < 0:
                 return None
@@ -4213,12 +4599,13 @@ class App:
             out.insert(0, (self.buf.path, os.path.basename(self.buf.path), self.buf.lines))
         return out
 
-    def goto(self, path, line, col=0, create=True):
-        if os.path.realpath(path) != os.path.realpath(self.buf.path) and not self.open(path, create=create):
+    def goto(self, path, line=None, col=0, create=True):
+        if (not self.buf or os.path.realpath(path) != os.path.realpath(self.buf.path)) and not self.open(path, create=create):
             return
         b = self.buf
-        b.cy = min(line, len(b.lines) - 1)
-        b.cx = min(col, len(b.lines[b.cy]))
+        if line is not None:
+            b.cy = min(line, len(b.lines) - 1)
+            b.cx = min(col, len(b.lines[b.cy]))
 
     def check_oscola(self):
         """Option+K: likely OSCOLA slips in this note. Enter jumps to one; f fixes it as one undo
@@ -4965,6 +5352,13 @@ class App:
             ("Split top and bottom", "Panes", "Option+Shift+D", "split-down"),
             ("Next pane", "Panes", "Option+O", "next-pane"),
             ("Close pane", "Panes", "Option+W", "close-pane"),
+            ("New tab…", "Tabs", "Cmd+T" if REPORT_TABS else "", "new-tab"),
+            ("Close tab", "Tabs", "Cmd+Shift+W" if REPORT_TABS else "", "close-tab"),
+            ("Next tab", "Tabs", "Ctrl+Tab", "next-tab"),
+            ("Previous tab", "Tabs", "Ctrl+Shift+Tab", "prev-tab"),
+            ("Pin / unpin tab", "Tabs", "", "pin-tab"),
+            ("Duplicate tab", "Tabs", "", "duplicate-tab"),
+            ("Close other tabs", "Tabs", "", "close-other-tabs"),
             ("Help & shortcuts", "Help", "^G", "\x07"),
             ("Save and quit", "Notes", "^Q", "\x11"),
         ]
@@ -5417,6 +5811,13 @@ class App:
                         (kind == "h" and y == by and bx <= x < bx + size):
                     self.resizing = node  # grabbed a border: drag to resize
                     return self.anchor is not None
+        if self.tab_row is not None and y == self.tab_row:
+            if pressed and not (button & (3 | 32 | 64)):
+                for sx0, sx1, idx in self._tab_clicks:
+                    if sx0 <= x < sx1:
+                        self.switch_tab(idx)
+                        break
+            return self.anchor is not None
         if self.tutorial and not self.tutorial.dismissed and self.tutorial_row is not None and y == self.tutorial_row:
             if pressed and not (button & (3 | 32 | 64)):
                 _, W = self.scr.getmaxyx()
@@ -5800,6 +6201,14 @@ class App:
             raise SystemExit(0)
         for sig in (signal.SIGHUP, signal.SIGTERM):
             signal.signal(sig, stop)
+        def wake_inbox(signum, frame):
+            self._inbox_signal = True
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, wake_inbox)
+            try:
+                signal.siginterrupt(signal.SIGUSR1, True)
+            except (AttributeError, OSError):
+                pass
         # Bracketed paste (pasted lists aren't re-bulleted) and modifyOtherKeys 1 (Shift+Enter differs from Enter)
         sys.stdout.write("\x1b[?2004h\x1b[>4;1m")
         if MOUSE_ON:  # button presses and drags, in the SGR format (wheel-down works, unlike X10)

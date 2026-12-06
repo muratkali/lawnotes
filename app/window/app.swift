@@ -129,11 +129,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func wireStrip(_ strip: TitleStrip) {
         strip.returnFocus = { [weak self] in self?.window?.makeFirstResponder(self?.view) }
         strip.onToggleSidebar = { [weak self] in self?.toggleSidebar(nil) }
-        strip.onNewTab = { [weak self] in self?.newNote(nil) }
+        strip.onNewTab = { [weak self] in self?.newTab(nil) }
         strip.onNewNote = { [weak self] in self?.newNote(nil) }
         strip.onSplit = { [weak self] in self?.splitSide(nil) }
         strip.onSelectTab = { [weak self] in self?.host?.selectTab($0) }
         strip.onCloseTab = { [weak self] in self?.host?.closeTab($0) }
+        strip.onPinTab = { [weak self] in self?.host?.pinTab($0) }
+        strip.onDuplicateTab = { [weak self] in self?.host?.duplicateTab($0) }
+        strip.onCloseOtherTabs = { [weak self] in self?.host?.closeOtherTabs(keeping: $0) }
+        strip.onReorderTab = { [weak self] id, idx in self?.host?.reorderTab(id, to: idx) }
+        strip.onCopyTabWikilink = { [weak self] in self?.copyWikilink(path: $0) }
+        strip.onRevealTab = { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: $0)]) }
         strip.onUpdate = { [weak self] in self?.updates.checkForUpdates(nil) }
         strip.updatePill.menuProvider = { [weak self] in self?.updates.pillMenu() }
         updates.onChange = { [weak strip] in strip?.setUpdate(version: $0) }
@@ -162,6 +168,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func wire(_ host: EditorHost, _ view: TerminalView) {
         view.onBytes = { [weak host] in host?.session?.send($0) }
         view.onTabStep = { [weak host] in host?.showTab($0) }
+        view.onSelectTabIndex = { [weak host] in host?.selectTabAt(index: $0) }
         view.onCommandPalette = { [weak self] in self?.openCommandPalette(nil) }
         view.onGridResize = { [weak host] cols, rows in host?.session?.resize(cols: cols, rows: rows) }
         view.onBackground = { [weak self] rgb in
@@ -372,10 +379,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     /// The strip's icons and the menu items run these same actions.
+    @objc func newTab(_ sender: Any?) { host?.newTab() }
     @objc func newNote(_ sender: Any?) { if let c = parseChord("cmd+n") { view?.perform(c) } }
     @objc func splitSide(_ sender: Any?) { if let c = parseChord("opt+d") { view?.perform(c) } }
+    @objc func closeSmart(_ sender: Any?) {
+        if (host?.tabs.list.activeEntry?.paneCount ?? 1) > 1 {
+            sendEditor("opt+w")
+        } else if (host?.tabs.list.tabs.count ?? 0) > 1 {
+            closeTab(sender)
+        } else {
+            sendEditor("opt+w")
+        }
+    }
     @objc func closeTab(_ sender: Any?) {
-        if let path = host?.tabs.list.activePath { host?.closeTab(path) }
+        guard let active = host?.tabs.list.activeEntry else { return }
+        host?.closeTab(active.id.isEmpty ? active.path : active.id)
     }
     @objc func nextTab(_ sender: Any?) { host?.showTab(1) }
     @objc func previousTab(_ sender: Any?) { host?.showTab(-1) }
@@ -395,7 +413,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func copyWikilink(_ node: TreeNode) {
-        var rel = node.rel
+        copyWikilink(path: node.rel)
+    }
+
+    private func copyWikilink(path rawPath: String) {
+        var rel = rawPath
+        if let space = shown ?? host?.running, let r = EditorHost.relative(rawPath, in: space.folder) {
+            rel = r
+        }
         for ext in [".md", ".txt"] where rel.lowercased().hasSuffix(ext) {
             rel = String(rel.dropLast(ext.count))
             break
@@ -460,6 +485,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             .init(action: PaletteAction(id: "split-down", title: "Split Top and Bottom", category: "Panes", shortcut: "⌥⇧D", symbol: "rectangle.split.1x2")) { [weak self] in self?.sendEditor("shift+opt+d") },
             .init(action: PaletteAction(id: "next-pane", title: "Next Pane", category: "Panes", shortcut: "⌥O", symbol: "arrow.right.square")) { [weak self] in self?.sendEditor("opt+o") },
             .init(action: PaletteAction(id: "close-pane", title: "Close Pane", category: "Panes", shortcut: "⌘W", symbol: "xmark")) { [weak self] in self?.sendEditor("cmd+w") },
+            .init(action: PaletteAction(id: "new-tab", title: "New Tab…", category: "Tabs", shortcut: "⌘T", symbol: "plus.square")) { [weak self] in self?.newTab(nil) },
+            .init(action: PaletteAction(id: "close-tab", title: "Close Tab", category: "Tabs", shortcut: "⇧⌘W", symbol: "xmark.square")) { [weak self] in self?.closeTab(nil) },
+            .init(action: PaletteAction(id: "next-tab", title: "Show Next Tab", category: "Tabs", shortcut: "^⇥", symbol: "arrow.right.square")) { [weak self] in self?.nextTab(nil) },
+            .init(action: PaletteAction(id: "prev-tab", title: "Show Previous Tab", category: "Tabs", shortcut: "^⇧⇥", symbol: "arrow.left.square")) { [weak self] in self?.previousTab(nil) },
+            .init(action: PaletteAction(id: "pin-tab", title: "Pin / Unpin Current Tab", category: "Tabs", shortcut: "", symbol: "pin")) { [weak self] in
+                if let e = self?.host?.tabs.list.activeEntry { self?.host?.pinTab(e.id.isEmpty ? e.path : e.id) }
+            },
+            .init(action: PaletteAction(id: "duplicate-tab", title: "Duplicate Current Tab", category: "Tabs", shortcut: "", symbol: "plus.square.on.square")) { [weak self] in
+                if let e = self?.host?.tabs.list.activeEntry { self?.host?.duplicateTab(e.id.isEmpty ? e.path : e.id) }
+            },
+            .init(action: PaletteAction(id: "close-other-tabs", title: "Close Other Tabs", category: "Tabs", shortcut: "", symbol: "xmark.circle")) { [weak self] in
+                if let e = self?.host?.tabs.list.activeEntry { self?.host?.closeOtherTabs(keeping: e.id.isEmpty ? e.path : e.id) }
+            },
             .init(action: PaletteAction(id: "toggle-sidebar", title: "Toggle Sidebar", category: "View", shortcut: "⌃⌘S", symbol: "sidebar.leading")) { [weak self] in self?.toggleSidebar(nil) },
             .init(action: PaletteAction(id: "add-space", title: "Add Folder Space…", category: "Spaces", shortcut: "", symbol: "plus.rectangle.on.folder")) { [weak self] in self?.addSpace(nil) },
             .init(action: PaletteAction(id: "reveal-folder", title: "Open Notes Folder in Finder", category: "Spaces", shortcut: "", symbol: "folder")) { [weak self] in
@@ -568,7 +606,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case #selector(toggleTransparency(_:)):
             item.state = transparency.enabled ? .on : .off
             return !reduceTransparency
+        case #selector(newTab(_:)): return host?.state == .running
         case #selector(closeTab(_:)): return host?.tabs.list.activePath != nil
+        case #selector(closeSmart(_:)): return host?.state == .running
         case #selector(nextTab(_:)), #selector(previousTab(_:)): return (host?.tabs.list.tabs.count ?? 0) > 1
         case #selector(moreTransparent(_:)): return !reduceTransparency && transparency.enabled && transparency.canIncreaseTransparency
         case #selector(lessTransparent(_:)): return !reduceTransparency && transparency.enabled && transparency.canDecreaseTransparency
@@ -709,6 +749,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         add(app, "Quit Law Notes", #selector(quitEditor(_:)), "q")
 
         let file = submenu("File")
+        add(file, "New Tab", #selector(newTab(_:)), "t")
         add(file, "New Note", #selector(newNote(_:)), "n")
         add(file, "Open Note…", #selector(sendShortcut(_:)), "o", shortcut: "cmd+o")
         add(file, "Save", #selector(sendShortcut(_:)), "s", shortcut: "cmd+s")
@@ -717,8 +758,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         file.addItem(.separator())
         add(file, "Split Side by Side", #selector(splitSide(_:)))
         file.addItem(.separator())
-        add(file, "Close Pane", #selector(sendShortcut(_:)), "w", shortcut: "cmd+w")
-        add(file, "Close Tab", #selector(closeTab(_:)), "w", [.command, .control])
+        add(file, "Close Pane or Tab", #selector(closeSmart(_:)), "w")
+        add(file, "Close Tab", #selector(closeTab(_:)), "w", [.command, .shift])
 
         let edit = submenu("Edit")
         add(edit, "Undo", #selector(sendShortcut(_:)), "z", shortcut: "cmd+z")

@@ -95,6 +95,7 @@ final class Terminal {
     /// The editor's report of the note its active pane shows (OSC 7 with a file URL): the absolute path, or "" when
     /// none is shown. Everything else in an OSC is swallowed.
     var onNoteReport: ((String) -> Void)?
+    var onTabsReport: ((Data) -> Void)?
 
     private var stash: [Cell] = []   // the main screen while the alternate one is shown
     private var pen = Pen()
@@ -110,7 +111,7 @@ final class Terminal {
     private var lastPrinted: Unicode.Scalar?
     private var oscBytes: [UInt8] = []
     private var inOSC = false, oscTooLong = false
-    private static let oscLimit = 8192
+    private static let oscLimit = 65536
 
     init(cols: Int, rows: Int) {
         self.cols = max(1, cols)
@@ -164,9 +165,15 @@ final class Terminal {
         if complete, inOSC, !oscTooLong { oscCommand(oscBytes) }
     }
 
-    /// `7;file://HOST/percent-encoded/path`, or `7;` for "no note". Anything else, or anything malformed, is dropped.
+    /// `7;file://HOST/percent-encoded/path`, `7;` for "no note", or `7770;<json>` for workspace tabs.
     private func oscCommand(_ body: [UInt8]) {
-        guard body.starts(with: [0x37, 0x3b]), let text = String(bytes: body.dropFirst(2), encoding: .utf8) else { return }
+        if body.starts(with: [0x37, 0x37, 0x37, 0x30, 0x3b]) {
+            let payload = Data(body.dropFirst(5))
+            if !payload.isEmpty { onTabsReport?(payload) }
+            return
+        }
+        guard body.count <= 8192, body.starts(with: [0x37, 0x3b]),
+              let text = String(bytes: body.dropFirst(2), encoding: .utf8) else { return }
         if text.isEmpty { onNoteReport?(""); return }
         guard text.hasPrefix("file://"), let slash = text.dropFirst(7).firstIndex(of: "/"),
               let path = String(text[slash...]).removingPercentEncoding,

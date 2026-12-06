@@ -80,6 +80,7 @@ struct PythonBridge: Sendable {
     func editorEnvironment(_ base: [String: String]) -> [String: String] {
         var env = Self.withoutPythonVariables(base)
         env["LAWNOTES_REPORT_NOTE"] = "1"   // the editor tells this window which note its active pane shows (OSC 7)
+        env["LAWNOTES_REPORT_TABS"] = "1"   // the editor reports all open workspace tabs & badges (OSC 7770)
         guard bundled else { return env }
         if let helpers { env["LAWNOTES_HELPERS"] = helpers }
         env["LAWNOTES_GIT"] = DeveloperTools.git(environment: base) ?? ""
@@ -130,11 +131,17 @@ struct PythonBridge: Sendable {
 
 // MARK: - The spaces file
 
+struct SavedTab: Codable, Equatable, Sendable {
+    var path: String
+    var pinned: Bool = false
+}
+
 struct SpaceEntry: Codable, Equatable, Sendable {
     var name: String
     var folder: String?       // nil: the first space, whose folder is whatever notesdir says
     var last: String?         // the note open there last, relative to its folder
     var tabs: [String]?       // the notes open in this window's tab strip, relative to its folder
+    var savedTabs: [SavedTab]?
     var activeTab: String?
 }
 
@@ -309,13 +316,35 @@ struct SpacesStore {
     /// What the tab strip held for a space (relative paths), for the next launch.
     func savedTabs(_ name: String) -> (paths: [String], active: String?) {
         let e = file.spaces.first { $0.name == name }
+        if let saved = e?.savedTabs, !saved.isEmpty {
+            return (saved.map(\.path), e?.activeTab)
+        }
         return (e?.tabs ?? [], e?.activeTab)
     }
 
+    func savedTabEntries(_ name: String) -> (entries: [SavedTab], active: String?) {
+        let e = file.spaces.first { $0.name == name }
+        if let saved = e?.savedTabs, !saved.isEmpty {
+            return (saved, e?.activeTab)
+        }
+        return ((e?.tabs ?? []).map { SavedTab(path: $0, pinned: false) }, e?.activeTab)
+    }
+
     mutating func setTabs(_ name: String, paths: [String], active: String?) throws {
+        try setSavedTabs(name, entries: paths.map { SavedTab(path: $0, pinned: false) }, active: active)
+    }
+
+    mutating func setSavedTabs(_ name: String, entries: [SavedTab], active: String?) throws {
         guard let i = file.spaces.firstIndex(where: { $0.name == name }) else { throw SpacesError.unknown(name) }
-        if (file.spaces[i].tabs ?? []) == paths && file.spaces[i].activeTab == active { return }
-        try change { $0.spaces[i].tabs = paths.isEmpty ? nil : paths; $0.spaces[i].activeTab = active }
+        let paths = entries.map(\.path)
+        let hasPinned = entries.contains(where: \.pinned)
+        let targetSaved: [SavedTab]? = (!entries.isEmpty && hasPinned) ? entries : nil
+        if (file.spaces[i].tabs ?? []) == paths && file.spaces[i].savedTabs == targetSaved && file.spaces[i].activeTab == active { return }
+        try change {
+            $0.spaces[i].tabs = paths.isEmpty ? nil : paths
+            $0.spaces[i].savedTabs = targetSaved
+            $0.spaces[i].activeTab = active
+        }
     }
 
     mutating func setLast(_ name: String, note: String?) throws {

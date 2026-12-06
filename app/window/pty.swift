@@ -107,5 +107,6 @@ final class PTYSession {
     /// What closing a terminal does: the editor saves the note and exits on SIGHUP.
     func hangUp() { kill(pid, SIGHUP) }
     func kill9() { kill(pid, SIGKILL) }
+    func sendSignal(_ sig: Int32) { kill(pid, sig) }
 }
 

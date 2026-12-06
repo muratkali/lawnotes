@@ -16,6 +16,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var onGridResize: (Int, Int) -> Void = { _, _ in }
     /// Control+Tab and Control+Shift+Tab: show the next or previous note tab (+1 or -1).
     var onTabStep: (Int) -> Void = { _ in }
+    /// Cmd+1..9: switch directly to the tab at index (8 means last tab).
+    var onSelectTabIndex: (Int) -> Void = { _ in }
     /// Cmd+Shift+P: open or toggle the native command palette.
     var onCommandPalette: () -> Void = {}
     /// The notes background colour, told whenever it changes (a new theme), so the sidebar can match it.
@@ -322,6 +324,11 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if mods == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "p" {
             onCommandPalette()
+            return true
+        }
+        if mods == [.command], let chars = event.charactersIgnoringModifiers, chars.count == 1,
+           let d = Int(chars), (1...9).contains(d) {
+            onSelectTabIndex(d - 1)
             return true
         }
         return tabStep(event) || super.performKeyEquivalent(with: event)
