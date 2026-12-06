@@ -1248,6 +1248,15 @@ class TabModelTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr.decode())
         self.assertIn("O 1", r.stdout.decode())
 
+    def test_load_12_pinned_keeps_unpinned_active_tab(self):
+        entries = [{"path": f"/n/P{i:02d}.md", "pinned": True} for i in range(12)] + [{"path": "/n/Active.md", "pinned": False}]
+        payload = json.dumps({"entries": entries, "active": "/n/Active.md"})
+        s = self.ask(f"load {payload}")
+        paths = [t["path"] for t in s["tabs"]]
+        self.assertEqual(len(paths), 13)
+        self.assertIn("/n/Active.md", paths)
+        self.assertEqual(self.active(s), ["/n/Active.md"])
+
 
 class ColourHelperTests(unittest.TestCase):
     @staticmethod
@@ -1284,6 +1293,7 @@ class ColourHelperTests(unittest.TestCase):
         self.assertEqual(got, ["dark", "dark", "light", "light", "dark", "light"])
 
 
+@unittest.skipUnless(have_pty(), "no pseudo-terminals here")
 class TabsHostTests(SpacesCase):
     """The editor behind the window, reporting its note: tabs follow, and come back next time."""
 
@@ -1464,6 +1474,30 @@ class TabsHostTests(SpacesCase):
         self.assertIn("BEFORE_DELAY", duty_after)
         self.assertNotIn("AFTER_DELAY", duty_after)
         self.assertIn("AFTER_DELAY", other_after)
+
+    def test_mixed_live_dormant_reorder_across_live_index_change(self):
+        # Run 1 creates saved tabs [Tort/Duty.md, Tort/Other.md, Contract.md]
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\nopen Contract.md\nwait 1500\n")
+        # Run 2 opens Contract (live), switches to Duty (live), leaving Other dormant in the middle:
+        # [Duty (live), Other (dormant), Contract (live)]. Drag Contract across Other+Duty to 0 -> [Contract, Duty, Other].
+        _screen, info, r = self.run_host("wait 1500\ntab Tort/Duty.md\nwait 1200\nreordertab Contract.md 0\nwait 1500\n")
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Contract", "Duty", "Other"], r.stderr.decode())
+
+    def test_launch_restores_saved_active_tab_even_when_space_last_differs(self):
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\n")
+        self.assertEqual(self.spaces("last", self.listing()[0]["name"], "Tort/Duty.md")[0], 0)
+        _screen, info, r = self.run_host("wait 1500\n")
+        self.assertEqual(info["note"], "Tort/Other.md", r.stderr.decode())
+
+    def test_selecting_space_named_interactive_tutorial_leaves_tutorial_mode(self):
+        tut_named_dir = self.folder("UserTut2")
+        with open(os.path.join(tut_named_dir, "UserTut2.md"), "w") as f:
+            f.write("# Real Interactive Tutorial Space\n")
+        self.assertEqual(self.spaces("add", "Interactive Tutorial", tut_named_dir)[0], 0)
+        self.assertEqual(self.spaces("last", "Interactive Tutorial", "UserTut2.md")[0], 0)
+        _screen, info, r = self.run_host("wait 1200\ntutorial\nwait 1500\nselect Interactive Tutorial\nwait 1500\n")
+        self.assertEqual(info["space"], "Interactive Tutorial", r.stderr.decode())
+        self.assertEqual(info["note"], "UserTut2.md", r.stderr.decode())
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

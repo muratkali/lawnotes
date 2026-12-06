@@ -48,7 +48,7 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
     private var roots: [SidebarItem] = []
     private var expanded = Set<String>()
     private var spaces: [Space] = []
-    private var selected = ""
+    private var selected: String? = ""
     private var listing: Listing?
     private var highlighted: String?
 
@@ -120,7 +120,7 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
 
     // MARK: content
 
-    func update(spaces: [Space], selected: String, listing: Listing?, highlighted: String?) {
+    func update(spaces: [Space], selected: String?, listing: Listing?, highlighted: String?) {
         self.spaces = spaces
         self.selected = selected
         self.listing = listing
@@ -173,6 +173,10 @@ final class SidebarController: NSObject, NSOutlineViewDataSource, NSOutlineViewD
                 if let f = find(i.children, key) { return f }
             }
             return nil
+        }
+        guard let selected else {
+            outline.deselectAll(nil)
+            return
         }
         var target = find(roots, "space:" + selected)
         if let h = highlighted, let note = find(roots, "note:" + h), outline.row(forItem: note) >= 0 { target = note }

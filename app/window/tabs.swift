@@ -181,6 +181,29 @@ struct TabBook: Sendable {
         }
     }
 
+    /// Arrange the current tab strip to match confirmed slot tokens (`"id:<id>"` or `"key:<key>"`) before `applyReport`.
+    mutating func applySlotOrder(_ slotTokens: [String]) {
+        edit { l in
+            var remaining = l.tabs
+            var arranged: [TabEntry] = []
+            for tok in slotTokens {
+                if tok.hasPrefix("id:") {
+                    let targetID = String(tok.dropFirst(3))
+                    if let idx = remaining.firstIndex(where: { $0.id == targetID }) {
+                        arranged.append(remaining.remove(at: idx))
+                    }
+                } else if tok.hasPrefix("key:") {
+                    let targetKey = String(tok.dropFirst(4))
+                    if let idx = remaining.firstIndex(where: { $0.id.isEmpty && $0.key == targetKey }) {
+                        arranged.append(remaining.remove(at: idx))
+                    }
+                }
+            }
+            arranged.append(contentsOf: remaining)
+            l.tabs = arranged
+        }
+    }
+
     /// Reconcile a full OSC 7770 workspace-tab report from Python while preserving dormant restored tabs and order.
     /// Live tabs always appear in Python's confirmed order with each ID matched at most once.
     /// Returns live IDs whose saved dormant pinned state should be synced back to Python.
@@ -377,7 +400,8 @@ struct TabBook: Sendable {
         lists[space] = l
     }
 
-    /// Restore a saved list (oldest first, the active one last in recency): the cap applies and missing notes are dropped.
+    /// Restore a saved list (oldest first, the active one last in recency): missing notes are dropped and
+    /// unpinned non-active tabs are evicted down to `cap` (pinned tabs and the active tab are never evicted).
     mutating func load(space: String, entries: [(path: String, pinned: Bool)], active: String?, exists: (String) -> Bool) {
         var l = TabList()
         for entry in entries where exists(entry.path) {
@@ -390,8 +414,6 @@ struct TabBook: Sendable {
         let activeKey = active.map(Self.key)
         while l.tabs.count > Self.cap {
             if let dropIdx = l.tabs.firstIndex(where: { !$0.pinned && $0.key != activeKey }) {
-                l.stamps[l.tabs.remove(at: dropIdx).key] = nil
-            } else if let dropIdx = l.tabs.firstIndex(where: { !$0.pinned }) {
                 l.stamps[l.tabs.remove(at: dropIdx).key] = nil
             } else {
                 break

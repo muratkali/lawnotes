@@ -59,7 +59,7 @@ func render(arguments: [String]) {
         var reports: [String] = []
         t.onNoteReport = { reports.append("R " + $0) }
         t.onTabsReport = { if let s = String(data: $0, encoding: .utf8) { reports.append("T " + s) } }
-        t.onOSCTooLong = { reports.append("O \(t.oscTooLongCount)") }
+        t.onOSCTooLong = { [weak t] in reports.append("O \(t?.oscTooLongCount ?? 0)") }
         for p in pieces { t.feed(Array(p)) }
         return ([dump(t, attrs: true)] + reports).joined(separator: "\n")
     }

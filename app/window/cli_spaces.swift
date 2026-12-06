@@ -119,12 +119,10 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
         case "closetab": if let s = host.running { host.closeTab(s.folder + "/" + rest) }
         case "pintab": if let s = host.running { host.pinTab(s.folder + "/" + rest) }
         case "reordertab":
-            if let s = host.running {
-                let parts = rest.split(separator: " ")
-                if parts.count >= 2, let idx = Int(parts.last!) {
-                    let rel = parts.dropLast().joined(separator: " ")
-                    host.reorderTab(s.folder + "/" + rel, to: idx)
-                }
+            if let s = host.running, let sep = rest.lastIndex(of: " "),
+               let idx = Int(rest[rest.index(after: sep)...]) {
+                let rel = String(rest[..<sep])
+                host.reorderTab(s.folder + "/" + rel, to: idx)
             }
         case "tutorial":
             host.switchToTutorial(reset: rest == "reset")

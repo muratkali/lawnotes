@@ -30,6 +30,13 @@ final class EditorHost {
     private var pending: Space?
     private var pendingArguments: [String] = []
     private var persistNextSelection = true
+    private struct PendingReorder {
+        let spaceKey: String
+        let expectedLiveIDs: [String]
+        let slotTokens: [String]
+        let createdAt: Date
+    }
+    private var pendingReorder: PendingReorder?
     private var stopTimer: Task<Void, Never>?
 
     var onOutput: () -> Void = {}
@@ -80,12 +87,17 @@ final class EditorHost {
         reportSeen = false
         tabsReportSeen = false
         tabsAssembler.reset()
-        let isTutorial = extraArguments.contains("--tutorial") || space.folder == Self.tutorialFolder(environment: environment)
-        useTabs(of: space, isTutorial: isTutorial)
+        let isTutorial = extraArguments.contains("--tutorial") || TabBook.key(space.folder) == TabBook.key(Self.tutorialFolder(environment: environment))
         var note: [String] = extraArguments
-        if note.isEmpty, let last = space.last {
-            let path = space.folder + "/" + last
-            if FileManager.default.fileExists(atPath: path) { note = [path] }
+        if note.isEmpty {
+            let candidates = [!isTutorial ? store.savedTabEntries(space.name).active : nil, space.last]
+            for candidate in candidates.compactMap({ $0 }) {
+                let path = space.folder + "/" + candidate
+                if FileManager.default.fileExists(atPath: path) {
+                    note = [path]
+                    break
+                }
+            }
         }
         var env = bridge.editorEnvironment(environment)
         env["LAWNOTES_DIR"] = space.folder
@@ -115,6 +127,7 @@ final class EditorHost {
             runningTutorial = isTutorial
             state = .running
             generation = nextGen
+            useTabs(of: space, isTutorial: isTutorial)
             let mine = generation
             let events = s.events
             Task { @MainActor [weak self] in
@@ -126,7 +139,6 @@ final class EditorHost {
             onSpaceStarted(space)
         } catch {
             try? FileManager.default.removeItem(atPath: nextSessionDir)
-            runningTutorial = false
             onError("\(error)")
         }
     }
@@ -161,6 +173,7 @@ final class EditorHost {
             }
             if let r = running { remember(r) }
             runningTutorial = false
+            pendingReorder = nil
             if let next = pending {
                 let nextArgs = pendingArguments
                 let persist = persistNextSelection
@@ -180,6 +193,7 @@ final class EditorHost {
 
     /// Ask for another space. The editor in the way is asked to leave first; it saves on the way out.
     func switchTo(_ target: Space, force: Bool = false, extraArguments: [String] = [], persistSelection: Bool = true) {
+        let targetIsTutorial = extraArguments.contains("--tutorial") || TabBook.key(target.folder) == TabBook.key(Self.tutorialFolder(environment: environment))
         switch state {
         case .idle: launch(target, extraArguments: extraArguments, persistSelection: persistSelection)
         case .stopping:
@@ -187,7 +201,7 @@ final class EditorHost {
             pendingArguments = extraArguments
             persistNextSelection = persistSelection
         case .running:
-            if !force && running == target { return }
+            if !force && runningTutorial == targetIsTutorial && running == target { return }
             pending = target
             pendingArguments = extraArguments
             persistNextSelection = persistSelection
@@ -269,6 +283,12 @@ final class EditorHost {
         }
     }
 
+    private func dormantLiveInsertIndex(for entry: TabEntry) -> Int {
+        let l = tabs.list
+        guard let i = l.index(of: entry.key) else { return l.tabs.filter { !$0.id.isEmpty }.count }
+        return l.tabs.prefix(i).filter { !$0.id.isEmpty }.count
+    }
+
     /// Ask the editor to open or focus a note; running editors switch/open a tab via the per-instance session file.
     func requestNote(path: String) {
         if state == .running {
@@ -279,7 +299,7 @@ final class EditorHost {
                 if !entry.id.isEmpty {
                     sendSessionCommand(["cmd": "switch_tab", "id": entry.id])
                 } else {
-                    sendSessionCommand(["cmd": "new_tab", "path": path, "pinned": entry.pinned])
+                    sendSessionCommand(["cmd": "new_tab", "path": path, "pinned": entry.pinned, "index": dormantLiveInsertIndex(for: entry)])
                 }
             } else {
                 sendSessionCommand(["cmd": "open", "path": path, "new_tab": true])
@@ -304,6 +324,16 @@ final class EditorHost {
         let wasReady = reportSeen || tabsReportSeen
         tabsReportSeen = true
         reportSeen = true
+        if let pending = pendingReorder {
+            let reportIDs = report.tabs.map(\.id)
+            if pending.spaceKey == tabs.current && pending.expectedLiveIDs == reportIDs {
+                tabs.applySlotOrder(pending.slotTokens)
+                pendingReorder = nil
+            } else if pending.spaceKey != tabs.current || Set(pending.expectedLiveIDs) != Set(reportIDs)
+                || Date().timeIntervalSince(pending.createdAt) > 2.0 {
+                pendingReorder = nil
+            }
+        }
         let pinsToSync = tabs.applyReport(report)
         saveTabs()
         onTabsChanged()
@@ -353,6 +383,7 @@ final class EditorHost {
     // MARK: tabs
 
     private func useTabs(of space: Space, isTutorial: Bool = false) {
+        pendingReorder = nil
         if isTutorial {
             tabs.use(Self.tutorialTabKey)
             tabs.detachLiveIDs()
@@ -397,7 +428,7 @@ final class EditorHost {
             if !entry.id.isEmpty {
                 sendSessionCommand(["cmd": "switch_tab", "id": entry.id])
             } else if state == .running {
-                sendSessionCommand(["cmd": "new_tab", "path": entry.path, "pinned": entry.pinned])
+                sendSessionCommand(["cmd": "new_tab", "path": entry.path, "pinned": entry.pinned, "index": dormantLiveInsertIndex(for: entry)])
             } else {
                 requestNote(path: entry.path)
             }
@@ -409,6 +440,7 @@ final class EditorHost {
     /// Close a tab by id or path; live tabs wait for Python OSC 7770 confirmation, dormant tabs drop locally.
     func closeTab(_ idOrPath: String) {
         guard let entry = matchedTab(idOrPath) else { return }
+        pendingReorder = nil
         if state == .running && !entry.id.isEmpty {
             let liveCount = tabs.list.tabs.filter { !$0.id.isEmpty }.count
             if liveCount > 1 {
@@ -447,6 +479,7 @@ final class EditorHost {
 
     func pinTab(_ idOrPath: String) {
         guard let before = matchedTab(idOrPath) else { return }
+        pendingReorder = nil
         if state == .running && !before.id.isEmpty {
             sendSessionCommand(["cmd": "pin_tab", "id": before.id, "pinned": !before.pinned])
             return
@@ -470,6 +503,14 @@ final class EditorHost {
             simulated.insert(item, at: clamped)
             let newLiveIdx = simulated.filter({ !$0.id.isEmpty }).firstIndex(where: { $0.id == entry.id })
             if newLiveIdx != oldLiveIdx, let liveIdx = newLiveIdx {
+                let expectedLiveIDs = simulated.filter { !$0.id.isEmpty }.map(\.id)
+                let slotTokens = simulated.map { $0.id.isEmpty ? "key:" + $0.key : "id:" + $0.id }
+                pendingReorder = PendingReorder(
+                    spaceKey: tabs.current,
+                    expectedLiveIDs: expectedLiveIDs,
+                    slotTokens: slotTokens,
+                    createdAt: Date()
+                )
                 sendSessionCommand(["cmd": "reorder_tab", "id": entry.id, "index": liveIdx])
                 return
             }
@@ -481,6 +522,7 @@ final class EditorHost {
 
     func closeOtherTabs(keeping idOrPath: String) {
         guard let entry = matchedTab(idOrPath) else { return }
+        pendingReorder = nil
         if state == .running {
             tabs.closeDormantOthers(keeping: idOrPath)
             saveTabs()

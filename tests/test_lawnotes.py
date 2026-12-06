@@ -4,6 +4,8 @@ Run: python3 -m unittest discover -s tests -v
 Uses only temporary folders; never touches your notes, history or install.
 """
 import datetime
+import errno
+import glob
 import io
 import json
 import os
@@ -915,14 +917,21 @@ class RevisionTests(unittest.TestCase):
         data = '{"version":1,"cards":{"case":{"box":1,"at":10.0}}}'
         with open(path, "w") as f:
             f.write(data)
-        for error in (RecursionError("too deep"), ValueError("bad value")):
+        for error in (RecursionError("too deep"), ValueError("bad value"), TypeError("unserializable")):
             with self.subTest(error=type(error).__name__):
                 with mock.patch.object(lawnotes.json, "dump", side_effect=error):
                     with self.assertRaises(OSError):
                         lawnotes.save_progress({"rated": {"box": 1, "at": 40.0}})
                 with open(path) as f:
                     self.assertEqual(f.read(), data)
-                self.assertFalse(os.path.exists(path + ".saving~"))
+                self.assertEqual(glob.glob(os.path.join(os.path.dirname(path), "*.saving~")), [])
+        with self.subTest(error="replace_after_mkstemp"):
+            with mock.patch.object(lawnotes.os, "replace", side_effect=OSError(errno.EPERM, "denied")):
+                with self.assertRaises(OSError):
+                    lawnotes.save_progress({"rated": {"box": 1, "at": 40.0}})
+            with open(path) as f:
+                self.assertEqual(f.read(), data)
+            self.assertEqual(glob.glob(os.path.join(os.path.dirname(path), "*.saving~")), [])
 
     def test_history_leaves_progress_out(self):
         self.assertIn(".*", lawnotes.HISTORY_EXCLUDE.split("\n"))
@@ -5190,10 +5199,8 @@ class ReviewRegressionTests(unittest.TestCase):
              mock.patch.object(lawnotes, "ABBREV_FILE", bad_abbr), \
              mock.patch.object(lawnotes, "HISTORY_DIR", tut_hist_sym), \
              mock.patch.object(lawnotes, "tutorial_history_dir", lambda: tut_hist_sym):
-            try:
+            with self.assertRaises(ValueError):
                 lawnotes.seed_tutorial(reset=True)
-            except (OSError, ValueError):
-                pass
             app_tut = self._make_app(tut_dir)
             listed_rels = [rel for _, rel, _ in app_tut.list_notes()]
             self.assertIn("SafeNote.md", listed_rels)
@@ -5615,29 +5622,32 @@ class ReviewRegressionTests(unittest.TestCase):
             "Practice Note 2 and Guidance Note 7 explain Note 1: key points.",
             "We received a note 3 days ago; see footnote 4, which explains more.",
             "Compare (note 4), note 4 above, and see footnote 4 and note 2.",
-            "- Top[^4]",
+            "  - Lead[^9] then Top[^4]",
             "",
             "       7-space prose inside 2-space bullet[^2]",
+            "",
             "        8-space code inside 2-space bullet[^99]",
-            "  - Sub[^4]",
+            "    - Sub[^4]",
             "",
             "         9-space prose inside 4-space nested bullet[^2]",
+            "",
             "          10-space code inside 4-space nested bullet[^88]",
             "",
+            "[^9]: Lead authority",
             "[^4]: Main authority",
             "[^2]: Supporting authority",
         ]
         out, mapping, err = lawnotes.renumber_footnotes_checked(lines)
         self.assertIsNone(err, err)
-        self.assertEqual(mapping, {4: 1, 2: 2})
+        self.assertEqual(mapping, {9: 1, 4: 2, 2: 3})
         self.assertEqual(out[0], lines[0])
-        self.assertEqual(out[1], "We received a note 3 days ago; see footnote 1, which explains more.")
-        self.assertEqual(out[2], "Compare (note 1), note 1 above, and see footnote 1 and note 2.")
-        self.assertEqual(out[5], "       7-space prose inside 2-space bullet[^2]")
-        self.assertEqual(out[6], "        8-space code inside 2-space bullet[^99]")
-        self.assertEqual(out[7], "  - Sub[^1]")
-        self.assertEqual(out[9], "         9-space prose inside 4-space nested bullet[^2]")
-        self.assertEqual(out[10], "          10-space code inside 4-space nested bullet[^88]")
+        self.assertEqual(out[1], "We received a note 3 days ago; see footnote 2, which explains more.")
+        self.assertEqual(out[2], "Compare (note 2), note 2 above, and see footnote 2 and note 3.")
+        self.assertEqual(out[5], "       7-space prose inside 2-space bullet[^3]")
+        self.assertEqual(out[7], "        8-space code inside 2-space bullet[^99]")
+        self.assertEqual(out[8], "    - Sub[^2]")
+        self.assertEqual(out[10], "         9-space prose inside 4-space nested bullet[^3]")
+        self.assertEqual(out[12], "          10-space code inside 4-space nested bullet[^88]")
 
         _, _, err_unres = lawnotes.renumber_footnotes_checked(
             ["See footnote 9 and compare note 4.", "Text[^4]", "[^4]: Auth"]
@@ -5799,32 +5809,264 @@ class ReviewRegressionTests(unittest.TestCase):
 
             # >64-chunk OSC 7770 cap keeps active + pinned tabs within MAX_OSC_PARTS
             big_app = self._make_app(notes_dir)
-            big_dir = os.path.join(notes_dir, "A" * 200, "B" * 200)
+            big_dir = os.path.join(notes_dir, "A" * 200, "B" * 200, "C" * 200)
             os.makedirs(big_dir, exist_ok=True)
             big_tabs = []
-            for idx in range(20):
-                tp = os.path.join(big_dir, f"Note_{idx:02d}_" + ("x" * 200) + ".md")
+            for idx in range(110):
+                tp = os.path.join(big_dir, f"Note_{idx:03d}_" + ("x" * 200) + ".md")
                 with open(tp, "w", encoding="utf-8") as fh:
-                    fh.write(f"# {idx}\n" + ("word " * 80))
+                    fh.write(f"# {idx}\n")
                 t = big_app._make_tab(pinned=(idx == 0))
                 t.pane.buf = lawnotes.Buffer(tp)
                 big_tabs.append(t)
             big_app.tabs = big_tabs
-            big_app.tab_index = 18
-            big_app.pane = big_tabs[18].pane
-            big_app.buf = big_tabs[18].pane.buf
+            big_app.tab_index = 108
+            big_app.pane = big_tabs[108].pane
+            big_app.buf = big_tabs[108].pane.buf
             big_app.MAX_OSC_PARTS = 1
             buf_out = io.StringIO()
             with mock.patch("sys.stdout", buf_out):
                 big_app.report_tabs()
+                first_raw = buf_out.getvalue()
+                buf_out.truncate(0)
+                buf_out.seek(0)
+                big_app.report_tabs()
+                second_raw = buf_out.getvalue()
             frames = [
                 json.loads(part.split("\x07", 1)[0])
-                for part in buf_out.getvalue().split("\x1b]7770;")[1:]
+                for part in first_raw.split("\x1b]7770;")[1:]
             ]
-            self.assertLessEqual(len(frames), 1)
+            self.assertEqual(len(frames), 1)
+            self.assertEqual(frames[0]["total"], 1)
+            self.assertEqual(second_raw, "")
             emitted_ids = {it["id"] for fr in frames for it in fr["tabs"]}
             self.assertIn(big_tabs[0].id, emitted_ids)
-            self.assertIn(big_tabs[18].id, emitted_ids)
+            self.assertIn(big_tabs[108].id, emitted_ids)
+            self.assertLess(len(emitted_ids), 110)
+
+    def test_round3_footnote_masks_and_cross_refs(self):
+        # Fence inside list + blank line keeps 4-space list continuation live
+        list_fence = [
+            "- item[^7]",
+            "  ```",
+            "  inside [^7] code",
+            "  ```",
+            "",
+            "    continuation[^7]",
+            "",
+            "[^7]: Live def",
+        ]
+        out, mapping, err = lawnotes.renumber_footnotes_checked(list_fence)
+        self.assertIsNone(err, err)
+        self.assertEqual(mapping, {7: 1})
+        self.assertEqual(out[0], "- item[^1]")
+        self.assertEqual(out[2], "  inside [^7] code")
+        self.assertEqual(out[5], "    continuation[^1]")
+        self.assertEqual(out[7], "[^1]: Live def")
+
+        # Tab-indented fence inside footnote def preserves literal [^2]
+        tab_fence = ["A[^2] B[^1].", "", "[^1]: one", "\t```", "\tsee [^2] in code", "\t```", "[^2]: two"]
+        out_tab, map_tab, err_tab = lawnotes.renumber_footnotes_checked(tab_fence)
+        self.assertIsNone(err_tab, err_tab)
+        self.assertEqual(map_tab, {2: 1, 1: 2})
+        self.assertEqual(out_tab, ["A[^1] B[^2].", "", "[^1]: two", "[^2]: one", "\t```", "\tsee [^2] in code", "\t```"])
+
+        # Blockquote fence preserves literal [^9], unmatched backtick & escaped backslash stay live, * * * stays thematic break
+        bq_and_escapes = [
+            "Real[^9] and a `literal backtick then \\\\[^9]",
+            "> ~~~",
+            "> literal [^9] in bq code",
+            "> ~~~",
+            "* * *",
+            "",
+            "    indented[^99]",
+            "",
+            "[^9]: Ninth",
+        ]
+        out_bq, map_bq, err_bq = lawnotes.renumber_footnotes_checked(bq_and_escapes)
+        self.assertIsNone(err_bq, err_bq)
+        self.assertEqual(map_bq, {9: 1})
+        self.assertEqual(out_bq[0], "Real[^1] and a `literal backtick then \\\\[^1]")
+        self.assertEqual(out_bq[2], "> literal [^9] in bq code")
+        self.assertEqual(out_bq[6], "    indented[^99]")
+
+        # Repro A & B + compound cues & ambiguous ranges
+        repro_a = ["A[^2] B[^1]. See note 2 and note 1.", "", "[^2]: first", "[^1]: second"]
+        out_a, map_a, err_a = lawnotes.renumber_footnotes_checked(repro_a)
+        self.assertIsNone(err_a, err_a)
+        self.assertEqual(map_a, {2: 1, 1: 2})
+        self.assertEqual(out_a[0], "A[^1] B[^2]. See note 1 and note 2.")
+
+        repro_b = [
+            "A[^4] B[^3] C[^2]. Compare note 4 above. Contrast note 3 below. See also note 2. Lord Atkin note 3 above. Practice Note 2 above.",
+            "See footnote 4 and note 2 days elapsed.",
+            "",
+            "[^4]: four",
+            "[^3]: three",
+            "[^2]: two",
+        ]
+        out_b, map_b, err_b = lawnotes.renumber_footnotes_checked(repro_b)
+        self.assertIsNone(err_b, err_b)
+        self.assertEqual(map_b, {4: 1, 3: 2, 2: 3})
+        self.assertEqual(
+            out_b[0],
+            "A[^1] B[^2] C[^3]. Compare note 1 above. Contrast note 2 below. See also note 3. Lord Atkin note 2 above. Practice Note 2 above.",
+        )
+        self.assertEqual(out_b[1], "See footnote 1 and note 2 days elapsed.")
+
+        for amb in (
+            ["Notes 2\u20134 explain the exception.", "A[^2] B[^4]", "[^2]: a", "[^4]: b"],
+            ["See footnotes 2 to 4.", "A[^2] B[^4]", "[^2]: a", "[^4]: b"],
+            ["See (n 3, 4).", "A[^3] B[^4]", "[^3]: a", "[^4]: b"],
+        ):
+            _, _, err_amb = lawnotes.renumber_footnotes_checked(amb)
+            self.assertIsNotNone(err_amb, amb[0])
+
+    def test_round3_tutorial_reset_hardlink_fifo_umask_themes_and_reload(self):
+        fake_home = tempfile.mkdtemp(dir=TMP)
+        outside = tempfile.mkdtemp(dir=TMP)
+        canary = os.path.join(outside, "canary.md")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("KEEP EXTERNAL")
+
+        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            tdir = lawnotes.seed_tutorial(reset=True)
+            seed_start = os.path.join(tdir, "Start Here \u2014 Tutorial.md")
+            os.remove(seed_start)
+            os.link(canary, seed_start)
+            lawnotes.seed_tutorial(reset=True)
+            with open(canary, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "KEEP EXTERNAL")
+            self.assertGreater(os.path.getsize(seed_start), 20)
+
+            seed_case = os.path.join(tdir, "Tort", "Donoghue v Stevenson.md")
+            os.remove(seed_case)
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(seed_case)
+                lawnotes.seed_tutorial(reset=True)
+                self.assertTrue(os.path.isfile(seed_case) and not os.path.islink(seed_case))
+
+            # Symlinked .themes blocked in tutorial mode, check_outside_change skips symlink swap
+            bad_themes = os.path.join(tdir, ".themes")
+            os.symlink(outside, bad_themes)
+            app = self._make_app(tdir)
+            app.tutorial_mode = True
+            with mock.patch.object(lawnotes, "NOTES_DIR", tdir), \
+                 mock.patch.object(lawnotes, "THEMES_DIR", bad_themes), \
+                 mock.patch.object(lawnotes, "TUTORIAL_MODE", True):
+                app.prompt = lambda _p: "EvilTheme"
+                with mock.patch.object(app, "pick", return_value=("new", "")):
+                    app.choose_theme()
+                self.assertEqual(os.listdir(outside), ["canary.md"])
+
+                note = os.path.join(tdir, "Clean.md")
+                with open(note, "w", encoding="utf-8") as fh:
+                    fh.write("# Safe\n")
+                self.assertTrue(app.open(note))
+                os.remove(note)
+                os.symlink(canary, note)
+                os.utime(canary, (time.time() + 10, time.time() + 10))
+                app.check_outside_change()
+                self.assertEqual(app.buf.lines, ["# Safe"])
+
+        # _atomic_write_text respects umask and succeeds near 240-byte NAME_MAX
+        long_dir = tempfile.mkdtemp(dir=TMP)
+        long_path = os.path.join(long_dir, ("n" * 240) + ".md")
+        old_umask = os.umask(0o022)
+        try:
+            lawnotes._atomic_write_text(long_path, "# Long\n", prefix=".note-", suffix=".saving~", fsync=False)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(os.stat(long_path).st_mode & 0o777, 0o644)
+
+    def test_round3_sort_irac_attack_export_and_spool(self):
+        # Mixed-script filenames sort cleanly without TypeError
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        folder = os.path.join(notes_dir, "Week")
+        os.makedirs(folder, exist_ok=True)
+        for fname in ("Week 10.md", "Week 2.md", "Week \u0662.md"):
+            with open(os.path.join(folder, fname), "w", encoding="utf-8") as fh:
+                fh.write("# Note\n")
+        app = self._make_app(notes_dir)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
+            listed = app.list_notes()
+            sorted_names = [n for n, _ in lawnotes.notes_in_folder(listed, "Week")]
+            self.assertEqual(len(sorted_names), 3)
+            self.assertEqual([n for n, _ in app.folder_notes("Week")], sorted_names)
+
+            # IRAC checker ignores heading-line comment & Case Brief template; Attack Sheet keeps bold & skips fences
+            brief = [txt for label, lines in lawnotes.TEMPLATES if label == "Case brief" for txt in lines]
+            self.assertEqual(lawnotes.irac_issues(brief), [])
+            comment_rule = ["### Issue", "- Real issue?", "### Rule // Donoghue v Stevenson", "### Application", "- Applied to facts here", "### Conclusion", "- Done."]
+            self.assertIn("Empty Rule section", [m[3] for m in lawnotes.irac_issues(comment_rule)])
+            attack = lawnotes.condense_attack_sheet([
+                ("Tort.md", ["- **Ratio:** Duty of care applies.", "```", "Caparo Industries plc v Dickman [1990] 2 AC 605", "```"])
+            ])
+            self.assertIn("- **Ratio:** Duty of care applies.", attack)
+            self.assertNotIn("Caparo", attack)
+
+            # _write_markdown_export catches ExportError
+            with mock.patch.object(lawnotes, "write_export", side_effect=lawnotes.ExportError("symlink blocked")):
+                self.assertIsNone(app._write_markdown_export("Out", "# X\n", "out"))
+                self.assertIn("Export failed", app.msg)
+
+            # Failed App.open keeps pane.exam intact
+            existing = os.path.join(folder, "Week 2.md")
+            self.assertTrue(app.open(existing))
+            app.pane.exam = ("timer", 999)
+            locked = os.path.join(folder, "Locked.md")
+            with open(locked, "w", encoding="utf-8") as fh:
+                fh.write("# Secret\n")
+            os.chmod(locked, 0o000)
+            try:
+                if os.geteuid() != 0:
+                    self.assertFalse(app.open(locked))
+                    self.assertEqual(app.pane.exam, ("timer", 999))
+            finally:
+                os.chmod(locked, 0o600)
+
+            # session_note_path accepts uppercase .MD / .TXT
+            upper = os.path.join(notes_dir, "UPPER.MD")
+            with open(upper, "w", encoding="utf-8") as fh:
+                fh.write("# Upper\n")
+            self.assertEqual(lawnotes.session_note_path(upper), os.path.abspath(upper))
+
+            # Spool cursor past 1024 entries + 65-cmd single file remainder + [new_tab, open] from _consume_session_file
+            spool = tempfile.mkdtemp(dir=TMP)
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool):
+                for k in range(12):
+                    open(os.path.join(spool, f"skip-{k:04d}.tmp"), "w").close()
+                with open(os.path.join(spool, "9999-open.json"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"cmd": "open", "path": upper}) + "\n")
+                with mock.patch.object(app, "SESSION_MAX_SCAN_ENTRIES", 5):
+                    app._scan_cursor = 0
+                    for _ in range(4):
+                        app._consume_session_file()
+                        if os.path.realpath(app.buf.path) == os.path.realpath(upper):
+                            break
+                self.assertEqual(os.path.realpath(app.buf.path), os.path.realpath(upper))
+
+                with open(os.path.join(spool, "0001-big.json"), "w", encoding="utf-8") as fh:
+                    for k in range(5):
+                        fh.write(json.dumps({"cmd": "open", "path": upper if k < 4 else existing}) + "\n")
+                with mock.patch.object(app, "SESSION_MAX_CMDS_PER_PASS", 2):
+                    app._scan_cursor = 0
+                    app._consume_session_file()
+                    self.assertTrue(app._inbox_signal)
+                    self.assertTrue(os.path.exists(os.path.join(spool, "0001-big.json")))
+                    app._consume_session_file()
+                    app._consume_session_file()
+                self.assertEqual(os.path.realpath(app.buf.path), os.path.realpath(existing))
+                self.assertFalse(os.path.exists(os.path.join(spool, "0001-big.json")))
+
+                # [new_tab, open(target)] from _consume_session_file never wedges nested picker
+                with open(os.path.join(spool, "0002-batch.json"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps([{"cmd": "new_tab"}, {"cmd": "open", "path": upper}]) + "\n")
+                app._scan_cursor = 0
+                with mock.patch.object(app, "draw"), \
+                     mock.patch.object(app, "get_key", return_value=None):
+                    app._consume_session_file()
+                self.assertEqual(os.path.realpath(app.buf.path), os.path.realpath(upper))
 
 
 if __name__ == "__main__":

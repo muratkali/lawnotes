@@ -237,8 +237,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private func updateSidebar() {
         guard let host else { return }
         let current = shown ?? host.store.selected
-        sidebar.update(spaces: host.store.spaces, selected: current.name, listing: listing,
-                       highlighted: host.running?.name == current.name ? host.openNote : nil)
+        let showingTutorial = host.runningTutorial && TabBook.key(current.folder) == TabBook.key(EditorHost.tutorialFolder(environment: environment))
+        if showingTutorial {
+            sidebar.update(spaces: host.store.spaces, selected: nil, listing: nil, highlighted: nil)
+            return
+        }
+        let highlighted = (!host.runningTutorial && host.running?.name == current.name) ? host.openNote : nil
+        sidebar.update(spaces: host.store.spaces, selected: current.name, listing: listing, highlighted: highlighted)
     }
 
     private func refreshTree() {
@@ -249,7 +254,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         Task { @MainActor [weak self] in
             let result = await Task.detached { bridge.listing(of: folder) }.value
             guard let self, let result else { return }
-            self.host?.pruneTabs(folder: folder, listed: Set(result.notePaths.map(TabBook.key)))
+            if self.host?.runningTutorial != true {
+                self.host?.pruneTabs(folder: folder, listed: Set(result.notePaths.map(TabBook.key)))
+            }
             guard self.shown?.folder == folder, result != self.listing else { return }
             self.listing = result
             self.updateSidebar()
@@ -272,7 +279,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         shown = space
         listing = nil
         updateSidebar()
-        if host.running?.name == space.name { refreshTree(); return }
+        if !host.runningTutorial && host.running?.name == space.name { refreshTree(); return }
         if !space.exists {
             alert("“\(space.name)” isn't there", "Its folder, \(space.folder), can't be found. It is still in the sidebar; reconnect the drive or put the folder back, or remove the space.")
             shown = host.running
