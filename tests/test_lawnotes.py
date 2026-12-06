@@ -4640,6 +4640,7 @@ class WorkspaceTabsTests(unittest.TestCase):
              mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
             app = lawnotes.App(scr)
         app.speller = None
+        app.history.ok = False
         return app
 
     def test_tabs_lifecycle_pin_reorder_duplicate_close_and_osc7770(self):
@@ -4760,6 +4761,7 @@ class LegalStudyTests(unittest.TestCase):
              mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
             app = lawnotes.App(scr)
         app.speller = None
+        app.history.ok = False
         return app
 
     def test_insert_footnote_and_renumber_updates_refs_defs_and_cross_refs(self):
@@ -4957,6 +4959,7 @@ class ReviewRegressionTests(unittest.TestCase):
              mock.patch.object(lawnotes, "NOTES_DIR", notes_dir):
             app = lawnotes.App(scr)
         app.speller = None
+        app.history.ok = False
         return app
 
     def test_shutdown_from_new_tab_picker_saves_existing_dirty_tab(self):
@@ -5209,11 +5212,18 @@ class ReviewRegressionTests(unittest.TestCase):
             app_tut.open(real_in_tut)
             app_tut.open(sym_md)
             self.assertEqual(os.path.realpath(app_tut.buf.path), os.path.realpath(real_in_tut))
-            buf_sym = lawnotes.Buffer(sym_md)
-            buf_sym.lines = ["# Hacked"]
-            buf_sym.dirty = True
             with self.assertRaises(PermissionError):
-                buf_sym.save()
+                lawnotes.Buffer(sym_md)
+            swap_md = os.path.join(tut_dir, "SwapMe.md")
+            with open(swap_md, "w", encoding="utf-8") as fh:
+                fh.write("# Safe\n")
+            buf_swap = lawnotes.Buffer(swap_md)
+            os.unlink(swap_md)
+            os.symlink(outside_md, swap_md)
+            buf_swap.lines = ["# Hacked"]
+            buf_swap.dirty = True
+            with self.assertRaises(PermissionError):
+                buf_swap.save()
             self.assertIsNone(lawnotes.session_note_path(sym_md))
             with self.assertRaises(PermissionError):
                 lawnotes.save_setting("theme", "Evil")

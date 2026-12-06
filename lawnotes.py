@@ -1213,12 +1213,20 @@ _CUE_CHAIN_CONT_RE = re.compile(
 _LOC_NOTE_RE = re.compile(r"\bnote\s+(\d+)\s+(?:above|below|supra|infra|ante|post)\b", re.I)
 _CAP_PREFIX_RE = re.compile(r"\b[A-Z][A-Za-z'-]*\s+$")
 _RANGE_OP = r"(?:[-–—]\s*\d+\b|,\s*\d+\b|(?:and|&|to|through)\s+\d+\b)"
-_AMBIGUOUS_REF_RE = re.compile(
-    rf"(?:\(\s*(?:see\s+)?nn?\.?\s+\d+\s*{_RANGE_OP}"
-    rf"|\b(?:footnotes?|fns?\.?|nn\.?)\s+\d+\s*{_RANGE_OP}"
-    rf"|\bnotes\s+\d+\s*{_RANGE_OP}"
-    rf"|(?:\(\s*|\b{_FN_CUE_WORDS}\s+)notes?\s+\d+\s*{_RANGE_OP}"
-    rf"|\bnotes?\s+\d+\s*(?:[-–—]\s*\d+\b|(?:and|&|to|through)\s+\d+\b)\s+(?:above|below|supra|infra|ante|post)\b)",
+_NON_COMMA_RANGE_OP = r"(?:[-–—]\s*\d+\b|(?:and|&|to|through)\s+\d+\b)"
+_AMBIGUOUS_PLURAL_RE = re.compile(
+    rf"(?:\(\s*(?:see\s+)?nn\.?\s+\d+\s*{_RANGE_OP}"
+    rf"|\b(?:footnotes|fns\.?|nn\.?)\s+\d+\s*{_RANGE_OP}"
+    rf"|\bnotes\s+\d+\s*{_NON_COMMA_RANGE_OP}"
+    rf"|(?:\(\s*|\b{_FN_CUE_WORDS}\s+)notes\s+\d+\s*{_RANGE_OP}"
+    rf"|\bnotes\s+\d+\s*{_NON_COMMA_RANGE_OP}\s+(?:above|below|supra|infra|ante|post)\b)",
+    re.I,
+)
+_AMBIGUOUS_SINGULAR_RE = re.compile(
+    rf"(?:\(\s*(?:see\s+)?n\.?\s+\d+\s*{_RANGE_OP}"
+    rf"|\b(?:footnote|fn\.?)\s+\d+\s*{_RANGE_OP}"
+    rf"|(?:\(\s*|\b{_FN_CUE_WORDS}\s+)note\s+\d+\s*{_RANGE_OP}"
+    rf"|\bnote\s+\d+\s*(?:[-–—]\s*\d+\b|(?:and|&|to|through)\s+\d+\b)\s+(?:above|below|supra|infra|ante|post)\b)",
     re.I,
 )
 
@@ -1327,9 +1335,10 @@ def renumber_footnotes_checked(lines):
     ambiguous_refs = []
 
     def _scan_clean(clean, offset=0):
-        for amb in _AMBIGUOUS_REF_RE.finditer(clean[offset:]):
-            nums = [int(d) for d in re.findall(r"\d+", amb.group(0))]
-            ambiguous_refs.append((amb.group(0).strip(), nums))
+        for is_plural, pattern in ((True, _AMBIGUOUS_PLURAL_RE), (False, _AMBIGUOUS_SINGULAR_RE)):
+            for amb in pattern.finditer(clean[offset:]):
+                nums = [int(d) for d in re.findall(r"\d+", amb.group(0))]
+                ambiguous_refs.append((amb.group(0).strip(), nums, is_plural))
         for _, _, num, kind, ref_text in _iter_footnote_refs(clean, offset=offset, with_text=True):
             if kind == "defref":
                 body_refs.add(num)
@@ -1374,7 +1383,10 @@ def renumber_footnotes_checked(lines):
     changed = any(old != new for old, new in mapping.items())
     defs_in_order = (def_order == sorted(def_order))
     if changed or not defs_in_order:
-        real_ambiguous = [txt for txt, nums in ambiguous_refs if nums and all(n in seen_def for n in nums)]
+        real_ambiguous = [
+            txt for txt, nums, is_plural in ambiguous_refs
+            if nums and (any(n in seen_def for n in nums) if is_plural else all(n in seen_def for n in nums))
+        ]
         if real_ambiguous:
             return list(lines), {}, f"Cannot renumber: ambiguous multi-footnote reference “{real_ambiguous[0]}”"
         for num in sorted(body_refs):
