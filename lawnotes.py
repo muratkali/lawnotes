@@ -45,6 +45,7 @@ import datetime
 import difflib
 import errno
 import hashlib
+import io
 import json
 import locale
 import os
@@ -3114,9 +3115,11 @@ def save_progress(updates):
     copies = {p: cards for p, cards in copies.items() if cards is not None}  # unreadable: kept, not merged
     merged = merge_progress(current, *copies.values(), updates)
     try:
+        buf = io.StringIO()
+        json.dump({"version": 1, "cards": merged}, buf, indent=1, sort_keys=True, ensure_ascii=False)
         _atomic_write_text(
             REVISION_FILE,
-            json.dumps({"version": 1, "cards": merged}, indent=1, sort_keys=True, ensure_ascii=False),
+            buf.getvalue(),
             prefix=".revision-",
             suffix=".saving~",
             fsync=True,
