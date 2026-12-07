@@ -510,7 +510,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             .init(action: PaletteAction(id: "split-right", title: "Split Side by Side", category: "Panes", shortcut: "⌥D", symbol: "rectangle.split.2x1")) { [weak self] in self?.sendEditor("opt+d") },
             .init(action: PaletteAction(id: "split-down", title: "Split Top and Bottom", category: "Panes", shortcut: "⌥⇧D", symbol: "rectangle.split.1x2")) { [weak self] in self?.sendEditor("shift+opt+d") },
             .init(action: PaletteAction(id: "next-pane", title: "Next Pane", category: "Panes", shortcut: "⌥O", symbol: "arrow.right.square")) { [weak self] in self?.sendEditor("opt+o") },
-            .init(action: PaletteAction(id: "close-pane", title: "Close Pane", category: "Panes", shortcut: "⌘W", symbol: "xmark")) { [weak self] in self?.sendEditor("cmd+w") },
+            .init(action: PaletteAction(id: "close-pane", title: "Close Pane", category: "Panes", shortcut: "⌥W", symbol: "xmark")) { [weak self] in self?.sendEditor("opt+w") },
             .init(action: PaletteAction(id: "new-tab", title: "New Tab…", category: "Tabs", shortcut: "⌘T", symbol: "plus.square")) { [weak self] in self?.newTab(nil) },
             .init(action: PaletteAction(id: "close-tab", title: "Close Tab", category: "Tabs", shortcut: "⇧⌘W", symbol: "xmark.square")) { [weak self] in self?.closeTab(nil) },
             .init(action: PaletteAction(id: "next-tab", title: "Show Next Tab", category: "Tabs", shortcut: "^⇥", symbol: "arrow.right.square")) { [weak self] in self?.nextTab(nil) },

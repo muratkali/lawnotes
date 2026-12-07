@@ -37,6 +37,14 @@ final class EditorHost {
         let createdAt: Date
     }
     private var pendingReorder: PendingReorder?
+    private struct PendingCloseOthers {
+        let spaceKey: String
+        let keepIDOrPath: String
+        let keepID: String?
+        let keepKey: String
+        let createdAt: Date
+    }
+    private var pendingCloseOthers: PendingCloseOthers?
     private var stopTimer: Task<Void, Never>?
 
     var onOutput: () -> Void = {}
@@ -108,11 +116,15 @@ final class EditorHost {
         let nextGen = generation + 1
         let nextSessionDir = "\(sessionDirBase)-g\(nextGen)"
         try? FileManager.default.removeItem(atPath: nextSessionDir)
-        try? FileManager.default.createDirectory(
-            atPath: nextSessionDir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
+        do {
+            try FileManager.default.createDirectory(
+                atPath: nextSessionDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            onError("couldn't create editor session folder: \(error.localizedDescription)")
+        }
         sessionSeq = 0
         env["LAWNOTES_SESSION"] = nextSessionDir
         if let history = historyPath(for: space, primaryFolder: store.primaryFolder, environment: environment) {
@@ -269,8 +281,13 @@ final class EditorHost {
             encoded.append(0x0a)
             let packet = encoded
             guard let activeSession = session else { return }
-            activeSession.sendAfter {
-                guard Self.writeSpoolCommand(packet, to: dirPath, name: name) else { return nil }
+            activeSession.sendAfter { [weak self] in
+                guard Self.writeSpoolCommand(packet, to: dirPath, name: name) else {
+                    Task { @MainActor [weak self] in
+                        self?.onError("couldn't send editor command")
+                    }
+                    return nil
+                }
                 return Array("\u{1b}[7770;\(seq)~".utf8)
             }
         } catch {
@@ -318,6 +335,10 @@ final class EditorHost {
               let report = tabsAssembler.receive(decoded) else { return }
         tabsReportSeen = true
         reportSeen = true
+        if report.rejected == true {
+            pendingReorder = nil
+            pendingCloseOthers = nil
+        }
         if let pending = pendingReorder {
             let reportIDs = report.tabs.map(\.id)
             if pending.spaceKey == tabs.current && pending.expectedLiveIDs == reportIDs {
@@ -329,6 +350,23 @@ final class EditorHost {
             }
         }
         let pinsToSync = tabs.applyReport(report)
+        if let pending = pendingCloseOthers {
+            if pending.spaceKey != tabs.current || Date().timeIntervalSince(pending.createdAt) > 2.0 {
+                pendingCloseOthers = nil
+            } else if report.rejected != true {
+                let ids = Set(report.tabs.map(\.id))
+                let keys = Set(report.tabs.map { TabBook.key($0.path) })
+                let keptPresent = pending.keepID.map { ids.contains($0) } ?? keys.contains(pending.keepKey)
+                let othersRemoved = report.tabs.allSatisfy { tab in
+                    let isKept = pending.keepID.map { tab.id == $0 } ?? (TabBook.key(tab.path) == pending.keepKey)
+                    return isKept || tab.pinned
+                }
+                if keptPresent && othersRemoved {
+                    tabs.closeDormantOthers(keeping: pending.keepIDOrPath)
+                    pendingCloseOthers = nil
+                }
+            }
+        }
         saveTabs()
         onTabsChanged()
         for id in pinsToSync {
@@ -371,6 +409,7 @@ final class EditorHost {
 
     private func useTabs(of space: Space, isTutorial: Bool = false) {
         pendingReorder = nil
+        pendingCloseOthers = nil
         if isTutorial {
             tabs.use(Self.tutorialTabKey)
             tabs.detachLiveIDs()
@@ -406,11 +445,13 @@ final class EditorHost {
 
     func newTab() {
         guard state == .running else { return }
+        pendingCloseOthers = nil
         sendSessionCommand(["cmd": "new_tab"])
     }
 
     /// The user picked a tab: switch instantly to a live tab or open a dormant one.
     func selectTab(_ idOrPath: String) {
+        pendingCloseOthers = nil
         if let entry = matchedTab(idOrPath) {
             if !entry.id.isEmpty {
                 sendSessionCommand(["cmd": "switch_tab", "id": entry.id])
@@ -428,9 +469,12 @@ final class EditorHost {
     func closeTab(_ idOrPath: String) {
         guard let entry = matchedTab(idOrPath) else { return }
         pendingReorder = nil
+        pendingCloseOthers = nil
         if state == .running && !entry.id.isEmpty {
             var payload: [String: Any] = ["cmd": "close_tab", "id": entry.id]
-            if let nextDormant = tabs.list.tabs.first(where: { $0.id.isEmpty && $0.key != entry.key }) {
+            if let nextDormant = tabs.list.tabs.first(where: {
+                $0.id.isEmpty && $0.key != entry.key && FileManager.default.fileExists(atPath: $0.path)
+            }) {
                 payload["fallback_path"] = nextDormant.path
                 payload["fallback_pinned"] = nextDormant.pinned
             }
@@ -465,6 +509,7 @@ final class EditorHost {
     func pinTab(_ idOrPath: String) {
         guard let before = matchedTab(idOrPath) else { return }
         pendingReorder = nil
+        pendingCloseOthers = nil
         if state == .running && !before.id.isEmpty {
             sendSessionCommand(["cmd": "pin_tab", "id": before.id, "pinned": !before.pinned])
             return
@@ -476,6 +521,7 @@ final class EditorHost {
 
     func reorderTab(_ idOrPath: String, to destinationIndex: Int) {
         guard let entry = matchedTab(idOrPath) else { return }
+        pendingCloseOthers = nil
         if state == .running && !entry.id.isEmpty {
             var simulated = tabs.list.tabs
             guard let src = simulated.firstIndex(where: { $0.id == entry.id }) else { return }
@@ -509,9 +555,13 @@ final class EditorHost {
         guard let entry = matchedTab(idOrPath) else { return }
         pendingReorder = nil
         if state == .running {
-            tabs.closeDormantOthers(keeping: idOrPath)
-            saveTabs()
-            onTabsChanged()
+            pendingCloseOthers = PendingCloseOthers(
+                spaceKey: tabs.current,
+                keepIDOrPath: idOrPath,
+                keepID: entry.id.isEmpty ? nil : entry.id,
+                keepKey: entry.key,
+                createdAt: Date()
+            )
             if !entry.id.isEmpty {
                 sendSessionCommand(["cmd": "close_others", "id": entry.id])
             } else {
@@ -520,6 +570,7 @@ final class EditorHost {
             }
             return
         }
+        pendingCloseOthers = nil
         tabs.closeOthers(keeping: idOrPath)
         saveTabs()
         onTabsChanged()
@@ -527,6 +578,7 @@ final class EditorHost {
 
     func duplicateTab(_ idOrPath: String) {
         guard let entry = matchedTab(idOrPath) else { return }
+        pendingCloseOthers = nil
         if !entry.id.isEmpty {
             sendSessionCommand(["cmd": "duplicate_tab", "id": entry.id])
         } else {

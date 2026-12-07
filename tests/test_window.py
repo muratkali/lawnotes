@@ -1260,6 +1260,16 @@ class TabModelTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr.decode())
         self.assertIn("O 1", r.stdout.decode())
 
+    def test_assembler_propagates_rejected_across_chunks(self):
+        c0 = json.dumps({"gen": 5, "part": 0, "total": 2, "active": "t1", "rejected": True, "tabs": [
+            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        c1 = json.dumps({"gen": 5, "part": 1, "total": 2, "active": "t1", "tabs": [
+            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
+        ]})
+        s = self.ask(f"report {c0}", f"report {c1}")
+        self.assertEqual([t["path"] for t in s["tabs"]], ["/n/A.md", "/n/B.md"])
+
     def test_load_12_pinned_keeps_unpinned_active_tab(self):
         entries = [{"path": f"/n/P{i:02d}.md", "pinned": True} for i in range(12)] + [{"path": "/n/Active.md", "pinned": False}]
         payload = json.dumps({"entries": entries, "active": "/n/Active.md"})
@@ -1541,6 +1551,28 @@ class TabsHostTests(SpacesCase):
         self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
         self.assertEqual([t["title"] for t in info["tabs"]], ["Duty"], info["tabs"])
 
+    def test_close_last_live_skips_missing_dormant_and_close_others_waits_for_confirmation(self):
+        # Populate dormant [Tort/Duty.md, Contract.md] with Tort/Other.md active, then delete Tort/Duty.md
+        self.run_host("wait 1500\nopen Contract.md\nwait 1200\nopen Tort/Other.md\nwait 1500\n")
+        os.remove(os.path.join(self.a, "Tort", "Duty.md"))
+        # Closing live Tort/Other.md must skip missing Tort/Duty.md and open Contract.md
+        _screen, info_close, r_close = self.run_host("wait 1500\nclosetab Tort/Other.md\nwait 1500\n")
+        self.assertEqual(info_close["note"], "Contract.md", r_close.stderr.decode())
+        self.assertEqual([t["title"] for t in info_close["tabs"]], ["Contract"], info_close["tabs"])
+
+        # Re-add Tort/Duty.md + Tort/Other.md, leave Tort/Duty.md dormant, then trigger closeothers under a modal
+        with open(os.path.join(self.a, "Tort", "Duty.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Alpha duty\n")
+        self.run_host("wait 1500\nopen Tort/Duty.md\nwait 1200\nopen Tort/Other.md\nwait 1500\n")
+        # Open search picker (^P) so closeothers is rejected; dormant Tort/Duty.md MUST stay
+        screen_m, info_rej, r_rej = self.run_host("wait 1500\nkey ctrl+p\nwait 800\ncloseothers Tort/Other.md\nwait 1200\n")
+        self.assertIn("Close this dialog first", screen_m, r_rej.stderr.decode())
+        titles_rej = [t["title"] for t in info_rej["tabs"]]
+        self.assertIn("Duty", titles_rej, r_rej.stderr.decode())
+        # Without modal, closeothers confirms and drops dormant Tort/Duty.md too
+        _screen_ok, info_ok, r_ok = self.run_host("wait 1500\ncloseothers Tort/Other.md\nwait 1500\n")
+        self.assertEqual([t["title"] for t in info_ok["tabs"]], ["Other"], r_ok.stderr.decode())
+
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):
         swiftc = lawnotes.find_tool("swiftc")
@@ -1565,6 +1597,14 @@ class PaletteTests(unittest.TestCase):
         self.assertEqual(out[0][0], "oscola")
         self.assertIn("split-right", out[1])
         self.assertEqual(out[2][:2], ["themes", "oscola"])
+
+    def test_close_pane_palette_shortcut_matches_opt_w(self):
+        with open(os.path.join(base.ROOT, "app", "window", "app.swift"), encoding="utf-8") as fh:
+            app_swift = fh.read()
+        self.assertIn(
+            '.init(action: PaletteAction(id: "close-pane", title: "Close Pane", category: "Panes", shortcut: "⌥W", symbol: "xmark")) { [weak self] in self?.sendEditor("opt+w") }',
+            app_swift,
+        )
 
 
 if __name__ == "__main__":

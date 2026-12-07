@@ -6529,7 +6529,7 @@ class ReviewRegressionTests(unittest.TestCase):
         out_lc, map_lc, err_lc = lawnotes.renumber_footnotes_checked(lit_code_def)
         self.assertIsNone(err_lc, err_lc)
         self.assertEqual(map_lc, {7: 1})
-        self.assertEqual(out_lc[1], "`x`[^7]: literal text")
+        self.assertEqual(out_lc[1], "`x`[^1]: literal text")
         self.assertEqual(out_lc[2], "[^1]: real def")
 
         # Singular ranges with undefined endpoint MUST block (not half-rewrite)
@@ -6660,6 +6660,244 @@ class ReviewRegressionTests(unittest.TestCase):
         app_osc.new_tab(oscola_note)
         self.assertEqual(app_osc.buf.version, init_ver)
         self.assertEqual(app_osc.tab_oscola_count(app_osc.buf), 0)
+
+    def test_round6_symlink_history_spool_fence_footnotes_oscola_export_and_attack_sheet(self):
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        hist_dir = tempfile.mkdtemp(dir=TMP)
+        export_dir = tempfile.mkdtemp(dir=TMP)
+        orig_notes = os.path.join(notes_dir, "Sub")
+        os.makedirs(orig_notes)
+        with open(os.path.join(orig_notes, "Keep.md"), "w", encoding="utf-8") as fh:
+            fh.write("Start\n")
+
+        # 1. P2-1: inside-notes symlink -> .archive/Real.MD commits 100644 target blob and restores via History
+        arch_dir = os.path.join(notes_dir, ".archive")
+        os.makedirs(arch_dir)
+        real_md = os.path.join(arch_dir, "Real.MD")
+        with open(real_md, "w", encoding="utf-8") as fh:
+            fh.write("OldTerm before\n")
+        alias_md = os.path.join(notes_dir, "Alias.md")
+        os.symlink(real_md, alias_md)
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "HISTORY_DIR", hist_dir), \
+             mock.patch.object(lawnotes, "HISTORY_BUNDLES", os.path.join(TMP, "no-bundles")), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app = self._make_app(notes_dir)
+            app.open(os.path.join(orig_notes, "Keep.md"))
+            app.history = lawnotes.History()
+            all_notes = app.notes_containing("OldTerm")
+            self.assertIn("Alias.md", [rel for _, rel, _, _ in all_notes])
+            app.replace_everywhere("OldTerm", "NewTerm", all_notes)
+            with open(real_md, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "NewTerm before\n")
+            ls = app.history.git("ls-tree", "-r", "-z", "HEAD")
+            self.assertEqual(ls.returncode, 0)
+            recs = [r.split("\t", 1) for r in ls.stdout.decode("utf-8").split("\x00") if "\t" in r]
+            modes = {p: m.split(" ", 1)[0] for m, p in recs}
+            self.assertEqual(modes.get(".archive/Real.MD"), "100644")
+            vers = app.history.versions(alias_md)
+            self.assertTrue(vers)
+            self.assertEqual(app.history.content(vers[0][0], alias_md), "OldTerm before\n")
+
+            # Mocked snapshot recording only symlink (no target blob) must refuse to mutate target
+            with open(real_md, "w", encoding="utf-8") as fh:
+                fh.write("UntrackedTarget\n")
+
+            def _fake_sym_only(wait=False):
+                app.history._last_snapshot_tracked = {"Alias.md"}
+                return True
+
+            with mock.patch.object(app.history, "snapshot", side_effect=_fake_sym_only), \
+                 mock.patch.object(app, "pick", return_value=None):
+                app.replace_everywhere("UntrackedTarget", "ChangedTarget", app.notes_containing("UntrackedTarget"))
+            with open(real_md, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UntrackedTarget\n")
+
+        # 2. P2-2 + P3-2: advancing fence_cap mid-sweep keeps strict FIFO, zero future-fenced spin, compact UTF-8 tail
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_sp = self._make_app(notes_dir)
+            f1 = os.path.join(notes_dir, "F1.md")
+            f2 = os.path.join(notes_dir, "F2.md")
+            f3 = os.path.join(notes_dir, "F3.md")
+            for p, txt in ((f1, "one"), (f2, "two"), (f3, "three")):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(txt + "\n")
+            app_sp.open(f1)
+
+            # Future-only multi-window spool must not spin _inbox_signal after EOF
+            spool_fut = tempfile.mkdtemp(dir=TMP)
+            for idx in (10, 11, 12):
+                with open(os.path.join(spool_fut, f"fenced-{idx:012d}-x.json"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"cmd": "open", "path": f2, "new_tab": True}) + "\n")
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool_fut), \
+                 mock.patch.object(app_sp, "SESSION_MAX_SCAN_ENTRIES", 1):
+                app_sp.check_inbox()
+                self.assertFalse(app_sp._inbox_signal)
+                self.assertFalse(app_sp._spool_sweeping)
+                self.assertEqual(len(app_sp.tabs), 1)
+
+            # Advancing fence_cap mid-sweep must preserve FIFO order (fenced-1 before fenced-2)
+            spool_fifo = tempfile.mkdtemp(dir=TMP)
+            with open(os.path.join(spool_fifo, "fenced-000000000001-a.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "open", "path": f2, "new_tab": True}) + "\n")
+            with open(os.path.join(spool_fifo, "fenced-000000000002-b.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "open", "path": f3, "new_tab": True}) + "\n")
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool_fifo), \
+                 mock.patch.object(app_sp, "SESSION_MAX_SCAN_ENTRIES", 1):
+                app_sp._spool_dir = None
+                app_sp._max_seen_fence_seq = 0
+                app_sp._consume_session_file(max_seq=1)
+                self.assertTrue(app_sp._spool_sweeping)
+                app_sp._handle(("inbox", 2))
+                self.assertFalse(app_sp._spool_sweeping)
+                app_sp.store_view()
+                self.assertEqual(
+                    [os.path.realpath(t.pane.buf.path) for t in app_sp.tabs],
+                    [os.path.realpath(f1), os.path.realpath(f2), os.path.realpath(f3)],
+                )
+
+            # Deferred UTF-8 batch stays below SESSION_MAX_FILE_BYTES when rewritten compactly
+            spool_u8 = tempfile.mkdtemp(dir=TMP)
+            big_cmds = [
+                {"cmd": "open", "path": f2 if idx % 2 == 0 else f3, "note": "café—" * 15}
+                for idx in range(66)
+            ]
+            batch_path = os.path.join(spool_u8, "0001-utf8.json")
+            with open(batch_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmds": big_cmds}, ensure_ascii=False, separators=(",", ":")) + "\n")
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool_u8):
+                app_sp._spool_dir = None
+                app_sp.check_inbox()
+                self.assertFalse(os.path.exists(batch_path))
+
+            # Modal rejection emits OSC 7770 with "rejected": true
+            app_sp.open(f1)
+            spool_rej = tempfile.mkdtemp(dir=TMP)
+            with open(os.path.join(spool_rej, "0001-closeothers.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "close_others", "id": app_sp.tabs[0].id}) + "\n")
+            osc_out = io.StringIO()
+            with mock.patch.object(lawnotes, "SESSION_FILE", spool_rej), \
+                 mock.patch.object(lawnotes, "REPORT_TABS", True), \
+                 mock.patch("sys.stdout", osc_out):
+                app_sp._reported_tabs = None
+                app_sp._drain_modal_inbox(allow_nav=False)
+            self.assertIn('"rejected":true', osc_out.getvalue())
+
+        # 3. P2-3: multiline stray backtick + later // comment backtick
+        out_cmt, map_cmt, err_cmt = lawnotes.renumber_footnotes_checked([
+            "Stray `tick here.",
+            "Live[^7] // comment with `backtick",
+            "",
+            "[^7]: Live note.",
+        ])
+        self.assertIsNone(err_cmt, err_cmt)
+        self.assertEqual(map_cmt, {7: 1})
+        self.assertEqual(out_cmt[1], "Live[^1] // comment with `backtick")
+        self.assertEqual(out_cmt[3], "[^1]: Live note.")
+
+        # 4. P2-4: live refs followed by ":" mid-paragraph or after inline code
+        out_col, map_col, err_col = lawnotes.renumber_footnotes_checked([
+            "See also[^7]: next.",
+            "`x`[^7]: literal text",
+            "[^7]: real def.",
+        ])
+        self.assertIsNone(err_col, err_col)
+        self.assertEqual(map_col, {7: 1})
+        self.assertEqual(out_col[0], "See also[^1]: next.")
+        self.assertEqual(out_col[1], "`x`[^1]: literal text")
+        self.assertEqual(out_col[2], "[^1]: real def.")
+
+        # 5. P2-5: wrapped chains and "or" joiner block renumbering
+        for wrapped in (
+            ["See footnotes 1,", "2 and 7.[^2][^1]", "[^1]: one", "[^2]: two"],
+            ["See note 1", "and note 2.[^2][^1]", "[^1]: one", "[^2]: two"],
+            ["See note 1 or 2.[^2][^1]", "[^1]: one", "[^2]: two"],
+        ):
+            _, _, err_w = lawnotes.renumber_footnotes_checked(wrapped)
+            self.assertIsNotNone(err_w, wrapped[0])
+
+        # 6. P2-6: nested > - ``` fences & 4-space indented closer don't leak into renumbering/IRAC/Attack Sheet
+        nested_lines = [
+            "> - ```",
+            ">   [^7] inside blockquote list fence",
+            ">   ==IgnoredNestedHighlight==",
+            "> - ```",
+            "",
+            "```",
+            "    ```",
+            "[^7] still fenced after 4-space marker",
+            "    ```",
+            "```",
+            "",
+            "- ```",
+            "      ```",
+            "  [^7] still inside list fence after 4 extra spaces",
+            "  ```",
+            "",
+            "Real[^7] body.",
+            "",
+            "[^7]: Live.",
+        ]
+        out_nf, map_nf, err_nf = lawnotes.renumber_footnotes_checked(nested_lines)
+        self.assertIsNone(err_nf, err_nf)
+        self.assertEqual(map_nf, {7: 1})
+        self.assertEqual(out_nf[1], ">   [^7] inside blockquote list fence")
+        self.assertEqual(out_nf[7], "[^7] still fenced after 4-space marker")
+        self.assertEqual(out_nf[13], "  [^7] still inside list fence after 4 extra spaces")
+        self.assertEqual(out_nf[16], "Real[^1] body.")
+        self.assertEqual(out_nf[18], "[^1]: Live.")
+        nf_attack = lawnotes.condense_attack_sheet([("Nested.md", nested_lines)])
+        self.assertNotIn("IgnoredNestedHighlight", nf_attack)
+
+        # 7. P3-1: OSCOLA ignores fenced/multiline-code pseudo-defs and slips
+        osc_lines = [
+            "```",
+            "[^99]: Donoghue v. Stevenson",
+            "```",
+            "See `code",
+            "[^99]: missing dot` here.",
+        ]
+        self.assertEqual(lawnotes.oscola_issues(osc_lines), [])
+
+        # 8. P3-4: normal-mode write_export with outside symlink advances to Name (2).md cleanly
+        outside_file = os.path.join(TMP, "outside_target.md")
+        with open(outside_file, "w", encoding="utf-8") as fh:
+            fh.write("KEEP OUTSIDE\n")
+        sym_out = os.path.join(export_dir, "Sheet.md")
+        os.symlink(outside_file, sym_out)
+        with mock.patch.object(lawnotes, "EXPORT_DIR", export_dir), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            def _write_sheet(p):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("EXPORTED\n")
+            dest, reason = lawnotes.write_export("Sheet", "md", _write_sheet)
+            self.assertEqual(os.path.basename(dest), "Sheet (2).md")
+            self.assertEqual(reason, "existing file kept")
+            with open(outside_file, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "KEEP OUTSIDE\n")
+
+        # 9. P3-5: folder Attack Sheet keeps Week 1.1 and Week 1.2 headings distinct
+        sheet_dir = tempfile.mkdtemp(dir=TMP)
+        week_dir = os.path.join(sheet_dir, "Tort")
+        os.makedirs(week_dir)
+        with open(os.path.join(week_dir, "Week 1.1.MD"), "w", encoding="utf-8") as fh:
+            fh.write("==Duty of care==\n")
+        with open(os.path.join(week_dir, "Week 1.2.MD"), "w", encoding="utf-8") as fh:
+            fh.write("==Breach of duty==\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", sheet_dir), \
+             mock.patch.object(lawnotes, "EXPORT_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_as = self._make_app(sheet_dir)
+            app_as.open(os.path.join(week_dir, "Week 1.1.MD"))
+            out_md = app_as.export_attack_sheet()
+            with open(out_md, encoding="utf-8") as fh:
+                md_text = fh.read()
+            self.assertIn("## Week 1.1\n", md_text)
+            self.assertIn("## Week 1.2\n", md_text)
 
 
 if __name__ == "__main__":

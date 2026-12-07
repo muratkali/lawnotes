@@ -30,18 +30,21 @@ struct TabsReport: Codable, Equatable, Sendable {
     var gen: Int? = nil
     var part: Int? = nil
     var total: Int? = nil
+    var rejected: Bool? = nil
 }
 
 struct TabsReportAssembler: Sendable {
     private var currentGen: Int? = nil
     private var totalParts = 0
     private var activeID = ""
+    private var isRejected = false
     private var chunks: [Int: [ReportedTab]] = [:]
 
     mutating func reset() {
         currentGen = nil
         totalParts = 0
         activeID = ""
+        isRejected = false
         chunks.removeAll()
     }
 
@@ -58,12 +61,14 @@ struct TabsReportAssembler: Sendable {
             currentGen = gen
             totalParts = total
             activeID = report.active
+            isRejected = false
             chunks.removeAll()
         }
         if report.active != activeID {
             reset()
             return nil
         }
+        isRejected = isRejected || (report.rejected == true)
         chunks[part] = report.tabs
         guard chunks.count == total else { return nil }
         var merged: [ReportedTab] = []
@@ -71,7 +76,7 @@ struct TabsReportAssembler: Sendable {
             guard let partTabs = chunks[idx] else { return nil }
             merged.append(contentsOf: partTabs)
         }
-        let out = TabsReport(active: activeID, tabs: merged)
+        let out = TabsReport(active: activeID, tabs: merged, rejected: isRejected ? true : nil)
         reset()
         return out
     }
