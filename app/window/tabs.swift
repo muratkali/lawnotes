@@ -31,6 +31,7 @@ struct TabsReport: Codable, Equatable, Sendable {
     var part: Int? = nil
     var total: Int? = nil
     var rejected: Bool? = nil
+    var ack: UInt64? = nil
 }
 
 struct TabsReportAssembler: Sendable {
@@ -38,6 +39,7 @@ struct TabsReportAssembler: Sendable {
     private var totalParts = 0
     private var activeID = ""
     private var isRejected = false
+    private var pendingAck: UInt64? = nil
     private var chunks: [Int: [ReportedTab]] = [:]
 
     mutating func reset() {
@@ -45,6 +47,7 @@ struct TabsReportAssembler: Sendable {
         totalParts = 0
         activeID = ""
         isRejected = false
+        pendingAck = nil
         chunks.removeAll()
     }
 
@@ -62,6 +65,7 @@ struct TabsReportAssembler: Sendable {
             totalParts = total
             activeID = report.active
             isRejected = false
+            pendingAck = nil
             chunks.removeAll()
         }
         if report.active != activeID {
@@ -69,6 +73,9 @@ struct TabsReportAssembler: Sendable {
             return nil
         }
         isRejected = isRejected || (report.rejected == true)
+        if let ack = report.ack {
+            pendingAck = max(pendingAck ?? 0, ack)
+        }
         chunks[part] = report.tabs
         guard chunks.count == total else { return nil }
         var merged: [ReportedTab] = []
@@ -76,7 +83,7 @@ struct TabsReportAssembler: Sendable {
             guard let partTabs = chunks[idx] else { return nil }
             merged.append(contentsOf: partTabs)
         }
-        let out = TabsReport(active: activeID, tabs: merged, rejected: isRejected ? true : nil)
+        let out = TabsReport(active: activeID, tabs: merged, rejected: isRejected ? true : nil, ack: pendingAck)
         reset()
         return out
     }
@@ -515,6 +522,8 @@ func tabsCommand() {
     var book = TabBook()
     book.use("main")
     var assembler = TabsReportAssembler()
+    var lastAck: UInt64? = nil
+    var lastRejected = false
     var gone = Set<String>()
     var requests: [String] = []
     func show() {
@@ -524,7 +533,9 @@ func tabsCommand() {
              "examLeft": $0.examLeft, "oscolaCount": $0.oscolaCount] as [String: Any]
         }
         let all = book.lists.mapValues { $0.tabs.map(\.path) }
-        print(jsonLine(["space": book.current, "tabs": tabs, "requests": requests, "lists": all] as [String: Any]))
+        var out: [String: Any] = ["space": book.current, "tabs": tabs, "requests": requests, "lists": all, "rejected": lastRejected]
+        if let lastAck { out["ack"] = lastAck }
+        print(jsonLine(out))
     }
     for line in String(decoding: readStandardInput(), as: UTF8.self).split(separator: "\n") {
         let word = line.split(separator: " ", maxSplits: 1).map(String.init)
@@ -537,6 +548,8 @@ func tabsCommand() {
         case "report":
             if let r = try? JSONDecoder().decode(TabsReport.self, from: Data(rest.utf8)),
                let full = assembler.receive(r) {
+                lastAck = full.ack ?? lastAck
+                lastRejected = (full.rejected == true)
                 book.applyReport(full)
             }
         case "active": book.activate(rest)

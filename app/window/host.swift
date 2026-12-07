@@ -42,6 +42,7 @@ final class EditorHost {
         let keepIDOrPath: String
         let keepID: String?
         let keepKey: String
+        let commandSeq: UInt64
         let createdAt: Date
     }
     private var pendingCloseOthers: PendingCloseOthers?
@@ -269,8 +270,19 @@ final class EditorHost {
         return true
     }
 
-    func sendSessionCommand(_ payload: [String: Any]) {
-        guard state == .running else { return }
+    private static func isRegularNoteFile(_ path: String) -> Bool {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        return (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    }
+
+    private func ackReady(_ expectedSeq: UInt64, in report: TabsReport) -> Bool {
+        guard let ack = report.ack else { return false }
+        return ack >= expectedSeq
+    }
+
+    @discardableResult
+    func sendSessionCommand(_ payload: [String: Any]) -> UInt64? {
+        guard state == .running, let activeSession = session else { return nil }
         sessionSeq += 1
         let seq = sessionSeq
         let dirPath = sessionDirPath
@@ -280,7 +292,6 @@ final class EditorHost {
             var encoded = try JSONSerialization.data(withJSONObject: payload)
             encoded.append(0x0a)
             let packet = encoded
-            guard let activeSession = session else { return }
             activeSession.sendAfter { [weak self] in
                 guard Self.writeSpoolCommand(packet, to: dirPath, name: name) else {
                     Task { @MainActor [weak self] in
@@ -290,8 +301,10 @@ final class EditorHost {
                 }
                 return Array("\u{1b}[7770;\(seq)~".utf8)
             }
+            return seq
         } catch {
             onError("couldn't send editor command: \(error.localizedDescription)")
+            return nil
         }
     }
 
@@ -337,7 +350,6 @@ final class EditorHost {
         reportSeen = true
         if report.rejected == true {
             pendingReorder = nil
-            pendingCloseOthers = nil
         }
         if let pending = pendingReorder {
             let reportIDs = report.tabs.map(\.id)
@@ -351,20 +363,22 @@ final class EditorHost {
         }
         let pinsToSync = tabs.applyReport(report)
         if let pending = pendingCloseOthers {
-            if pending.spaceKey != tabs.current || Date().timeIntervalSince(pending.createdAt) > 2.0 {
+            if pending.spaceKey != tabs.current || Date().timeIntervalSince(pending.createdAt) > 10.0 {
                 pendingCloseOthers = nil
-            } else if report.rejected != true {
-                let ids = Set(report.tabs.map(\.id))
-                let keys = Set(report.tabs.map { TabBook.key($0.path) })
-                let keptPresent = pending.keepID.map { ids.contains($0) } ?? keys.contains(pending.keepKey)
-                let othersRemoved = report.tabs.allSatisfy { tab in
-                    let isKept = pending.keepID.map { tab.id == $0 } ?? (TabBook.key(tab.path) == pending.keepKey)
-                    return isKept || tab.pinned
+            } else if ackReady(pending.commandSeq, in: report) {
+                if report.rejected != true {
+                    let ids = Set(report.tabs.map(\.id))
+                    let keys = Set(report.tabs.map { TabBook.key($0.path) })
+                    let keptPresent = pending.keepID.map { ids.contains($0) } ?? keys.contains(pending.keepKey)
+                    let othersRemoved = report.tabs.allSatisfy { tab in
+                        let isKept = pending.keepID.map { tab.id == $0 } ?? (TabBook.key(tab.path) == pending.keepKey)
+                        return isKept || tab.pinned
+                    }
+                    if keptPresent && othersRemoved {
+                        tabs.closeDormantOthers(keeping: pending.keepIDOrPath)
+                    }
                 }
-                if keptPresent && othersRemoved {
-                    tabs.closeDormantOthers(keeping: pending.keepIDOrPath)
-                    pendingCloseOthers = nil
-                }
+                pendingCloseOthers = nil
             }
         }
         saveTabs()
@@ -420,7 +434,7 @@ final class EditorHost {
         if restored.insert(space.name).inserted {
             let saved = store.savedTabEntries(space.name)
             tabs.load(space: space.name, entries: saved.entries.map { (space.folder + "/" + $0.path, $0.pinned) },
-                      active: saved.active.map { space.folder + "/" + $0 }) { FileManager.default.fileExists(atPath: $0) }
+                      active: saved.active.map { space.folder + "/" + $0 }) { Self.isRegularNoteFile($0) }
         }
         tabs.detachLiveIDs()
         onTabsChanged()
@@ -473,7 +487,7 @@ final class EditorHost {
         if state == .running && !entry.id.isEmpty {
             var payload: [String: Any] = ["cmd": "close_tab", "id": entry.id]
             if let nextDormant = tabs.list.tabs.first(where: {
-                $0.id.isEmpty && $0.key != entry.key && FileManager.default.fileExists(atPath: $0.path)
+                $0.id.isEmpty && $0.key != entry.key && Self.isRegularNoteFile($0.path)
             }) {
                 payload["fallback_path"] = nextDormant.path
                 payload["fallback_pinned"] = nextDormant.pinned
@@ -555,18 +569,22 @@ final class EditorHost {
         guard let entry = matchedTab(idOrPath) else { return }
         pendingReorder = nil
         if state == .running {
-            pendingCloseOthers = PendingCloseOthers(
-                spaceKey: tabs.current,
-                keepIDOrPath: idOrPath,
-                keepID: entry.id.isEmpty ? nil : entry.id,
-                keepKey: entry.key,
-                createdAt: Date()
-            )
+            let commandSeq: UInt64?
             if !entry.id.isEmpty {
-                sendSessionCommand(["cmd": "close_others", "id": entry.id])
+                commandSeq = sendSessionCommand(["cmd": "close_others", "id": entry.id])
             } else {
-                sendSessionCommand(["cmd": "new_tab", "path": entry.path, "pinned": entry.pinned])
-                sendSessionCommand(["cmd": "close_others", "path": entry.path])
+                _ = sendSessionCommand(["cmd": "new_tab", "path": entry.path, "pinned": entry.pinned])
+                commandSeq = sendSessionCommand(["cmd": "close_others", "path": entry.path])
+            }
+            if let commandSeq {
+                pendingCloseOthers = PendingCloseOthers(
+                    spaceKey: tabs.current,
+                    keepIDOrPath: idOrPath,
+                    keepID: entry.id.isEmpty ? nil : entry.id,
+                    keepKey: entry.key,
+                    commandSeq: commandSeq,
+                    createdAt: Date()
+                )
             }
             return
         }

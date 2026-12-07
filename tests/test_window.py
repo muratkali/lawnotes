@@ -1260,15 +1260,17 @@ class TabModelTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr.decode())
         self.assertIn("O 1", r.stdout.decode())
 
-    def test_assembler_propagates_rejected_across_chunks(self):
-        c0 = json.dumps({"gen": 5, "part": 0, "total": 2, "active": "t1", "rejected": True, "tabs": [
+    def test_assembler_propagates_rejected_and_ack_across_chunks(self):
+        c0 = json.dumps({"gen": 5, "part": 0, "total": 2, "active": "t1", "ack": 3, "rejected": True, "tabs": [
             {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
         ]})
-        c1 = json.dumps({"gen": 5, "part": 1, "total": 2, "active": "t1", "tabs": [
+        c1 = json.dumps({"gen": 5, "part": 1, "total": 2, "active": "t1", "ack": 5, "tabs": [
             {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": ""},
         ]})
         s = self.ask(f"report {c0}", f"report {c1}")
         self.assertEqual([t["path"] for t in s["tabs"]], ["/n/A.md", "/n/B.md"])
+        self.assertEqual(s["ack"], 5)
+        self.assertTrue(s["rejected"])
 
     def test_load_12_pinned_keeps_unpinned_active_tab(self):
         entries = [{"path": f"/n/P{i:02d}.md", "pinned": True} for i in range(12)] + [{"path": "/n/Active.md", "pinned": False}]
@@ -1572,6 +1574,17 @@ class TabsHostTests(SpacesCase):
         # Without modal, closeothers confirms and drops dormant Tort/Duty.md too
         _screen_ok, info_ok, r_ok = self.run_host("wait 1500\ncloseothers Tort/Other.md\nwait 1500\n")
         self.assertEqual([t["title"] for t in info_ok["tabs"]], ["Other"], r_ok.stderr.decode())
+
+        # Directory named like a dormant note is NOT treated as a valid regular-file fallback on close
+        os.remove(os.path.join(self.a, "Tort", "Duty.md"))
+        with open(os.path.join(self.a, "Tort", "Duty.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Duty note\n")
+        self.run_host("wait 1500\nopen Tort/Duty.md\nwait 1200\nopen Contract.md\nwait 1200\nopen Tort/Other.md\nwait 1500\n")
+        os.remove(os.path.join(self.a, "Tort", "Duty.md"))
+        os.mkdir(os.path.join(self.a, "Tort", "Duty.md"))
+        _screen_dir, info_dir, r_dir = self.run_host("wait 1500\nclosetab Tort/Other.md\nwait 1500\n")
+        self.assertEqual(info_dir["note"], "Contract.md", r_dir.stderr.decode())
+        self.assertEqual([t["title"] for t in info_dir["tabs"]], ["Contract"], r_dir.stderr.decode())
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

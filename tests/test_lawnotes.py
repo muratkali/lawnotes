@@ -6512,14 +6512,14 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(out_cb[1], "Live[^1] and `code`.")
 
         code_slashes = [
-            "`foo // bar`[^2] keeps live ref[^1].",
+            "`https://example.test`[^2] and `//`[^1].",
             "[^1]: one",
             "[^2]: two",
         ]
         out_cs, map_cs, err_cs = lawnotes.renumber_footnotes_checked(code_slashes)
         self.assertIsNone(err_cs, err_cs)
         self.assertEqual(map_cs, {2: 1, 1: 2})
-        self.assertEqual(out_cs[0], "`foo // bar`[^1] keeps live ref[^2].")
+        self.assertEqual(out_cs[0], "`https://example.test`[^1] and `//`[^2].")
 
         lit_code_def = [
             "Body[^7].",
@@ -6898,6 +6898,283 @@ class ReviewRegressionTests(unittest.TestCase):
                 md_text = fh.read()
             self.assertIn("## Week 1.1\n", md_text)
             self.assertIn("## Week 1.2\n", md_text)
+
+    def test_round7_history_cwd_literal_case_comments_quotes_fences_spool_oscola_and_attack_sheet(self):
+        TMP = tempfile.mkdtemp(prefix="lawnotes-r7-")
+        self.addCleanup(lawnotes.shutil.rmtree, TMP, True)
+
+        # 1. History snapshot from inside subfolder: --full-tree, --literal-pathspecs, cwd, APFS case lookup
+        notes_dir = tempfile.mkdtemp(dir=TMP)
+        sub_dir = os.path.join(notes_dir, "sub")
+        other_dir = os.path.join(notes_dir, "other")
+        hid_dir = os.path.join(notes_dir, ".hidden")
+        os.makedirs(sub_dir)
+        os.makedirs(other_dir)
+        os.makedirs(hid_dir)
+        with open(os.path.join(notes_dir, ".gitignore"), "w", encoding="utf-8") as fh:
+            fh.write(".hidden/\n")
+        sub_file = os.path.join(sub_dir, "a.md")
+        other_file = os.path.join(other_dir, "b.md")
+        readme_file = os.path.join(notes_dir, "README.md")
+        lit_ign = os.path.join(hid_dir, "[2024] UKSC 1.md")
+        glob_sib = os.path.join(hid_dir, "2 UKSC 1.md")
+        for p, body in (
+            (sub_file, "Alpha in sub\n"),
+            (other_file, "Alpha in other\n"),
+            (readme_file, "Alpha readme\n"),
+            (lit_ign, "Target ignored literal\n"),
+            (glob_sib, "Must stay untracked\n"),
+        ):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(body)
+
+        hist_dir = tempfile.mkdtemp(dir=TMP)
+        bundle_dir = tempfile.mkdtemp(dir=TMP)
+        cache_dir = tempfile.mkdtemp(dir=TMP)
+        with mock.patch.object(lawnotes, "NOTES_DIR", notes_dir), \
+             mock.patch.object(lawnotes, "HISTORY_DIR", hist_dir), \
+             mock.patch.object(lawnotes, "HISTORY_BUNDLES", bundle_dir), \
+             mock.patch.object(lawnotes, "CACHE_DIR", cache_dir), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            hist = lawnotes.History()
+            if hist.ok:
+                old_cwd = os.getcwd()
+                try:
+                    os.chdir(sub_dir)
+                    hist._extra_snapshot_paths = [".hidden/[2024] UKSC 1.md"]
+                    self.assertTrue(hist.snapshot(wait=True))
+                finally:
+                    os.chdir(old_cwd)
+                self.assertIn("sub/a.md", hist._last_snapshot_tracked)
+                self.assertIn("other/b.md", hist._last_snapshot_tracked)
+                self.assertIn(".hidden/[2024] UKSC 1.md", hist._last_snapshot_tracked)
+                self.assertNotIn(".hidden/2 UKSC 1.md", hist._last_snapshot_tracked)
+                # APFS case-insensitive spelling lookup (README.md vs readme.md)
+                lower_readme = os.path.join(notes_dir, "readme.md")
+                if os.path.exists(lower_readme):
+                    self.assertEqual(hist.versions(lower_readme), hist.versions(readme_file))
+                    self.assertTrue(hist.versions(lower_readme))
+                # Bulk Replace succeeds on closed other/b.md even when snapshot ran from inside sub/
+                app_rep = self._make_app(notes_dir)
+                app_rep.history = hist
+                app_rep.open(sub_file)
+                with mock.patch.object(app_rep, "pick", return_value=None):
+                    app_rep.replace_everywhere("Alpha", "Beta", app_rep.notes_containing("Alpha"))
+                with open(other_file, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "Beta in other\n")
+
+        # 2. Same-line comment backtick does not hide live footnote ref
+        same_line_comment_tick = [
+            "Stray `tick, live[^7] // comment with `",
+            "",
+            "[^7]: Authority.",
+        ]
+        out_sc, map_sc, err_sc = lawnotes.renumber_footnotes_checked(same_line_comment_tick)
+        self.assertIsNone(err_sc, err_sc)
+        self.assertEqual(map_sc, {7: 1})
+        self.assertEqual(out_sc[0], "Stray `tick, live[^1] // comment with `")
+        self.assertEqual(out_sc[2], "[^1]: Authority.")
+
+        # 3. Wrapped cross-reference in a blockquote is blocked, while blank `>` separates paragraphs
+        bq_wrap = [
+            "First[^2] then[^1].",
+            "> See note",
+            "> 1 above.",
+            "",
+            "[^1]: One.",
+            "[^2]: Two.",
+        ]
+        _, _, err_bq = lawnotes.renumber_footnotes_checked(bq_wrap)
+        self.assertIsNotNone(err_bq)
+        self.assertIn("ambiguous", err_bq)
+
+        bq_def_wrap = [
+            "First[^2] then[^1].",
+            "",
+            "[^1]: One.",
+            "[^2]: Intro.",
+            "    > See note",
+            "    > 1 above.",
+        ]
+        _, _, err_def_bq = lawnotes.renumber_footnotes_checked(bq_def_wrap)
+        self.assertIsNotNone(err_def_bq)
+
+        bq_para_sep = [
+            "First[^2] then[^1].",
+            "> See note",
+            ">",
+            "> 1 above.",
+            "",
+            "[^1]: One.",
+            "[^2]: Two.",
+        ]
+        out_sep, map_sep, err_sep = lawnotes.renumber_footnotes_checked(bq_para_sep)
+        self.assertIsNone(err_sep, err_sep)
+        self.assertEqual(map_sep, {2: 1, 1: 2})
+        self.assertEqual(out_sep[0], "First[^1] then[^2].")
+
+        # 4. Shared fence scanner: footnote-header fence and blockquote+list+blank+fence
+        fn_hdr_fence = [
+            "Live[^7]",
+            "",
+            "[^7]: ~~~",
+            "    Literal [^7] ==secret==",
+            "    ~~~",
+        ]
+        out_fh, map_fh, err_fh = lawnotes.renumber_footnotes_checked(fn_hdr_fence)
+        self.assertIsNone(err_fh, err_fh)
+        self.assertEqual(map_fh, {7: 1})
+        self.assertEqual(out_fh, [
+            "Live[^1]",
+            "",
+            "[^1]: ~~~",
+            "    Literal [^7] ==secret==",
+            "    ~~~",
+        ])
+        self.assertEqual(lawnotes.oscola_issues(fn_hdr_fence), [])
+        self.assertNotIn("secret", lawnotes.condense_attack_sheet([("F.md", fn_hdr_fence)]))
+
+        bq_list_fence = [
+            "Live[^7]",
+            "",
+            "> 100. Example",
+            ">",
+            ">      ~~~",
+            ">      Literal [^7] ==secret==",
+            ">      ~~~",
+            "",
+            "[^7]: Authority.",
+        ]
+        out_bl, map_bl, err_bl = lawnotes.renumber_footnotes_checked(bq_list_fence)
+        self.assertIsNone(err_bl, err_bl)
+        self.assertEqual(map_bl, {7: 1})
+        self.assertEqual(out_bl[0], "Live[^1]")
+        self.assertEqual(out_bl[5], ">      Literal [^7] ==secret==")
+        self.assertEqual(out_bl[8], "[^1]: Authority.")
+        self.assertNotIn("secret", lawnotes.condense_attack_sheet([("B.md", bq_list_fence)]))
+
+        fn_hdr_indented_fence = [
+            "Live[^7]",
+            "",
+            "[^7]:    ~~~",
+            "    Literal [^9] ==secret==",
+            "    ~~~",
+        ]
+        out_fh4, map_fh4, err_fh4 = lawnotes.renumber_footnotes_checked(fn_hdr_indented_fence)
+        self.assertIsNone(err_fh4, err_fh4)
+        self.assertEqual(map_fh4, {7: 1})
+        self.assertEqual(out_fh4[3], "    Literal [^9] ==secret==")
+        self.assertNotIn("secret", lawnotes.condense_attack_sheet([("F4.md", fn_hdr_indented_fence)]))
+
+        bq_blank_indented_code = [
+            "Live[^7]",
+            "",
+            "> Paragraph",
+            ">",
+            ">     indented code [^7]",
+            "",
+            "[^7]: Authority.",
+        ]
+        out_bqc, map_bqc, err_bqc = lawnotes.renumber_footnotes_checked(bq_blank_indented_code)
+        self.assertIsNone(err_bqc, err_bqc)
+        self.assertEqual(map_bqc, {7: 1})
+        self.assertEqual(out_bqc[0], "Live[^1]")
+        self.assertEqual(out_bqc[4], ">     indented code [^7]")
+        self.assertEqual(out_bqc[6], "[^1]: Authority.")
+
+        # 5. Spool overflow (>4096) drains completely, surrogate rewrite stays valid, modal ack tracks seq
+        spool = tempfile.mkdtemp(dir=TMP)
+        sn_notes = tempfile.mkdtemp(dir=TMP)
+        with open(os.path.join(sn_notes, "A.md"), "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        with open(os.path.join(sn_notes, "B.md"), "w", encoding="utf-8") as fh:
+            fh.write("# B\n")
+        for idx in range(1, 4097):
+            with open(os.path.join(spool, f"fenced-{idx:012d}-a.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"cmd":"pin_tab","pinned":false}\n')
+        with open(os.path.join(spool, "fenced-000000004097-z.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "new_tab", "path": os.path.join(sn_notes, "B.md")}) + "\n")
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", sn_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_sp = self._make_app(sn_notes)
+            app_sp.open(os.path.join(sn_notes, "A.md"))
+            app_sp._max_seen_fence_seq = 4097
+            for _ in range(16):
+                if not app_sp.check_inbox():
+                    break
+            self.assertEqual(os.listdir(spool), [])
+            self.assertEqual(app_sp._ack_seq, 4097)
+            self.assertEqual(os.path.basename(app_sp.buf.path), "B.md")
+
+            # Surrogate character in deferred (>64 cmd) spool file falls back to ensure_ascii=True
+            big_cmds = [{"cmd": "pin_tab", "pinned": False} for _ in range(64)] + [{"cmd": "open", "path": "\ud800"}]
+            with open(os.path.join(spool, "fenced-000000004098-s.json"), "w", encoding="utf-8") as fh:
+                json.dump({"cmds": big_cmds}, fh, ensure_ascii=True)
+            app_sp._consume_session_file(max_seq=4098, signal_more=False)
+            self.assertEqual(len(os.listdir(spool)), 1)
+            for _ in range(8):
+                if not app_sp.check_inbox():
+                    break
+            self.assertEqual(os.listdir(spool), [])
+            self.assertEqual(app_sp._ack_seq, 4098)
+
+            # Modal rejection sets ack + rejected=True; picker nav + close_others waits until drained
+            with open(os.path.join(spool, "fenced-000000004099-r.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"cmd":"close_others","id":"tab-1"}\n')
+            buf_out = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_out):
+                app_sp._drain_modal_inbox(allow_nav=False, max_seq=4099)
+            self.assertEqual(app_sp._ack_seq, 4099)
+            self.assertIn('"rejected":true', buf_out.getvalue())
+            self.assertIn('"ack":4099', buf_out.getvalue())
+
+            with open(os.path.join(spool, "fenced-000000004100-n.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmds": [
+                    {"cmd": "renumber_footnotes"},
+                    {"cmd": "new_tab", "path": os.path.join(sn_notes, "A.md")},
+                    {"cmd": "close_others", "path": os.path.join(sn_notes, "A.md")},
+                ]}) + "\n")
+            buf_nav = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_nav):
+                nav = app_sp._drain_modal_inbox(allow_nav=True, max_seq=4100)
+            self.assertNotIn('"rejected":true', buf_nav.getvalue())
+            self.assertEqual([c["cmd"] for c in nav], ["new_tab", "close_others"])
+            self.assertEqual(app_sp._ack_seq, 4099)
+            app_sp._drain_pending_cmds(extra=nav)
+            self.assertEqual(app_sp._ack_seq, 4100)
+            self.assertEqual(len(app_sp.tabs), 1)
+
+        # 6. OSCOLA final full stop placement before inline code / // comment
+        iss_code = lawnotes.oscola_issues(["[^7]: See `foo`"])
+        self.assertEqual(len(iss_code), 1)
+        self.assertEqual(iss_code[0][1], len("[^7]: See `foo`"))
+        iss_cmt = lawnotes.oscola_issues(["[^7]: See `foo` // comment"])
+        self.assertEqual(len(iss_cmt), 1)
+        self.assertEqual(iss_cmt[0][1], len("[^7]: See `foo`"))
+
+        # 7. Folder Attack Sheet keeps Topic.MD and Topic.md.MD headings distinct
+        dup_notes = tempfile.mkdtemp(dir=TMP)
+        tort_dir = os.path.join(dup_notes, "Tort")
+        os.makedirs(tort_dir)
+        with open(os.path.join(tort_dir, "Topic.MD"), "w", encoding="utf-8") as fh:
+            fh.write("==First topic==\n")
+        with open(os.path.join(tort_dir, "Topic.md.MD"), "w", encoding="utf-8") as fh:
+            fh.write("==Second topic==\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", dup_notes), \
+             mock.patch.object(lawnotes, "EXPORT_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_dup = self._make_app(dup_notes)
+            app_dup.open(os.path.join(tort_dir, "Topic.MD"))
+            dup_md_path = app_dup.export_attack_sheet()
+            with open(dup_md_path, encoding="utf-8") as fh:
+                dup_md = fh.read()
+            self.assertIn("## Topic\n", dup_md)
+            self.assertIn("## Topic.md\n", dup_md)
 
 
 if __name__ == "__main__":

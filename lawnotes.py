@@ -270,8 +270,49 @@ def _tutorial_path_safe(path, root=None):
     return True
 
 
+def _canonical_rel_casing(root_dir, rel_slash):
+    """Resolve rel_slash components against on-disk entries under root_dir for APFS case matching."""
+    cur = root_dir
+    parts = rel_slash.split("/")
+    out = []
+    for idx, part in enumerate(parts):
+        if not part or part in (".", ".."):
+            out.append(part)
+            continue
+        cand = os.path.join(cur, part)
+        exact = None
+        folded = None
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+            for entry in entries:
+                if entry.name == part:
+                    exact = entry.name
+                    break
+            if exact is None:
+                part_cf = unicodedata.normalize("NFC", part).casefold()
+                cand_exists = os.path.lexists(cand)
+                for entry in entries:
+                    if cand_exists:
+                        try:
+                            if os.path.samefile(entry.path, cand):
+                                folded = entry.name
+                                break
+                        except OSError:
+                            pass
+                    if unicodedata.normalize("NFC", entry.name).casefold() == part_cf:
+                        folded = entry.name
+        except OSError:
+            out.extend(parts[idx:])
+            return "/".join(out)
+        chosen = exact if exact is not None else (folded if folded is not None else part)
+        out.append(chosen)
+        cur = os.path.join(cur, chosen)
+    return "/".join(out)
+
+
 def _notes_target_rel(path, real_notes=None):
-    """Return path's resolved location relative to NOTES_DIR (handles APFS case differences), or None if outside."""
+    """Return path's canonical on-disk location relative to NOTES_DIR, or None if outside."""
     real_notes = os.path.realpath(NOTES_DIR) if real_notes is None else real_notes
     real_path = os.path.realpath(path)
     if not os.path.exists(real_notes):
@@ -282,7 +323,9 @@ def _notes_target_rel(path, real_notes=None):
         try:
             if os.path.samefile(folder, real_notes):
                 rel = os.path.relpath(real_path, folder)
-                return None if rel.startswith("..") or rel == "." else rel.replace(os.sep, "/")
+                if rel.startswith("..") or rel == ".":
+                    return None
+                return _canonical_rel_casing(real_notes, rel.replace(os.sep, "/"))
         except OSError:
             pass
         parent = os.path.dirname(folder)
@@ -775,10 +818,14 @@ COMMENT_RE = re.compile(r"(?:^|(?<=\s))//.*$")
 
 
 def _mask_code_and_comments(line):
-    """Replace inline code spans and // comments with spaces, keeping column offsets."""
+    """Replace // comments and inline code spans with spaces, keeping column offsets."""
     clean = list(line)
+    comment = COMMENT_RE.search(line)
+    n = comment.start() if comment else len(line)
+    if comment:
+        for k in range(n, len(line)):
+            clean[k] = " "
     pos = 0
-    n = len(line)
     while pos < n:
         if line[pos] != "`":
             pos += 1
@@ -806,11 +853,7 @@ def _mask_code_and_comments(line):
         stop = close + run
         clean[pos:stop] = " " * (stop - pos)
         pos = stop
-    out = "".join(clean)
-    comment = COMMENT_RE.search(out)
-    if comment:
-        out = out[:comment.start()] + " " * (len(out) - comment.start())
-    return out
+    return "".join(clean)
 
 
 def oscola_issues(lines):
@@ -834,6 +877,12 @@ def oscola_issues(lines):
     for i, line in enumerate(lines):
         if code_mask[i]:
             continue
+        if _fn_def_opens_fence(line):
+            dm = fn_def.match(line)
+            clean = fn_masked[i]
+            if dm and clean[:dm.end(1)] == line[:dm.end(1)]:
+                defs.setdefault(int(dm.group(2)), (i, dm.end(1), ""))
+            continue
         clean = fn_masked[i]
 
         for m in case_slip.finditer(clean):
@@ -856,7 +905,8 @@ def oscola_issues(lines):
         fm = footnote.match(line)
         if (fm and clean[:fm.end()] == line[:fm.end()] and footnote.match(clean)
                 and not re.search(r"\.[\"'’”\])_*]*\s*$", clean)):
-            end = len(clean.rstrip())
+            no_comment = COMMENT_RE.sub("", line)
+            end = len(no_comment.rstrip())
             issues.append((i, end, end, "Add final full stop", "."))
 
         dm = fn_def.match(line)
@@ -908,28 +958,69 @@ def oscola_issues(lines):
     return sorted(issues, key=lambda issue: (issue[0], issue[1]))
 
 
-def _code_masks(lines):
-    """Return (code_mask, fn_fence_mask, fence_only_mask) with container-aware fence/list scoping."""
-    fence_re = re.compile(r"^[ ]*(`{3,}|~{3,})(.*)$")
-    close_re = re.compile(r"^[ ]*(`{3,}|~{3,})[ \t]*$")
-    fn_start_re = re.compile(r"^[ ]{0,3}\[\^\d+\]:")
-    list_item_re = re.compile(r"^([ ]*(?:[-+*]|\d{1,9}[.)]))([ ]+)")
-    thematic_re = re.compile(r"^[ ]*(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
-    bq_re = re.compile(r"^[ ]{0,3}>[ ]?")
+_FENCE_OPEN_RE = re.compile(r"^[ ]*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ ]*(`{3,}|~{3,})[ \t]*$")
+_FN_DEF_LINE_RE = re.compile(r"^[ ]{0,3}\[\^\d+\]:")
+_LIST_ITEM_RE = re.compile(r"^([ ]*(?:[-+*]|\d{1,9}[.)]))([ ]+)")
+_THEMATIC_RE = re.compile(r"^[ ]*(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
+_BQ_PREFIX_RE = re.compile(r"^[ ]{0,3}>[ ]?")
 
-    def _list_content_col(expanded_line):
-        if thematic_re.match(expanded_line):
-            return None
-        lm = list_item_re.match(expanded_line)
-        if not lm:
-            return None
-        return lm.end(1) + 1 if len(lm.group(2)) >= 5 else lm.end()
+
+def _list_content_col(expanded_line):
+    if _THEMATIC_RE.match(expanded_line):
+        return None
+    lm = _LIST_ITEM_RE.match(expanded_line)
+    if not lm:
+        return None
+    return lm.end(1) + 1 if len(lm.group(2)) >= 5 else lm.end()
+
+
+def _parse_fence_line(text, base_containers=(), allow_list=True):
+    """Peel container markers (> / list items) from text; return (fence_tuple_or_None, added_containers, cur_tail)."""
+    cur = text
+    added = []
+    while True:
+        cur_indent = len(cur) - len(cur.lstrip(" "))
+        if cur_indent >= 4:
+            return None, added, cur
+        fm = _FENCE_OPEN_RE.match(cur)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            return (fm.group(1)[0], len(fm.group(1)), tuple(base_containers) + tuple(added)), added, cur
+        bm = _BQ_PREFIX_RE.match(cur)
+        if bm:
+            added.append(("bq",))
+            cur = cur[bm.end():]
+            continue
+        if allow_list:
+            sub_col = _list_content_col(cur)
+            if sub_col is not None:
+                added.append(("indent", sub_col))
+                cur = cur[sub_col:]
+                continue
+        return None, added, cur
+
+
+def _fn_def_opens_fence(line):
+    """Return (fence_char, fence_len, containers) when a footnote definition header opens a code fence."""
+    dm = _FN_DEF_LINE_RE.match(line)
+    if not dm:
+        return None
+    expanded = line.expandtabs(4)
+    rest = expanded[dm.end():]
+    if rest.startswith(" "):
+        rest = rest[1:]
+    opened, _, _ = _parse_fence_line(rest, base_containers=(("indent", 4),), allow_list=False)
+    return opened
+
+
+def _code_masks(lines):
+    """Return (code_mask, fn_fence_mask, fence_only_mask) with unified container-aware fence/list scoping."""
 
     def _match_containers(expanded_line, containers):
         cur = expanded_line
         for idx, step in enumerate(containers):
             if step[0] == "bq":
-                bm = bq_re.match(cur)
+                bm = _BQ_PREFIX_RE.match(cur)
                 if not bm:
                     return None
                 cur = cur[bm.end():]
@@ -945,44 +1036,13 @@ def _code_masks(lines):
                 cur = cur[min_col:]
         return cur
 
-    def _parse_fence_opener(text, base_indent):
-        """Parse arbitrary container prefixes (> / list markers) at base_indent before a fence opener."""
-        cur = text[base_indent:]
-        containers = [("indent", base_indent)] if base_indent > 0 else []
-        outer_cols = []
-        saw_bq = False
-        cur_col = base_indent
-        while True:
-            cur_indent = len(cur) - len(cur.lstrip(" "))
-            if cur_indent >= 4:
-                return None
-            fm = fence_re.match(cur)
-            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
-                return fm.group(1)[0], len(fm.group(1)), tuple(containers), outer_cols
-            bm = bq_re.match(cur)
-            if bm:
-                containers.append(("bq",))
-                saw_bq = True
-                cur = cur[bm.end():]
-                continue
-            sub_col = _list_content_col(cur)
-            if sub_col is not None:
-                containers.append(("indent", sub_col))
-                if not saw_bq:
-                    cur_col += sub_col
-                    outer_cols.append(cur_col)
-                cur = cur[sub_col:]
-                continue
-            return None
-
     n = len(lines)
     mask = [False] * n
     fn_fence_mask = [False] * n
     fence_only_mask = [False] * n
     fence = None  # (char, length, inside_fn_cont, containers)
     in_fn_def = False
-    fn_list_stack = []
-    list_stack = []
+    containers = []  # inside active scope (after outer 4-space fn indent when in_fn_def is True)
     in_indented_code = False
     prev_blank = True
 
@@ -991,115 +1051,141 @@ def _code_masks(lines):
         indent = len(expanded) - len(expanded.lstrip(" "))
 
         if fence is not None:
-            f_char, f_len, in_fn_cont, containers = fence
-            rest = _match_containers(expanded, containers)
-            if rest is None:
-                fence = None
-                target_stack = fn_list_stack if in_fn_cont else list_stack
-                while target_stack and indent < target_stack[-1]:
-                    target_stack.pop()
-            else:
+            f_char, f_len, in_fn_cont, fence_containers = fence
+            rest = _match_containers(expanded, fence_containers)
+            if rest is not None:
                 mask[i] = True
                 fence_only_mask[i] = True
                 if in_fn_cont:
                     fn_fence_mask[i] = True
                 rest_indent = len(rest) - len(rest.lstrip(" "))
-                cm = close_re.match(rest) if rest_indent <= 3 else None
+                cm = _FENCE_CLOSE_RE.match(rest) if rest_indent <= 3 else None
                 if cm and cm.group(1)[0] == f_char and len(cm.group(1)) >= f_len:
                     fence = None
                 prev_blank = False
                 continue
+            fence = None
+            target = containers[:]
+            containers.clear()
+            # Keep only containers that were not invalidated before normal line dispatch
+            if in_fn_def and indent >= 4:
+                cur_chk = expanded[4:]
+                for step in target:
+                    if step[0] == "bq":
+                        bm = _BQ_PREFIX_RE.match(cur_chk)
+                        if not bm:
+                            break
+                        cur_chk = cur_chk[bm.end():]
+                        containers.append(step)
+                    elif len(cur_chk) - len(cur_chk.lstrip(" ")) >= step[1]:
+                        cur_chk = cur_chk[step[1]:]
+                        containers.append(step)
+                    else:
+                        break
+            elif not in_fn_def:
+                cur_chk = expanded
+                for step in target:
+                    if step[0] == "bq":
+                        bm = _BQ_PREFIX_RE.match(cur_chk)
+                        if not bm:
+                            break
+                        cur_chk = cur_chk[bm.end():]
+                        containers.append(step)
+                    elif len(cur_chk) - len(cur_chk.lstrip(" ")) >= step[1]:
+                        cur_chk = cur_chk[step[1]:]
+                        containers.append(step)
+                    else:
+                        break
 
         if not line.strip():
+            bq_idx = next((idx for idx, s in enumerate(containers) if s[0] == "bq"), None)
+            if bq_idx is not None:
+                containers = containers[:bq_idx]
+                in_indented_code = False
             mask[i] = in_indented_code
             prev_blank = True
             continue
 
-        if in_fn_def and indent >= 4:
-            if prev_blank:
-                while fn_list_stack and indent < fn_list_stack[-1]:
-                    fn_list_stack.pop()
-            code_thresh = (fn_list_stack[-1] + 4) if fn_list_stack else 8
-            if in_indented_code:
-                if indent >= code_thresh:
-                    mask[i] = True
-                    prev_blank = False
-                    continue
-                in_indented_code = False
-            if indent < code_thresh:
-                eff_stack = [c for c in fn_list_stack if c <= indent]
-                base_indent = eff_stack[-1] if eff_stack else 4
-                opened = _parse_fence_opener(expanded, base_indent)
-                if opened is not None:
-                    while fn_list_stack and indent < fn_list_stack[-1]:
-                        fn_list_stack.pop()
-                    for oc in opened[3]:
-                        fn_list_stack.append(oc)
-                    mask[i] = True
-                    fence_only_mask[i] = True
-                    fn_fence_mask[i] = True
-                    fence = (opened[0], opened[1], True, opened[2])
-                    prev_blank = False
-                    continue
-                col = _list_content_col(expanded)
-                if col is not None:
-                    while fn_list_stack and indent < fn_list_stack[-1]:
-                        fn_list_stack.pop()
-                    fn_list_stack.append(col)
-                    prev_blank = False
-                    continue
-            if prev_blank and indent >= code_thresh:
-                in_indented_code = True
-                mask[i] = True
-            prev_blank = False
-            continue
+        if in_fn_def and indent < 4:
+            in_fn_def = False
+            containers.clear()
+            in_indented_code = False
 
-        in_fn_def = False
-        fn_list_stack.clear()
-
-        if fn_start_re.match(line):
-            if in_indented_code:
-                in_indented_code = False
+        if not in_fn_def and _FN_DEF_LINE_RE.match(line):
+            in_indented_code = False
             in_fn_def = True
-            list_stack.clear()
+            containers.clear()
+            opened = _fn_def_opens_fence(line)
+            if opened is not None:
+                fence_only_mask[i] = True
+                fence = (opened[0], opened[1], True, opened[2])
             prev_blank = False
             continue
 
-        if prev_blank:
-            while list_stack and indent < list_stack[-1]:
-                list_stack.pop()
-        code_thresh = (list_stack[-1] + 4) if list_stack else 4
+        cur = expanded[4:] if in_fn_def else expanded
+        matched_len = 0
+        for step in containers:
+            if step[0] == "bq":
+                bm = _BQ_PREFIX_RE.match(cur)
+                if not bm:
+                    break
+                cur = cur[bm.end():]
+                matched_len += 1
+            else:
+                lead = len(cur) - len(cur.lstrip(" "))
+                if not cur.strip() or lead < step[1]:
+                    break
+                cur = cur[step[1]:]
+                matched_len += 1
 
+        if not cur.strip():
+            if matched_len < len(containers) and any(s[0] == "bq" for s in containers[matched_len:]):
+                containers = containers[:matched_len]
+                in_indented_code = False
+            mask[i] = in_indented_code
+            prev_blank = True
+            continue
+
+        if matched_len < len(containers):
+            has_unmatched_bq = any(s[0] == "bq" for s in containers[matched_len:])
+            if has_unmatched_bq or prev_blank:
+                containers = containers[:matched_len]
+                in_indented_code = False
+            else:
+                cur_indent = len(cur) - len(cur.lstrip(" "))
+                if cur_indent < 4:
+                    fm_chk = _FENCE_OPEN_RE.match(cur)
+                    bm_chk = _BQ_PREFIX_RE.match(cur)
+                    lm_chk = _list_content_col(cur)
+                    if (fm_chk and not (fm_chk.group(1)[0] == "`" and "`" in fm_chk.group(2))) or bm_chk or lm_chk is not None:
+                        containers = containers[:matched_len]
+                        in_indented_code = False
+
+        cur_indent = len(cur) - len(cur.lstrip(" "))
         if in_indented_code:
-            if indent >= code_thresh:
+            if cur_indent >= 4:
                 mask[i] = True
                 prev_blank = False
                 continue
             in_indented_code = False
 
-        if indent < code_thresh:
-            eff_stack = [c for c in list_stack if c <= indent]
-            base_indent = eff_stack[-1] if eff_stack else 0
-            opened = _parse_fence_opener(expanded, base_indent)
-            if opened is not None:
-                while list_stack and indent < list_stack[-1]:
-                    list_stack.pop()
-                for oc in opened[3]:
-                    list_stack.append(oc)
-                mask[i] = True
-                fence_only_mask[i] = True
-                fence = (opened[0], opened[1], False, opened[2])
-                prev_blank = False
-                continue
-            col = _list_content_col(expanded)
-            if col is not None:
-                while list_stack and indent < list_stack[-1]:
-                    list_stack.pop()
-                list_stack.append(col)
-                prev_blank = False
-                continue
+        base = ((("indent", 4),) if in_fn_def else ()) + tuple(containers)
+        opened, added, _ = _parse_fence_line(cur, base_containers=base)
+        if opened is not None:
+            containers.extend(added)
+            mask[i] = True
+            fence_only_mask[i] = True
+            if in_fn_def:
+                fn_fence_mask[i] = True
+            fence = (opened[0], opened[1], in_fn_def, opened[2])
+            prev_blank = False
+            continue
+        if added:
+            containers.extend(added)
+            prev_blank = False
+            continue
 
-        if prev_blank and indent >= code_thresh:
+        if prev_blank and cur_indent >= 4:
             in_indented_code = True
             mask[i] = True
         prev_blank = False
@@ -1162,8 +1248,9 @@ def _mask_footnote_lines(lines, code_mask):
             return
         joined = "\n".join(lines[idx] for idx in run)
         chars = list(joined)
-        pos = 0
         m_len = len(joined)
+        # Pass 1: mask // comments first (matching export_markdown and syntax highlighting).
+        pos = 0
         while pos < m_len:
             if joined[pos:pos + 2] == "//" and (pos == 0 or joined[pos - 1].isspace()):
                 nl = joined.find("\n", pos)
@@ -1171,29 +1258,25 @@ def _mask_footnote_lines(lines, code_mask):
                 for k in range(pos, stop):
                     chars[k] = " "
                 pos = stop
-                continue
-            if joined[pos] != "`":
+            else:
+                pos += 1
+        # Pass 2: mask inline code spans in the comment-masked paragraph.
+        work = "".join(chars)
+        pos = 0
+        while pos < m_len:
+            if work[pos] != "`":
                 pos += 1
                 continue
             end = pos + 1
-            while end < m_len and joined[end] == "`":
+            while end < m_len and work[end] == "`":
                 end += 1
             run_len = end - pos
             scan = end
             close = -1
-            seen_nl = False
             while scan < m_len:
-                if joined[scan] == "\n":
-                    seen_nl = True
-                    scan += 1
-                    continue
-                if seen_nl and joined[scan:scan + 2] == "//" and (scan == 0 or joined[scan - 1].isspace()):
-                    nl = joined.find("\n", scan)
-                    scan = m_len if nl < 0 else nl
-                    continue
-                if joined[scan] == "`":
+                if work[scan] == "`":
                     cend = scan + 1
-                    while cend < m_len and joined[cend] == "`":
+                    while cend < m_len and work[cend] == "`":
                         cend += 1
                     if cend - scan == run_len:
                         close = scan
@@ -1424,32 +1507,56 @@ def renumber_footnotes_checked(lines):
                 all_cross_refs[num] = ref_text
 
     list_start_re = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+")
+    bq_line_re = re.compile(r"[ \t]*>[ \t]?")
+
+    def _split_bq_prefix(orig_s, clean_s):
+        pos = 0
+        depth = 0
+        while True:
+            bm = bq_line_re.match(orig_s, pos)
+            if not bm:
+                break
+            depth += 1
+            pos = bm.end()
+        return depth, orig_s[pos:], clean_s[pos:]
+
+    def _advance_para_run(para_run, para_depth, orig_s, clean_s):
+        depth, o_rest, c_rest = _split_bq_prefix(orig_s, clean_s)
+        if depth > para_depth:
+            _scan_para_ambiguity("\n".join(para_run))
+            para_run = []
+        para_depth = depth
+        if not o_rest.strip():
+            _scan_para_ambiguity("\n".join(para_run))
+            return [], para_depth
+        if HEADING_RE.match(o_rest):
+            _scan_para_ambiguity("\n".join(para_run))
+            _scan_para_ambiguity(c_rest)
+            return [], para_depth
+        if list_start_re.match(o_rest):
+            _scan_para_ambiguity("\n".join(para_run))
+            return [c_rest], para_depth
+        para_run.append(c_rest)
+        return para_run, para_depth
+
     para_run = []
+    para_depth = 0
     for seg in segments:
         if seg[0] == "line":
             idx = seg[1]
             if code_mask[idx]:
                 _scan_para_ambiguity("\n".join(para_run))
                 para_run = []
+                para_depth = 0
                 continue
             orig_i = lines[idx]
             clean_i = masked_lines[idx]
-            if not orig_i.strip():
-                _scan_para_ambiguity("\n".join(para_run))
-                para_run = []
-            elif HEADING_RE.match(orig_i):
-                _scan_para_ambiguity("\n".join(para_run))
-                para_run = []
-                _scan_para_ambiguity(clean_i)
-            elif list_start_re.match(orig_i):
-                _scan_para_ambiguity("\n".join(para_run))
-                para_run = [clean_i]
-            else:
-                para_run.append(clean_i)
+            para_run, para_depth = _advance_para_run(para_run, para_depth, orig_i, clean_i)
             _scan_clean(clean_i)
         else:
             _scan_para_ambiguity("\n".join(para_run))
             para_run = []
+            para_depth = 0
             _, old_num, blk = seg
             if old_num in seen_def:
                 return list(lines), {}, f"Cannot renumber: duplicate footnote definition [^{old_num}]"
@@ -1457,24 +1564,30 @@ def renumber_footnotes_checked(lines):
             def_order.append(old_num)
             body_parts = []
             def_para_run = []
+            def_para_depth = 0
             for bi, li in enumerate(blk):
                 if code_mask[li]:
                     _scan_para_ambiguity("\n".join(def_para_run))
                     def_para_run = []
+                    def_para_depth = 0
                     continue
                 clean = masked_lines[li]
                 if bi == 0:
+                    if _fn_def_opens_fence(lines[li]):
+                        _scan_para_ambiguity("\n".join(def_para_run))
+                        def_para_run = []
+                        def_para_depth = 0
+                        body_parts.append("")
+                        continue
                     dm = fn_def.match(lines[li])
                     offset = dm.end(3) if dm and clean[:dm.end(3)] == lines[li][:dm.end(3)] else 0
+                    orig_part = lines[li][offset:]
                     clean_part = clean[offset:]
                 else:
+                    orig_part = lines[li]
                     clean_part = clean
                 body_parts.append(clean_part)
-                if not lines[li].strip():
-                    _scan_para_ambiguity("\n".join(def_para_run))
-                    def_para_run = []
-                else:
-                    def_para_run.append(clean_part)
+                def_para_run, def_para_depth = _advance_para_run(def_para_run, def_para_depth, orig_part, clean_part)
                 _scan_clean(clean_part)
             _scan_para_ambiguity("\n".join(def_para_run))
             def_bodies[old_num] = "\n".join(body_parts)
@@ -1536,6 +1649,9 @@ def renumber_footnotes_checked(lines):
                 if bi == 0:
                     dm = fn_def.match(orig)
                     if dm and clean[:dm.end(3)] == orig[:dm.end(3)]:
+                        if _fn_def_opens_fence(orig):
+                            new_blk.append(orig[:dm.start(2)] + str(new_num) + orig[dm.end(2):])
+                            continue
                         head = orig[:dm.start(2)] + str(new_num) + orig[dm.end(2):dm.end(3)]
                         tail = _rewrite_footnote_spans(orig, clean, mapping, offset=dm.end(3))
                         new_blk.append(head + tail[dm.end(3):])
@@ -2842,7 +2958,7 @@ def irac_issues(lines):
     return sorted(issues, key=lambda item: (item[0], item[1]))
 
 
-def condense_attack_sheet(notes, title=None):
+def condense_attack_sheet(notes, title=None, strip_ext=True):
     """Condense highlights, ratio/rule bullets, and authorities from notes into a compact exam sheet."""
     rule_re = re.compile(r"^\s*[-*]\s+\*\*(?:Ratio|Held|Principle|Rule|Test|Key terms|Purpose):?\*\*\s*(.+)$", re.I)
     bullet_re = re.compile(r"^\s*[-*]\s+(.+)$")
@@ -2851,8 +2967,11 @@ def condense_attack_sheet(notes, title=None):
 
     for item in notes:
         rel, lines = item[-2], item[-1]
-        base, ext = os.path.splitext(rel)
-        note_name = base if ext.lower() in NOTE_EXTS else rel
+        if strip_ext:
+            base, ext = os.path.splitext(rel)
+            note_name = base if ext.lower() in NOTE_EXTS else rel
+        else:
+            note_name = rel
         highlights = []
         seen_hi = set()
         rules = []
@@ -3647,9 +3766,11 @@ class History:
     def git(self, *args):
         if (self.isolated or TUTORIAL_MODE) and not self._tutorial_history_safe():
             raise PermissionError("tutorial history path escapes sandbox")
+        real_notes = os.path.realpath(NOTES_DIR)
         return subprocess.run(
-            [self.git_exe, f"--git-dir={HISTORY_DIR}", f"--work-tree={os.path.realpath(NOTES_DIR)}", "-c", "user.name=lawnotes",
+            [self.git_exe, f"--git-dir={HISTORY_DIR}", f"--work-tree={real_notes}", "-c", "user.name=lawnotes",
              "-c", "user.email=lawnotes@localhost", "-c", "core.quotepath=off", "-c", "commit.gpgsign=false", *args],
+            cwd=real_notes if os.path.isdir(real_notes) else None,
             capture_output=True, timeout=60)
 
     def _ensure(self):
@@ -3703,13 +3824,13 @@ class History:
                             continue
                         if not os.path.isfile(os.path.join(real_notes, ep)):
                             continue
-                        if self.git("add", "-f", "--", ep).returncode != 0:
+                        if self.git("--literal-pathspecs", "add", "-f", "--", ep).returncode != 0:
                             raise OSError("git add failed")
                     if self.git("diff", "--cached", "--quiet").returncode == 1:
                         if self.git("commit", "-q", "-m",
                                     f"Snapshot {datetime.datetime.now():%Y-%m-%d %H:%M}").returncode != 0:
                             raise OSError("git commit failed")
-                    ls = self.git("ls-tree", "-r", "-z", "HEAD")
+                    ls = self.git("ls-tree", "--full-tree", "-r", "-z", "HEAD")
                     if ls.returncode == 0:
                         tracked = set()
                         for rec in ls.stdout.decode("utf-8", "surrogateescape").split("\x00"):
@@ -3779,7 +3900,7 @@ class History:
             return []
         with self.lock:
             self.import_bundles()
-            r = self.git("log", "--all", "--source", "--format=%H %ct %S", "--", rel)
+            r = self.git("--literal-pathspecs", "log", "--all", "--source", "--format=%H %ct %S", "--", rel)
         out, seen = [], set()
         for line in r.stdout.decode().splitlines():
             parts = line.split(" ", 2)
@@ -4207,6 +4328,7 @@ class App:
         self._spool_overflow = False
         self._spool_sweep_cap = None
         self._max_seen_fence_seq = 0
+        self._ack_seq = 0
         self._reported_tabs = None
         self._tabs_report_gen = 0
         self._deferred_nav_cmds = None
@@ -4958,6 +5080,7 @@ class App:
                 start_cursor = getattr(self, "_scan_cursor", 0)
                 if start_cursor == 0:
                     self._spool_sweep_cap = fence_cap
+                    self._spool_overflow = False
                 found, reached_eof = _scan_spool(start_cursor)
                 if found is None:
                     return False, []
@@ -4985,11 +5108,7 @@ class App:
                     except OSError:
                         pass
                     backlog.pop(name, None)
-                if backlog:
-                    if signal_more:
-                        self._inbox_signal = True
-                elif getattr(self, "_spool_overflow", False):
-                    self._spool_overflow = False
+                if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                     self._inbox_signal = True
                 return True, []
             cmds = []
@@ -5015,6 +5134,10 @@ class App:
                     cmds.extend(head)
                     try:
                         rem_text = json.dumps({"cmds": tail}, ensure_ascii=False, separators=(",", ":")) + "\n"
+                        try:
+                            rem_text.encode("utf-8")
+                        except UnicodeEncodeError:
+                            rem_text = json.dumps({"cmds": tail}, ensure_ascii=True, separators=(",", ":")) + "\n"
                         _atomic_write_text(
                             fpath,
                             rem_text,
@@ -5035,11 +5158,7 @@ class App:
                 except OSError:
                     pass
                 backlog.pop(name, None)
-            if backlog:
-                if signal_more:
-                    self._inbox_signal = True
-            elif getattr(self, "_spool_overflow", False):
-                self._spool_overflow = False
+            if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                 self._inbox_signal = True
             return had_any, cmds
         chunks = self._read_session_chunks(max_seq=max_seq)
@@ -5069,6 +5188,11 @@ class App:
         except BaseException:
             pending.clear()
             raise
+        if (not pending
+                and not getattr(self, "_spool_sweeping", False)
+                and not getattr(self, "_spool_backlog", None)
+                and not getattr(self, "_spool_overflow", False)):
+            self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
 
     def _consume_session_file(self, discard=False, max_seq=None, signal_more=True):
         had_work, cmds = self._drain_session_commands(discard=discard, max_seq=max_seq, signal_more=signal_more)
@@ -5088,23 +5212,38 @@ class App:
                 any_work = True
             sweeping = getattr(self, "_spool_sweeping", False)
             backlog = getattr(self, "_spool_backlog", None)
-            if not (sweeping or backlog):
+            overflow = getattr(self, "_spool_overflow", False)
+            if not (sweeping or backlog or overflow):
                 break
-            if not worked and not sweeping:
+            if not worked and not sweeping and not overflow:
                 break
-        if getattr(self, "_spool_sweeping", False) or getattr(self, "_spool_backlog", None):
+        still_pending = (
+            getattr(self, "_spool_sweeping", False)
+            or bool(getattr(self, "_spool_backlog", None))
+            or getattr(self, "_spool_overflow", False)
+        )
+        if still_pending:
             self._inbox_signal = True
+        elif not getattr(self, "_pending_nav_cmds", None):
+            self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
         return any_work
 
     def _drain_modal_inbox(self, allow_nav=False, max_seq=None):
         had_work, cmds = False, []
         for _ in range(64):
             had_work, cmds = self._drain_session_commands(discard=False, max_seq=max_seq, signal_more=False)
-            if had_work or not getattr(self, "_spool_sweeping", False):
+            if had_work or not (getattr(self, "_spool_sweeping", False) or getattr(self, "_spool_overflow", False)):
                 break
-        if getattr(self, "_spool_sweeping", False) or getattr(self, "_spool_backlog", None):
+        still_pending = (
+            getattr(self, "_spool_sweeping", False)
+            or bool(getattr(self, "_spool_backlog", None))
+            or getattr(self, "_spool_overflow", False)
+        )
+        if still_pending:
             self._inbox_signal = True
         if not had_work:
+            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             return []
         remaining = []
         for c in cmds:
@@ -5115,23 +5254,27 @@ class App:
             else:
                 remaining.append(c)
         if not remaining:
+            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             return []
         self._reported_tabs = None
         if not allow_nav:
             self._set_modal_msg("Close this dialog first", 3)
+            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             if REPORT_TABS:
                 self.report_tabs(note=False, rejected=True)
             return []
         first_nav = next((i for i, c in enumerate(remaining) if self._is_picker_nav_cmd(c)), None)
         if first_nav is None:
             self._set_modal_msg("Close this dialog first", 3)
+            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             if REPORT_TABS:
                 self.report_tabs(note=False, rejected=True)
             return []
         if first_nav > 0:
             self._set_modal_msg("Close this dialog first", 3)
-            if REPORT_TABS:
-                self.report_tabs(note=False, rejected=True)
         return remaining[first_nav:]
 
     def check_inbox(self):
@@ -5149,7 +5292,7 @@ class App:
             except (OSError, ValueError, TypeError):
                 pass
         if IGNORE_UPDATE_MESSAGE:
-            return
+            return bool(getattr(self, "_inbox_signal", False))
         try:
             with open(MESSAGE_FILE, encoding="utf-8", errors="replace") as f:
                 msg = f.read().strip()
@@ -5158,6 +5301,7 @@ class App:
                 self.say(msg, 15)
         except OSError:
             pass
+        return bool(getattr(self, "_inbox_signal", False))
 
     def autosave(self):
         b, now = self.buf, time.time()
@@ -5390,7 +5534,7 @@ class App:
                 "preview": preview,
             })
         def _encode_tabs(tab_items):
-            obj = {"active": active_id, "tabs": tab_items}
+            obj = {"ack": int(getattr(self, "_ack_seq", 0)), "active": active_id, "tabs": tab_items}
             if rejected:
                 obj["rejected"] = True
             return json.dumps(obj, separators=(",", ":"), sort_keys=True)
@@ -5418,7 +5562,14 @@ class App:
         next_gen = getattr(self, "_tabs_report_gen", 0) + 1
 
         def _encode_chunk(chunk_items, part_idx, total_cnt):
-            obj = {"active": active_id, "gen": next_gen, "part": part_idx, "total": total_cnt, "tabs": chunk_items}
+            obj = {
+                "ack": int(getattr(self, "_ack_seq", 0)),
+                "active": active_id,
+                "gen": next_gen,
+                "part": part_idx,
+                "total": total_cnt,
+                "tabs": chunk_items,
+            }
             if rejected:
                 obj["rejected"] = True
             return json.dumps(obj, separators=(",", ":"), sort_keys=True)
@@ -7923,7 +8074,7 @@ class App:
                 self.say(f"No notes in {folder}", 8)
                 return None
             safe_folder = pack_folder_name(folder)
-            md = condense_attack_sheet(notes, title=f"{safe_folder} Exam Attack Sheet")
+            md = condense_attack_sheet(notes, title=f"{safe_folder} Exam Attack Sheet", strip_ext=False)
             return self._write_markdown_export(f"{safe_folder} Attack Sheet", md, f"{safe_folder} attack sheet")
         notes = [(rel, lines) for _, rel, lines in self.all_notes()]
         md = condense_attack_sheet(notes, title="Exam Attack Sheet")
@@ -8551,7 +8702,9 @@ class App:
                 self.say("Tip: ^G shows every shortcut")
 
             while True:
-                self.check_inbox()
+                for _ in range(1024):
+                    if not self.check_inbox():
+                        break
                 if self.speller:
                     self.speller.poll()
                 self.draw()
