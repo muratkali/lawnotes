@@ -317,6 +317,7 @@ final class EditorHost {
     /// Ask the editor to open or focus a note; running editors switch/open a tab via the per-instance session file.
     func requestNote(path: String) {
         if state == .running {
+            pendingCloseOthers = nil
             let k = TabBook.key(path)
             let l = tabs.list
             if let i = l.index(of: k) {
@@ -600,7 +601,13 @@ final class EditorHost {
         if !entry.id.isEmpty {
             sendSessionCommand(["cmd": "duplicate_tab", "id": entry.id])
         } else {
-            sendSessionCommand(["cmd": "new_tab", "path": entry.path])
+            let openCmd: [String: Any] = [
+                "cmd": "new_tab",
+                "path": entry.path,
+                "pinned": entry.pinned,
+                "index": dormantLiveInsertIndex(for: entry),
+            ]
+            sendSessionCommand(["cmds": [openCmd, ["cmd": "duplicate_tab", "path": entry.path]]])
         }
     }
 

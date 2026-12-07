@@ -1373,6 +1373,12 @@ class TabsHostTests(SpacesCase):
         _screen, info, _r = self.run_host("wait 800\n")
         self.assertEqual([t["path"].replace(os.path.realpath(self.a) + "/", "").replace(self.a + "/", "") for t in info["tabs"]],
                          ["Tort/Duty.md", "Contract.md"])
+        # Directory named like a previously saved tab note is also dropped on restore (isRegularNoteFile)
+        os.remove(os.path.join(self.a, "Contract.md"))
+        os.mkdir(os.path.join(self.a, "Contract.md"))
+        _screen_d, info_d, r_d = self.run_host("wait 800\n")
+        self.assertEqual([t["path"].replace(os.path.realpath(self.a) + "/", "").replace(self.a + "/", "") for t in info_d["tabs"]],
+                         ["Tort/Duty.md"], r_d.stderr.decode())
 
     def test_closing_the_active_tab_shows_its_neighbour_and_closing_another_does_nothing(self):
         screen, info, r = self.run_host("wait 1500\nopen Tort/Other.md\nwait 2000\nclosetab Tort/Other.md\nwait 2500\n")
@@ -1585,6 +1591,15 @@ class TabsHostTests(SpacesCase):
         _screen_dir, info_dir, r_dir = self.run_host("wait 1500\nclosetab Tort/Other.md\nwait 1500\n")
         self.assertEqual(info_dir["note"], "Contract.md", r_dir.stderr.decode())
         self.assertEqual([t["title"] for t in info_dir["tabs"]], ["Contract"], r_dir.stderr.decode())
+
+    def test_duplicate_dormant_tab_opens_two_live_tabs(self):
+        # Populate dormant [Tort/Duty.md] with Tort/Other.md active on relaunch
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\n")
+        # Duplicate dormant Tort/Duty.md: opens it and duplicates it into two live tabs
+        _screen, info, r = self.run_host("wait 1500\nduplicatetab Tort/Duty.md\nwait 1500\n")
+        self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
+        self.assertEqual(len([t for t in info["tabs"] if t["path"].endswith("/Tort/Duty.md")]), 2, info["tabs"])
+        self.assertEqual(len(info["tabs"]), 3, info["tabs"])
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

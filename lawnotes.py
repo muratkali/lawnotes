@@ -291,16 +291,23 @@ def _canonical_rel_casing(root_dir, rel_slash):
                     break
             if exact is None:
                 part_cf = unicodedata.normalize("NFC", part).casefold()
-                cand_exists = os.path.lexists(cand)
+                cand_lstat = None
+                if os.path.lexists(cand):
+                    try:
+                        cand_lstat = os.lstat(cand)
+                    except OSError:
+                        cand_lstat = None
                 for entry in entries:
-                    if cand_exists:
+                    if unicodedata.normalize("NFC", entry.name).casefold() != part_cf:
+                        continue
+                    if cand_lstat is not None:
                         try:
-                            if os.path.samefile(entry.path, cand):
+                            if os.path.samestat(os.lstat(entry.path), cand_lstat):
                                 folded = entry.name
                                 break
                         except OSError:
                             pass
-                    if unicodedata.normalize("NFC", entry.name).casefold() == part_cf:
+                    if folded is None:
                         folded = entry.name
         except OSError:
             out.extend(parts[idx:])
@@ -1062,9 +1069,12 @@ def _code_masks(lines):
                 cm = _FENCE_CLOSE_RE.match(rest) if rest_indent <= 3 else None
                 if cm and cm.group(1)[0] == f_char and len(cm.group(1)) >= f_len:
                     fence = None
-                prev_blank = False
+                    prev_blank = True
+                else:
+                    prev_blank = False
                 continue
             fence = None
+            prev_blank = True
             target = containers[:]
             containers.clear()
             # Keep only containers that were not invalidated before normal line dispatch
@@ -1170,7 +1180,7 @@ def _code_masks(lines):
             in_indented_code = False
 
         base = ((("indent", 4),) if in_fn_def else ()) + tuple(containers)
-        opened, added, _ = _parse_fence_line(cur, base_containers=base)
+        opened, added, tail = _parse_fence_line(cur, base_containers=base)
         if opened is not None:
             containers.extend(added)
             mask[i] = True
@@ -1182,7 +1192,14 @@ def _code_masks(lines):
             continue
         if added:
             containers.extend(added)
-            prev_blank = False
+            if not tail.strip():
+                prev_blank = True
+            elif len(tail) - len(tail.lstrip(" ")) >= 4:
+                in_indented_code = True
+                mask[i] = True
+                prev_blank = False
+            else:
+                prev_blank = False
             continue
 
         if prev_blank and cur_indent >= 4:
@@ -1295,24 +1312,44 @@ def _mask_footnote_lines(lines, code_mask):
         for idx, masked_line in zip(run, "".join(chars).split("\n")):
             out[idx] = _mask_footnote_escapes_and_comments(masked_line)
 
+    bq_line_re = re.compile(r"[ \t]*>[ \t]?")
     run = []
+    run_depth = 0
     for i, line in enumerate(lines):
+        pos = 0
+        depth = 0
+        while True:
+            bm = bq_line_re.match(line, pos)
+            if not bm:
+                break
+            depth += 1
+            pos = bm.end()
+        rest = line[pos:]
         if code_mask[i]:
             _flush(run)
             run = []
+            run_depth = 0
             out[i] = " " * len(line)
-        elif not line.strip():
+        elif not rest.strip():
             _flush(run)
             run = []
+            run_depth = depth
             out[i] = _mask_footnote_escapes_and_comments(line)
-        elif HEADING_RE.match(line):
+        elif HEADING_RE.match(rest):
             _flush(run)
             run = []
+            run_depth = depth
             _flush([i])
-        elif fn_start_re.match(line) or list_start_re.match(line):
+        elif (depth == 0 and fn_start_re.match(line)) or list_start_re.match(rest):
             _flush(run)
             run = [i]
+            run_depth = depth
+        elif depth > run_depth:
+            _flush(run)
+            run = [i]
+            run_depth = depth
         else:
+            run_depth = depth
             run.append(i)
     _flush(run)
     return out
@@ -3753,22 +3790,24 @@ class History:
     def _tutorial_history_safe(self):
         if os.path.islink(NOTES_DIR):
             return False
-        hist_parent = os.path.dirname(HISTORY_DIR)
+        abs_hist = os.path.abspath(HISTORY_DIR)
+        hist_parent = os.path.dirname(abs_hist)
         default_real_hist = os.path.realpath(os.path.expanduser("~/Library/Application Support/lawnotes/history.git"))
-        if (os.path.islink(hist_parent) or os.path.islink(HISTORY_DIR)
-                or not _tutorial_path_safe(HISTORY_DIR, hist_parent)
-                or os.path.realpath(HISTORY_DIR) == default_real_hist):
+        if (os.path.islink(hist_parent) or os.path.islink(abs_hist)
+                or not _tutorial_path_safe(abs_hist, hist_parent)
+                or os.path.realpath(abs_hist) == default_real_hist):
             return False
-        if not _tutorial_path_safe(os.path.join(HISTORY_DIR, "info", "exclude"), HISTORY_DIR):
+        if not _tutorial_path_safe(os.path.join(abs_hist, "info", "exclude"), abs_hist):
             return False
         return True
 
     def git(self, *args):
         if (self.isolated or TUTORIAL_MODE) and not self._tutorial_history_safe():
             raise PermissionError("tutorial history path escapes sandbox")
+        abs_hist = os.path.abspath(HISTORY_DIR)
         real_notes = os.path.realpath(NOTES_DIR)
         return subprocess.run(
-            [self.git_exe, f"--git-dir={HISTORY_DIR}", f"--work-tree={real_notes}", "-c", "user.name=lawnotes",
+            [self.git_exe, f"--git-dir={abs_hist}", f"--work-tree={real_notes}", "-c", "user.name=lawnotes",
              "-c", "user.email=lawnotes@localhost", "-c", "core.quotepath=off", "-c", "commit.gpgsign=false", *args],
             cwd=real_notes if os.path.isdir(real_notes) else None,
             capture_output=True, timeout=60)
@@ -3777,13 +3816,14 @@ class History:
         is_tut = bool(self.isolated or TUTORIAL_MODE)
         if is_tut and not self._tutorial_history_safe():
             raise PermissionError("tutorial history path escapes sandbox")
-        if not os.path.exists(os.path.join(HISTORY_DIR, "HEAD")):
-            os.makedirs(os.path.dirname(HISTORY_DIR), exist_ok=True)
-            subprocess.run([self.git_exe, "init", "-q", "--bare", HISTORY_DIR], check=True, capture_output=True, timeout=30)
-        exclude = os.path.join(HISTORY_DIR, "info", "exclude")
+        abs_hist = os.path.abspath(HISTORY_DIR)
+        if not os.path.exists(os.path.join(abs_hist, "HEAD")):
+            os.makedirs(os.path.dirname(abs_hist), exist_ok=True)
+            subprocess.run([self.git_exe, "init", "-q", "--bare", abs_hist], check=True, capture_output=True, timeout=30)
+        exclude = os.path.join(abs_hist, "info", "exclude")
         os.makedirs(os.path.dirname(exclude), exist_ok=True)
         try:
-            current = _safe_read_text(exclude, tutorial=is_tut, root=HISTORY_DIR)
+            current = _safe_read_text(exclude, tutorial=is_tut, root=abs_hist)
         except FileNotFoundError:
             current = ""
         except (OSError, UnicodeError):
@@ -3798,7 +3838,7 @@ class History:
                 suffix=".tmp",
                 fsync=False,
                 tutorial=is_tut,
-                root=HISTORY_DIR,
+                root=abs_hist,
             )
             self.git("rm", "-r", "-q", "--cached", "--ignore-unmatch", ".")  # forget non-notes added before
 
@@ -4329,6 +4369,8 @@ class App:
         self._spool_sweep_cap = None
         self._max_seen_fence_seq = 0
         self._ack_seq = 0
+        self._pending_nav_rejected = False
+        self._running_cmd_depth = 0
         self._reported_tabs = None
         self._tabs_report_gen = 0
         self._deferred_nav_cmds = None
@@ -5181,14 +5223,18 @@ class App:
         try:
             while pending:
                 item = pending.pop(0)
+                self._running_cmd_depth = getattr(self, "_running_cmd_depth", 0) + 1
                 try:
                     self._run_session_cmd(item)
                 except Exception as e:
                     log(f"session cmd failed: {type(e).__name__}: {e}")
+                finally:
+                    self._running_cmd_depth = max(0, getattr(self, "_running_cmd_depth", 1) - 1)
         except BaseException:
             pending.clear()
             raise
         if (not pending
+                and not getattr(self, "_running_cmd_depth", 0)
                 and not getattr(self, "_spool_sweeping", False)
                 and not getattr(self, "_spool_backlog", None)
                 and not getattr(self, "_spool_overflow", False)):
@@ -5224,7 +5270,7 @@ class App:
         )
         if still_pending:
             self._inbox_signal = True
-        elif not getattr(self, "_pending_nav_cmds", None):
+        elif not getattr(self, "_pending_nav_cmds", None) and not getattr(self, "_running_cmd_depth", 0):
             self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
         return any_work
 
@@ -5241,8 +5287,9 @@ class App:
         )
         if still_pending:
             self._inbox_signal = True
+        can_ack = not still_pending and not getattr(self, "_pending_nav_cmds", None) and not getattr(self, "_running_cmd_depth", 0)
         if not had_work:
-            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+            if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             return []
         remaining = []
@@ -5254,13 +5301,13 @@ class App:
             else:
                 remaining.append(c)
         if not remaining:
-            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+            if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             return []
         self._reported_tabs = None
         if not allow_nav:
             self._set_modal_msg("Close this dialog first", 3)
-            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+            if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             if REPORT_TABS:
                 self.report_tabs(note=False, rejected=True)
@@ -5268,13 +5315,18 @@ class App:
         first_nav = next((i for i, c in enumerate(remaining) if self._is_picker_nav_cmd(c)), None)
         if first_nav is None:
             self._set_modal_msg("Close this dialog first", 3)
-            if not still_pending and not getattr(self, "_pending_nav_cmds", None):
+            if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
             if REPORT_TABS:
                 self.report_tabs(note=False, rejected=True)
             return []
         if first_nav > 0:
             self._set_modal_msg("Close this dialog first", 3)
+            dropped = remaining[:first_nav]
+            kept = remaining[first_nav:]
+            if (any(isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") for c in dropped)
+                    and not any(isinstance(c, dict) and c.get("cmd") == "close_others" for c in kept)):
+                self._pending_nav_rejected = True
         return remaining[first_nav:]
 
     def check_inbox(self):
@@ -5498,6 +5550,11 @@ class App:
 
     def report_tabs(self, note=True, rejected=False):
         """Tell a host window (LAWNOTES_REPORT_TABS) the open workspace tabs as OSC 7770;<json>."""
+        if (not rejected and getattr(self, "_pending_nav_rejected", False)
+                and not getattr(self, "_pending_nav_cmds", None)
+                and not getattr(self, "_running_cmd_depth", 0)):
+            rejected = True
+            self._pending_nav_rejected = False
         items = []
         active_id = ""
         for idx, t in enumerate(self.tabs):
@@ -5718,7 +5775,7 @@ class App:
                 with self.viewing(victim.pane):
                     self.remember_position()
             self.tabs.remove(victim)
-        self.tab_index = self.tabs.index(active_tab)
+            self.tab_index = self.tabs.index(active_tab)
         if closed and time.time() >= self.msg_until:
             shown = ", ".join(closed[:2]) + (f" (+{len(closed) - 2} more)" if len(closed) > 2 else "")
             self.say(f"Tab limit ({self.MAX_TABS}) reached — closed {shown}", 5)
@@ -8702,8 +8759,9 @@ class App:
                 self.say("Tip: ^G shows every shortcut")
 
             while True:
+                inbox_deadline = time.monotonic() + 0.05
                 for _ in range(1024):
-                    if not self.check_inbox():
+                    if not self.check_inbox() or time.monotonic() >= inbox_deadline:
                         break
                 if self.speller:
                     self.speller.poll()

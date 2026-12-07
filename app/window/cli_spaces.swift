@@ -127,6 +127,7 @@ func spacesRun(bridge: PythonBridge, arguments a: [String]) async {
         case "tutorial":
             host.switchToTutorial(reset: rest == "reset")
         case "closeothers": if let s = host.running { host.closeOtherTabs(keeping: s.folder + "/" + rest) }
+        case "duplicatetab": if let s = host.running { host.duplicateTab(s.folder + "/" + rest) }
         case "nexttab": host.showTab(1)
         case "quit": host.hangUp()
         default: break

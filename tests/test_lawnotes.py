@@ -7176,6 +7176,136 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertIn("## Topic\n", dup_md)
             self.assertIn("## Topic.md\n", dup_md)
 
+    def test_round8_trim_tabs_blockquote_masks_indented_code_casing_history_and_modal_close_others(self):
+        # 1. _trim_tabs keeps self.tab_index valid across evictions when active tab is at end
+        trim_notes = tempfile.mkdtemp(dir=TMP)
+        with mock.patch.object(lawnotes, "NOTES_DIR", trim_notes), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", False):
+            app_tr = self._make_app(trim_notes)
+            app_tr.tabs = []
+            for idx in range(14):
+                p = os.path.join(trim_notes, f"N{idx:02d}.md")
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(f"# {idx}\n")
+                b = lawnotes.Buffer(p)
+                pane = lawnotes.Pane()
+                pane.buf = b
+                tab = app_tr._make_tab(pane=pane, pinned=(idx < 10))
+                tab.last_used = float(idx)
+                app_tr.tabs.append(tab)
+            app_tr.tab_index = len(app_tr.tabs) - 1
+            app_tr.pane = app_tr.tabs[app_tr.tab_index].pane
+            app_tr.buf = app_tr.pane.buf
+            app_tr._trim_tabs()
+            self.assertEqual(len(app_tr.tabs), app_tr.MAX_TABS)
+            self.assertEqual(app_tr.tabs[app_tr.tab_index].pane, app_tr.pane)
+
+        # 2. _mask_footnote_lines splits quoted prose paragraphs on blank '>' lines
+        quoted_split = [
+            "> stray `",
+            ">",
+            "> Text[^7] and stray `",
+            "",
+            "Live[^9]",
+            "",
+            "[^7]: Seven.",
+            "[^9]: Nine.",
+        ]
+        out_qs, map_qs, err_qs = lawnotes.renumber_footnotes_checked(quoted_split)
+        self.assertIsNone(err_qs, err_qs)
+        self.assertEqual(map_qs, {7: 1, 9: 2})
+        self.assertEqual(out_qs[2], "> Text[^1] and stray `")
+        self.assertEqual(out_qs[4], "Live[^2]")
+
+        # 3. Indented code on/after container openers & closed fences keeps literal [^7] untouched
+        indented_cases = [
+            (["Live[^7]", "", "-     sample [^7]", "      second line [^7]", "", "[^7]: Authority."], [2, 3]),
+            (["Live[^7]", "", ">", ">     sample [^7]", "", "[^7]: Authority."], [3]),
+            (["Live[^7]", "", ">     sample [^7]", "", "[^7]: Authority."], [2]),
+            (["Live[^7]", "", ">", "    code [^7]", "", "[^7]: Authority."], [3]),
+            (["Live[^7]", "", "- a", ">", "    ~~~", "    code [^7]", "    ~~~", "", "[^7]: Authority."], [5]),
+            (["Live[^7]", "", "- ```", "  a", "  ```", "lazy", "", "    code [^7]", "", "[^7]: Authority."], [7]),
+        ]
+        for lines_case, code_idxs in indented_cases:
+            out_ic, map_ic, err_ic = lawnotes.renumber_footnotes_checked(lines_case)
+            self.assertIsNone(err_ic, (lines_case, err_ic))
+            self.assertEqual(map_ic, {7: 1})
+            self.assertEqual(out_ic[0], "Live[^1]")
+            for ci in code_idxs:
+                self.assertEqual(out_ic[ci], lines_case[ci])
+
+        # 4. _canonical_rel_casing requires case-folded name match before samestat (symlinks/hardlinks lose)
+        case_root = tempfile.mkdtemp(dir=TMP)
+        target_p = os.path.join(case_root, "Target.md")
+        alias_p = os.path.join(case_root, "Alias.md")
+        hard_p = os.path.join(case_root, "Hard.md")
+        with open(target_p, "w", encoding="utf-8") as fh:
+            fh.write("# Target\n")
+        os.symlink(target_p, alias_p)
+        os.link(target_p, hard_p)
+        fake_entries = [
+            mock.Mock(name="Alias.md", path=alias_p),
+            mock.Mock(name="Hard.md", path=hard_p),
+            mock.Mock(name="Target.md", path=target_p),
+        ]
+        for fe, nm in zip(fake_entries, ("Alias.md", "Hard.md", "Target.md")):
+            fe.name = nm
+        with mock.patch("os.scandir") as mock_scandir:
+            mock_scandir.return_value.__enter__.return_value = iter(fake_entries)
+            self.assertEqual(lawnotes._canonical_rel_casing(case_root, "target.md"), "Target.md")
+
+        # 5. Relative HISTORY_DIR works even when History.git passes cwd=real_notes
+        rel_base = tempfile.mkdtemp(dir=TMP)
+        rel_notes = os.path.join(rel_base, "notes")
+        os.makedirs(rel_notes)
+        with open(os.path.join(rel_notes, "Case.md"), "w", encoding="utf-8") as fh:
+            fh.write("Version 1\n")
+        orig_cwd = os.getcwd()
+        os.chdir(rel_base)
+        try:
+            with mock.patch.object(lawnotes, "NOTES_DIR", rel_notes), \
+                 mock.patch.object(lawnotes, "HISTORY_DIR", "rel-history.git"), \
+                 mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+                hist = lawnotes.History()
+                self.assertTrue(hist.snapshot(wait=True))
+                versions = hist.versions(os.path.join(rel_notes, "Case.md"))
+                self.assertEqual(len(versions), 1)
+        finally:
+            os.chdir(orig_cwd)
+
+        # 6. Mixed modal batch dropping close_others before first nav emits rejected=True after nav finishes
+        mod_notes = tempfile.mkdtemp(dir=TMP)
+        mod_spool = tempfile.mkdtemp(dir=TMP)
+        for nm in ("A.md", "B.md"):
+            with open(os.path.join(mod_notes, nm), "w", encoding="utf-8") as fh:
+                fh.write(f"# {nm}\n")
+        with open(os.path.join(mod_spool, "fenced-000000000005-m.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmds": [
+                {"cmd": "close_others", "path": os.path.join(mod_notes, "A.md")},
+                {"cmd": "switch_tab", "path": os.path.join(mod_notes, "B.md")},
+            ]}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", mod_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", mod_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_m = self._make_app(mod_notes)
+            app_m.open(os.path.join(mod_notes, "A.md"))
+            app_m.new_tab(os.path.join(mod_notes, "B.md"))
+            app_m.switch_tab(0)
+            nav = app_m._drain_modal_inbox(allow_nav=True, max_seq=5)
+            self.assertEqual([c["cmd"] for c in nav], ["switch_tab"])
+            self.assertTrue(app_m._pending_nav_rejected)
+            app_m._drain_pending_cmds(extra=nav)
+            out_rep = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_rep):
+                app_m.report_tabs()
+            self.assertIn('"ack":5', out_rep.getvalue())
+            self.assertIn('"rejected":true', out_rep.getvalue())
+            self.assertFalse(app_m._pending_nav_rejected)
+
 
 if __name__ == "__main__":
     unittest.main()
