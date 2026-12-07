@@ -244,6 +244,9 @@ struct TabBook: Sendable {
                 )
             }
             var dormantPinned = Set(l.tabs.filter { $0.id.isEmpty && $0.pinned }.map(\.key))
+            for entry in reportEntries where entry.pinned {
+                dormantPinned.remove(entry.key)
+            }
             for i in reportEntries.indices where !reportEntries[i].pinned {
                 if dormantPinned.remove(reportEntries[i].key) != nil {
                     reportEntries[i].pinned = true

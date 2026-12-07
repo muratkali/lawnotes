@@ -971,21 +971,41 @@ _FN_DEF_LINE_RE = re.compile(r"^[ ]{0,3}\[\^\d+\]:")
 _LIST_ITEM_RE = re.compile(r"^([ ]*(?:[-+*]|\d{1,9}[.)]))([ ]+)")
 _THEMATIC_RE = re.compile(r"^[ ]*(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
 _BQ_PREFIX_RE = re.compile(r"^[ ]{0,3}>[ ]?")
+_ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
 
 
-def _list_content_col(expanded_line):
+def _list_marker_info(expanded_line, allow_non1_ordered=True, allow_empty=True):
     if _THEMATIC_RE.match(expanded_line):
         return None
     lm = _LIST_ITEM_RE.match(expanded_line)
     if not lm:
         return None
-    return lm.end(1) + 1 if len(lm.group(2)) >= 5 else lm.end()
+    marker = lm.group(1).lstrip(" ")
+    if len(lm.group(1)) - len(marker) >= 4:
+        return None
+    if marker[0].isdigit():
+        if not allow_non1_ordered and int(marker[:-1]) != 1:
+            return None
+        kind = "ol" + marker[-1]
+    else:
+        kind = "ul"
+    if not allow_empty and not expanded_line[lm.end():].strip():
+        return None
+    col = lm.end(1) + 1 if len(lm.group(2)) >= 5 else lm.end()
+    return col, kind
 
 
-def _parse_fence_line(text, base_containers=(), allow_list=True):
+def _list_content_col(expanded_line):
+    info = _list_marker_info(expanded_line)
+    return None if info is None else info[0]
+
+
+def _parse_fence_line(text, base_containers=(), allow_list=True, allow_non1_ordered=True, allow_empty_list=True):
     """Peel container markers (> / list items) from text; return (fence_tuple_or_None, added_containers, cur_tail)."""
     cur = text
     added = []
+    non1_ok = allow_non1_ordered
+    empty_ok = allow_empty_list
     while True:
         cur_indent = len(cur) - len(cur.lstrip(" "))
         if cur_indent >= 4:
@@ -997,12 +1017,17 @@ def _parse_fence_line(text, base_containers=(), allow_list=True):
         if bm:
             added.append(("bq",))
             cur = cur[bm.end():]
+            non1_ok = True
+            empty_ok = True
             continue
         if allow_list:
-            sub_col = _list_content_col(cur)
-            if sub_col is not None:
-                added.append(("indent", sub_col))
+            sub = _list_marker_info(cur, allow_non1_ordered=non1_ok, allow_empty=empty_ok)
+            if sub is not None:
+                sub_col, sub_kind = sub
+                added.append((sub_kind, sub_col))
                 cur = cur[sub_col:]
+                non1_ok = True
+                empty_ok = True
                 continue
         return None, added, cur
 
@@ -1156,6 +1181,7 @@ def _code_masks(lines):
             prev_blank = True
             continue
 
+        closing_ol_kind = None
         if matched_len < len(containers):
             has_unmatched_bq = any(s[0] == "bq" for s in containers[matched_len:])
             if has_unmatched_bq or prev_blank:
@@ -1166,8 +1192,14 @@ def _code_masks(lines):
                 if cur_indent < 4:
                     fm_chk = _FENCE_OPEN_RE.match(cur)
                     bm_chk = _BQ_PREFIX_RE.match(cur)
-                    lm_chk = _list_content_col(cur)
-                    if (fm_chk and not (fm_chk.group(1)[0] == "`" and "`" in fm_chk.group(2))) or bm_chk or lm_chk is not None:
+                    outer_kind = containers[matched_len][0]
+                    lm_chk = _list_marker_info(cur, allow_non1_ordered=False, allow_empty=False)
+                    if lm_chk is None and outer_kind in ("ol.", "ol)"):
+                        cand = _list_marker_info(cur, allow_non1_ordered=True, allow_empty=True)
+                        if cand is not None and cand[1] == outer_kind:
+                            lm_chk = cand
+                            closing_ol_kind = outer_kind
+                    if (fm_chk and not (fm_chk.group(1)[0] == "`" and "`" in fm_chk.group(2))) or bm_chk or lm_chk is not None or _ATX_HEADING_RE.match(cur):
                         containers = containers[:matched_len]
                         in_indented_code = False
 
@@ -1180,7 +1212,13 @@ def _code_masks(lines):
             in_indented_code = False
 
         base = ((("indent", 4),) if in_fn_def else ()) + tuple(containers)
-        opened, added, tail = _parse_fence_line(cur, base_containers=base)
+        allow_list_edge = prev_blank or closing_ol_kind is not None
+        opened, added, tail = _parse_fence_line(
+            cur,
+            base_containers=base,
+            allow_non1_ordered=allow_list_edge,
+            allow_empty_list=allow_list_edge,
+        )
         if opened is not None:
             containers.extend(added)
             mask[i] = True
@@ -1192,7 +1230,7 @@ def _code_masks(lines):
             continue
         if added:
             containers.extend(added)
-            if not tail.strip():
+            if not tail.strip() or _ATX_HEADING_RE.match(tail):
                 prev_blank = True
             elif len(tail) - len(tail.lstrip(" ")) >= 4:
                 in_indented_code = True
@@ -1205,7 +1243,11 @@ def _code_masks(lines):
         if prev_blank and cur_indent >= 4:
             in_indented_code = True
             mask[i] = True
-        prev_blank = False
+            prev_blank = False
+        elif _ATX_HEADING_RE.match(cur):
+            prev_blank = True
+        else:
+            prev_blank = False
 
     return mask, fn_fence_mask, fence_only_mask
 
@@ -1335,7 +1377,7 @@ def _mask_footnote_lines(lines, code_mask):
             run = []
             run_depth = depth
             out[i] = _mask_footnote_escapes_and_comments(line)
-        elif HEADING_RE.match(rest):
+        elif _ATX_HEADING_RE.match(rest):
             _flush(run)
             run = []
             run_depth = depth
@@ -1566,7 +1608,7 @@ def renumber_footnotes_checked(lines):
         if not o_rest.strip():
             _scan_para_ambiguity("\n".join(para_run))
             return [], para_depth
-        if HEADING_RE.match(o_rest):
+        if _ATX_HEADING_RE.match(o_rest):
             _scan_para_ambiguity("\n".join(para_run))
             _scan_para_ambiguity(c_rest)
             return [], para_depth
@@ -4369,7 +4411,7 @@ class App:
         self._spool_sweep_cap = None
         self._max_seen_fence_seq = 0
         self._ack_seq = 0
-        self._pending_nav_rejected = False
+        self._rejected_seqs = {}
         self._running_cmd_depth = 0
         self._reported_tabs = None
         self._tabs_report_gen = 0
@@ -4883,8 +4925,16 @@ class App:
         elif name == "reorder_tab":
             src_target = cmd_id if cmd_id is not None else cmd_path
             if src_target is not None and cmd_idx is not None:
+                rej = getattr(self, "_rejected_seqs", None)
+                if rej:
+                    for k in ("close_others", "reorder_tab", "nav"):
+                        rej.pop(k, None)
                 self.reorder_tab(src_target, cmd_idx)
         elif name == "close_others":
+            rej = getattr(self, "_rejected_seqs", None)
+            if rej:
+                for k in ("close_others", "reorder_tab", "nav"):
+                    rej.pop(k, None)
             self.close_other_tabs(target)
         elif name == "duplicate_tab":
             self.duplicate_tab(target)
@@ -5250,9 +5300,11 @@ class App:
         self._drain_pending_cmds(extra=cmds)
         return True
 
-    def _consume_session_until_idle(self, discard=False, max_seq=None, max_passes=64):
+    def _consume_session_until_idle(self, discard=False, max_seq=None, max_passes=64, deadline=None):
         any_work = False
-        for _ in range(max_passes):
+        for pass_idx in range(max_passes):
+            if deadline is not None and pass_idx > 0 and time.monotonic() >= deadline:
+                break
             worked = self._consume_session_file(discard=discard, max_seq=max_seq, signal_more=False)
             if worked:
                 any_work = True
@@ -5287,10 +5339,15 @@ class App:
         )
         if still_pending:
             self._inbox_signal = True
+        seen_seq = getattr(self, "_max_seen_fence_seq", 0)
+        rej = getattr(self, "_rejected_seqs", None)
+        if rej is None:
+            rej = {}
+            self._rejected_seqs = rej
         can_ack = not still_pending and not getattr(self, "_pending_nav_cmds", None) and not getattr(self, "_running_cmd_depth", 0)
         if not had_work:
             if can_ack:
-                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
             return []
         remaining = []
         for c in cmds:
@@ -5302,13 +5359,18 @@ class App:
                 remaining.append(c)
         if not remaining:
             if can_ack:
-                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
             return []
         self._reported_tabs = None
         if not allow_nav:
             self._set_modal_msg("Close this dialog first", 3)
             if can_ack:
-                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
+            if not can_ack or not REPORT_TABS:
+                for c in remaining:
+                    cname = c.get("cmd") if isinstance(c, dict) else "other"
+                    key = cname if cname in ("close_others", "reorder_tab") else "other"
+                    rej[key] = max(rej.get(key, 0), seen_seq)
             if REPORT_TABS:
                 self.report_tabs(note=False, rejected=True)
             return []
@@ -5316,7 +5378,12 @@ class App:
         if first_nav is None:
             self._set_modal_msg("Close this dialog first", 3)
             if can_ack:
-                self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
+                self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
+            if not can_ack or not REPORT_TABS:
+                for c in remaining:
+                    cname = c.get("cmd") if isinstance(c, dict) else "other"
+                    key = cname if cname in ("close_others", "reorder_tab") else "other"
+                    rej[key] = max(rej.get(key, 0), seen_seq)
             if REPORT_TABS:
                 self.report_tabs(note=False, rejected=True)
             return []
@@ -5325,14 +5392,14 @@ class App:
             dropped = remaining[:first_nav]
             kept = remaining[first_nav:]
             if (any(isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") for c in dropped)
-                    and not any(isinstance(c, dict) and c.get("cmd") == "close_others" for c in kept)):
-                self._pending_nav_rejected = True
+                    and not any(isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") for c in kept)):
+                rej["nav"] = max(rej.get("nav", 0), seen_seq)
         return remaining[first_nav:]
 
-    def check_inbox(self):
+    def check_inbox(self, deadline=None):
         """Requests from the launcher ("open this note") and host-window session commands."""
         self._inbox_signal = False
-        self._consume_session_until_idle()
+        self._consume_session_until_idle(deadline=deadline)
         if not (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE):
             try:
                 with open(REQUEST_FILE) as f:
@@ -5550,11 +5617,21 @@ class App:
 
     def report_tabs(self, note=True, rejected=False):
         """Tell a host window (LAWNOTES_REPORT_TABS) the open workspace tabs as OSC 7770;<json>."""
-        if (not rejected and getattr(self, "_pending_nav_rejected", False)
-                and not getattr(self, "_pending_nav_cmds", None)
-                and not getattr(self, "_running_cmd_depth", 0)):
-            rejected = True
-            self._pending_nav_rejected = False
+        ack = int(getattr(self, "_ack_seq", 0))
+        rej = getattr(self, "_rejected_seqs", None)
+        idle = (
+            not getattr(self, "_pending_nav_cmds", None)
+            and not getattr(self, "_running_cmd_depth", 0)
+            and not getattr(self, "_spool_sweeping", False)
+            and not getattr(self, "_spool_backlog", None)
+            and not getattr(self, "_spool_overflow", False)
+        )
+        if idle and rej:
+            ready = [k for k, seq in rej.items() if seq <= ack]
+            if ready:
+                rejected = True
+                for k in ready:
+                    rej.pop(k, None)
         items = []
         active_id = ""
         for idx, t in enumerate(self.tabs):
@@ -8565,7 +8642,7 @@ class App:
         if key is None:
             return
         if isinstance(key, tuple) and key[0] == "inbox":
-            self._consume_session_until_idle(max_seq=key[1])
+            self._consume_session_until_idle(max_seq=key[1], deadline=time.monotonic() + 0.05)
             return "inbox"
         b = self.buf
         self.flash = None
@@ -8761,7 +8838,7 @@ class App:
             while True:
                 inbox_deadline = time.monotonic() + 0.05
                 for _ in range(1024):
-                    if not self.check_inbox() or time.monotonic() >= inbox_deadline:
+                    if not self.check_inbox(deadline=inbox_deadline) or time.monotonic() >= inbox_deadline:
                         break
                 if self.speller:
                     self.speller.poll()

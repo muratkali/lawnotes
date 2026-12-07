@@ -7297,14 +7297,183 @@ class ReviewRegressionTests(unittest.TestCase):
             app_m.switch_tab(0)
             nav = app_m._drain_modal_inbox(allow_nav=True, max_seq=5)
             self.assertEqual([c["cmd"] for c in nav], ["switch_tab"])
-            self.assertTrue(app_m._pending_nav_rejected)
+            self.assertTrue(bool(app_m._rejected_seqs))
             app_m._drain_pending_cmds(extra=nav)
             out_rep = io.StringIO()
             with mock.patch.object(sys, "stdout", out_rep):
                 app_m.report_tabs()
             self.assertIn('"ack":5', out_rep.getvalue())
             self.assertIn('"rejected":true', out_rep.getvalue())
-            self.assertFalse(app_m._pending_nav_rejected)
+            self.assertFalse(bool(app_m._rejected_seqs))
+
+    def test_round9_deferred_modal_rejection_quoted_headings_non1_ordered_and_inbox_budget(self):
+        # 1. Deferred modal rejection on allow_nav=False while a prior seq is running carries onto its own ack
+        def_notes = tempfile.mkdtemp(dir=TMP)
+        def_spool = tempfile.mkdtemp(dir=TMP)
+        for nm in ("A.md", "B.md"):
+            with open(os.path.join(def_notes, nm), "w", encoding="utf-8") as fh:
+                fh.write(f"# {nm}\n")
+        with open(os.path.join(def_spool, "fenced-000000000002-r.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "close_others", "path": os.path.join(def_notes, "A.md")}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", def_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", def_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_r = self._make_app(def_notes)
+            app_r.open(os.path.join(def_notes, "A.md"))
+            app_r._running_cmd_depth = 1
+            app_r._max_seen_fence_seq = 1
+            app_r._ack_seq = 0
+            out_imm = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_imm):
+                nav = app_r._drain_modal_inbox(allow_nav=False, max_seq=2)
+            self.assertEqual(nav, [])
+            self.assertIn('"ack":0', out_imm.getvalue())
+            self.assertIn('"rejected":true', out_imm.getvalue())
+            self.assertEqual(app_r._rejected_seqs.get("close_others"), 2)
+            app_r._running_cmd_depth = 0
+            app_r._drain_pending_cmds()
+            self.assertEqual(app_r._ack_seq, 2)
+            out_later = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_later):
+                app_r.report_tabs()
+            self.assertIn('"ack":2', out_later.getvalue())
+            self.assertIn('"rejected":true', out_later.getvalue())
+            self.assertEqual(app_r._rejected_seqs, {})
+            app_r._reported_tabs = None
+            out_next = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_next):
+                app_r.report_tabs()
+            self.assertIn('"ack":2', out_next.getvalue())
+            self.assertNotIn('"rejected"', out_next.getvalue())
+
+        # 2. Mixed modal batch keeping reorder_tab does not false-reject; dropping all reorder_tab/close_others rejects
+        mix_notes = tempfile.mkdtemp(dir=TMP)
+        mix_spool = tempfile.mkdtemp(dir=TMP)
+        for nm in ("A.md", "B.md"):
+            with open(os.path.join(mix_notes, nm), "w", encoding="utf-8") as fh:
+                fh.write(f"# {nm}\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", mix_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", mix_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_m2 = self._make_app(mix_notes)
+            app_m2.open(os.path.join(mix_notes, "A.md"))
+            app_m2.new_tab(os.path.join(mix_notes, "B.md"))
+            with open(os.path.join(mix_spool, "fenced-000000000006-k.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmds": [
+                    {"cmd": "reorder_tab", "path": os.path.join(mix_notes, "A.md"), "index": 1},
+                    {"cmd": "switch_tab", "path": os.path.join(mix_notes, "B.md")},
+                    {"cmd": "reorder_tab", "path": os.path.join(mix_notes, "A.md"), "index": 0},
+                ]}) + "\n")
+            nav_keep = app_m2._drain_modal_inbox(allow_nav=True, max_seq=6)
+            self.assertEqual([c["cmd"] for c in nav_keep], ["switch_tab", "reorder_tab"])
+            self.assertEqual(app_m2._rejected_seqs, {})
+            app_m2._drain_pending_cmds(extra=nav_keep)
+            out_keep = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_keep):
+                app_m2.report_tabs()
+            self.assertIn('"ack":6', out_keep.getvalue())
+            self.assertNotIn('"rejected"', out_keep.getvalue())
+
+            with open(os.path.join(mix_spool, "fenced-000000000007-d.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmds": [
+                    {"cmd": "reorder_tab", "path": os.path.join(mix_notes, "A.md"), "index": 1},
+                    {"cmd": "switch_tab", "path": os.path.join(mix_notes, "B.md")},
+                ]}) + "\n")
+            nav_drop = app_m2._drain_modal_inbox(allow_nav=True, max_seq=7)
+            self.assertEqual([c["cmd"] for c in nav_drop], ["switch_tab"])
+            self.assertEqual(app_m2._rejected_seqs.get("nav"), 7)
+            app_m2._drain_pending_cmds(extra=nav_drop)
+            out_drop = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_drop):
+                app_m2.report_tabs()
+            self.assertIn('"ack":7', out_drop.getvalue())
+            self.assertIn('"rejected":true', out_drop.getvalue())
+
+        # 3. Quoted heading with 2-space indent splits inline-code run cleanly
+        out_q2, map_q2, err_q2 = lawnotes.renumber_footnotes_checked(
+            ["Live[^7]", "", "> stray `", ">   # Heading[^7] and stray `", "", "[^7]: Authority."]
+        )
+        self.assertEqual(map_q2, {7: 1})
+        self.assertIsNone(err_q2)
+        self.assertEqual(out_q2[3], ">   # Heading[^1] and stray `")
+
+        # 4. Indented code directly after ATX heading (inside or outside containers) stays masked
+        for sample in (
+            ["Live[^7]", "", "> # Examples", ">     literal [^7]", "", "[^7]: Authority."],
+            ["Live[^7]", "", "> intro", "> # Examples", ">     literal [^7]", "", "[^7]: Authority."],
+            ["Live[^7]", "", "# Examples", "    literal [^7]", "", "[^7]: Authority."],
+            ["Live[^7]", "", "- item", "# Examples", "    literal [^7]", "", "[^7]: Authority."],
+        ):
+            out_h, map_h, err_h = lawnotes.renumber_footnotes_checked(sample)
+            self.assertEqual(map_h, {7: 1})
+            self.assertIsNone(err_h)
+            lit_idx = next(i for i, ln in enumerate(sample) if "literal" in ln)
+            self.assertEqual(out_h[lit_idx], sample[lit_idx])
+
+        # 5. Non-1 ordered list does not interrupt paragraph as indented code, while sibling/bq container does
+        for sample in (
+            ["Live[^7] text", "2.     sample [^7]", "", "[^7]: Authority."],
+            ["> Live[^7] text", "> 2.     sample [^7]", "", "[^7]: Authority."],
+        ):
+            out_p, map_p, err_p = lawnotes.renumber_footnotes_checked(sample)
+            self.assertEqual(map_p, {7: 1})
+            self.assertIsNone(err_p)
+            self.assertIn("sample [^1]", out_p[1])
+        for sample in (
+            ["1. first[^7]", "2.     sample [^7]", "", "[^7]: Authority."],
+            ["Live[^7] text", "> 2.     sample [^7]", "", "[^7]: Authority."],
+        ):
+            out_c, map_c, err_c = lawnotes.renumber_footnotes_checked(sample)
+            self.assertEqual(map_c, {7: 1})
+            self.assertIsNone(err_c)
+            self.assertEqual(out_c[1], sample[1])
+
+        # 6. 50 ms deadline bounds passes inside _consume_session_until_idle and _handle(("inbox", ...))
+        bud_notes = tempfile.mkdtemp(dir=TMP)
+        with mock.patch.object(lawnotes, "NOTES_DIR", bud_notes), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_b = self._make_app(bud_notes)
+            app_b._spool_backlog = {"x": (0, "x", "x")}
+            app_b._spool_sweeping = False
+            app_b._spool_overflow = False
+            app_b._pending_nav_cmds = []
+            app_b._running_cmd_depth = 0
+            app_b._ack_seq = 0
+            app_b._max_seen_fence_seq = 1
+            calls = []
+            ticks = [100.0]
+
+            def fake_mono():
+                ticks[0] += 0.015
+                return ticks[0]
+
+            def fake_consume(**_kw):
+                calls.append(1)
+                return True
+
+            with mock.patch.object(lawnotes.time, "monotonic", side_effect=fake_mono), \
+                 mock.patch.object(app_b, "_consume_session_file", side_effect=fake_consume):
+                app_b._consume_session_until_idle(deadline=100.065)
+            self.assertLessEqual(len(calls), 5)
+            self.assertTrue(app_b._inbox_signal)
+            self.assertEqual(app_b._ack_seq, 0)
+
+            calls.clear()
+            app_b._inbox_signal = False
+            ticks[0] = 200.0
+            with mock.patch.object(lawnotes.time, "monotonic", side_effect=fake_mono), \
+                 mock.patch.object(app_b, "normalise", return_value=("inbox", 1)), \
+                 mock.patch.object(app_b, "_consume_session_file", side_effect=fake_consume):
+                res = app_b._handle(("inbox", 1))
+            self.assertEqual(res, "inbox")
+            self.assertLessEqual(len(calls), 5)
+            self.assertTrue(app_b._inbox_signal)
+            self.assertEqual(app_b._ack_seq, 0)
 
 
 if __name__ == "__main__":

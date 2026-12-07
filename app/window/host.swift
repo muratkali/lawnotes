@@ -102,7 +102,7 @@ final class EditorHost {
             let candidates = [!isTutorial ? store.savedTabEntries(space.name).active : nil, space.last]
             for candidate in candidates.compactMap({ $0 }) {
                 let path = space.folder + "/" + candidate
-                if FileManager.default.fileExists(atPath: path) {
+                if Self.isRegularNoteFile(path) {
                     note = [path]
                     break
                 }
@@ -617,7 +617,7 @@ final class EditorHost {
         for space in store.spaces where TabBook.key(space.folder) == TabBook.key(folder) {
             let before = tabs.lists[space.name]?.tabs.count
             tabs.prune(space: space.name) { path in
-                listed.contains(TabBook.key(path)) || FileManager.default.fileExists(atPath: path)
+                listed.contains(TabBook.key(path)) || Self.isRegularNoteFile(path)
             }
             if tabs.lists[space.name]?.tabs.count != before { changed = true }
         }

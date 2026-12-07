@@ -1593,13 +1593,24 @@ class TabsHostTests(SpacesCase):
         self.assertEqual([t["title"] for t in info_dir["tabs"]], ["Contract"], r_dir.stderr.decode())
 
     def test_duplicate_dormant_tab_opens_two_live_tabs(self):
-        # Populate dormant [Tort/Duty.md] with Tort/Other.md active on relaunch
-        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\n")
-        # Duplicate dormant Tort/Duty.md: opens it and duplicates it into two live tabs
+        # Populate dormant [Tort/Duty.md (pinned)] with Tort/Other.md active on relaunch
+        self.run_host("wait 1500\npintab Tort/Duty.md\nwait 800\nopen Tort/Other.md\nwait 1500\n")
+        # Duplicate pinned dormant Tort/Duty.md: opens pinned original and unpinned duplicate
         _screen, info, r = self.run_host("wait 1500\nduplicatetab Tort/Duty.md\nwait 1500\n")
         self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
-        self.assertEqual(len([t for t in info["tabs"] if t["path"].endswith("/Tort/Duty.md")]), 2, info["tabs"])
+        duty_tabs = [t for t in info["tabs"] if t["path"].endswith("/Tort/Duty.md")]
+        self.assertEqual(len(duty_tabs), 2, info["tabs"])
+        self.assertEqual([bool(t["pinned"]) for t in duty_tabs], [True, False], info["tabs"])
         self.assertEqual(len(info["tabs"]), 3, info["tabs"])
+
+    def test_startup_skips_saved_active_note_replaced_by_directory(self):
+        self.run_host("wait 1500\nopen Contract.md\nwait 1500\n")
+        space_name = self.listing()[0]["name"]
+        self.assertEqual(self.spaces("last", space_name, "Tort/Duty.md")[0], 0)
+        os.remove(os.path.join(self.a, "Contract.md"))
+        os.mkdir(os.path.join(self.a, "Contract.md"))
+        _screen, info, r = self.run_host("wait 1500\n")
+        self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):
