@@ -4,6 +4,10 @@
 
 - The Terminal product is now called Law Notes CLI, so it can sit beside the new Mac app, Law Notes. Its app in Applications is `Law Notes CLI.app` (same bundle ID); updating removes the old `Law Notes.app` only if it is this app, and never touches the Mac app. The `lawnotes` command, folders and settings are unchanged.
 - If the open editor is the Mac app's, `lawnotes` brings the Mac app forward instead of opening Terminal.
+- Command Palette added for both the Mac app and Law Notes CLI.
+- Hybrid workspace tabs with OSC 7770 synchronisation and instant tab switching, plus launch-safety fixes, TitleStrip cleanup, and native Mac menus.
+- Interactive UK law tutorial sandbox with live step tracking.
+- Smart footnote guard, Authority Hub, IRAC checker, and Attack-Sheet export.
 
 ## 1.7.0
 
