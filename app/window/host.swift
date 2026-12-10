@@ -376,7 +376,7 @@ final class EditorHost {
                 pendingReorder = nil
             } else if pending.spaceKey != tabs.current || Set(pending.expectedLiveIDs) != Set(reportIDs)
                 || Date().timeIntervalSince(pending.createdAt) > 2.0
-                || (report.wasRejected("reorder_tab") && ackReady(pending.commandSeq, in: report)) {
+                || (report.wasRejected("reorder_tab", commandSeq: pending.commandSeq) && ackReady(pending.commandSeq, in: report)) {
                 pendingReorder = nil
             }
         }
@@ -385,7 +385,7 @@ final class EditorHost {
             if pending.spaceKey != tabs.current || Date().timeIntervalSince(pending.createdAt) > 10.0 {
                 pendingCloseOthers = nil
             } else if ackReady(pending.commandSeq, in: report) {
-                if !report.wasRejected("close_others") {
+                if !report.wasRejected("close_others", commandSeq: pending.commandSeq) {
                     let ids = Set(report.tabs.map(\.id))
                     let keys = Set(report.tabs.map { TabBook.key($0.path) })
                     let keptPresent = pending.keepID.map { ids.contains($0) } ?? keys.contains(pending.keepKey)

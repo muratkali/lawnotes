@@ -1046,8 +1046,8 @@ def _fn_def_opens_fence(line):
     return opened
 
 
-def _code_and_break_masks(lines):
-    """Return (code_mask, fn_fence_mask, fence_only_mask, block_break_mask) with unified container-aware scoping."""
+def _code_and_structure_masks(lines):
+    """Return (code_mask, fn_fence_mask, fence_only_mask, block_break_mask, container_start_mask)."""
 
     def _match_containers(expanded_line, containers):
         cur = expanded_line
@@ -1074,6 +1074,7 @@ def _code_and_break_masks(lines):
     fn_fence_mask = [False] * n
     fence_only_mask = [False] * n
     block_break_mask = [False] * n
+    container_start_mask = [False] * n
     fence = None  # (char, length, inside_fn_cont, containers)
     in_fn_def = False
     containers = []  # inside active scope (after outer 4-space fn indent when in_fn_def is True)
@@ -1231,6 +1232,7 @@ def _code_and_break_masks(lines):
             prev_blank = False
             continue
         if added:
+            container_start_mask[i] = True
             containers.extend(added)
             if not tail.strip():
                 prev_blank = True
@@ -1255,12 +1257,17 @@ def _code_and_break_masks(lines):
         else:
             prev_blank = False
 
-    return mask, fn_fence_mask, fence_only_mask, block_break_mask
+    return mask, fn_fence_mask, fence_only_mask, block_break_mask, container_start_mask
+
+
+def _code_and_break_masks(lines):
+    """Return (code_mask, fn_fence_mask, fence_only_mask, block_break_mask) with unified container-aware scoping."""
+    return _code_and_structure_masks(lines)[:4]
 
 
 def _code_masks(lines):
     """Return (code_mask, fn_fence_mask, fence_only_mask) with unified container-aware fence/list scoping."""
-    return _code_and_break_masks(lines)[:3]
+    return _code_and_structure_masks(lines)[:3]
 
 
 def _code_and_fn_fence_masks(lines):
@@ -1306,12 +1313,17 @@ def _mask_footnote_text(line):
     return _mask_footnote_escapes_and_comments(_mask_code_and_comments(line))
 
 
-def _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=None):
+def _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=None, container_start_mask=None):
     """Mask multiline paragraph inline code spans and // comments per line, preserving offsets."""
+    if block_break_mask is None or container_start_mask is None:
+        _, _, _, calc_break, calc_container = _code_and_structure_masks(lines)
+        if block_break_mask is None:
+            block_break_mask = calc_break
+        if container_start_mask is None:
+            container_start_mask = calc_container
     n = len(lines)
     out = [""] * n
     fn_start_re = re.compile(r"^[ \t]{0,3}\[\^\d+\]:")
-    list_start_re = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+")
 
     def _flush(run):
         if not run:
@@ -1398,11 +1410,7 @@ def _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=None):
             run = []
             run_depth = depth
             _flush([i])
-        elif (depth == 0 and fn_start_re.match(line)) or list_start_re.match(rest):
-            _flush(run)
-            run = [i]
-            run_depth = depth
-        elif depth > run_depth:
+        elif (depth == 0 and fn_start_re.match(line)) or container_start_mask[i] or depth > run_depth:
             _flush(run)
             run = [i]
             run_depth = depth
@@ -1413,11 +1421,14 @@ def _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=None):
     return out
 
 
-def _mask_footnote_lines(lines, code_mask, block_break_mask=None):
+def _mask_footnote_lines(lines, code_mask, block_break_mask=None, container_start_mask=None):
     """Mask multiline paragraph inline code spans, // comments, and escaped brackets/parens per line."""
-    if block_break_mask is None:
-        block_break_mask = _code_and_break_masks(lines)[3]
-    masked = _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=block_break_mask)
+    masked = _mask_multiline_code_and_comments(
+        lines,
+        code_mask,
+        block_break_mask=block_break_mask,
+        container_start_mask=container_start_mask,
+    )
     return [
         " " * len(lines[i]) if code_mask[i] else _mask_footnote_escapes_and_comments(masked[i])
         for i in range(len(lines))
@@ -2940,8 +2951,10 @@ def authority_hub_entries(notes):
     cases = {}
     statutes = {}
     for path, rel, lines in notes:
-        code_mask, _, _, block_break_mask = _code_and_break_masks(lines)
-        masked_lines = _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=block_break_mask)
+        code_mask, _, _, block_break_mask, container_start_mask = _code_and_structure_masks(lines)
+        masked_lines = _mask_multiline_code_and_comments(
+            lines, code_mask, block_break_mask=block_break_mask, container_start_mask=container_start_mask
+        )
         for i, line in enumerate(lines):
             if code_mask[i]:
                 continue
@@ -2997,8 +3010,10 @@ def irac_issues(lines):
     stage_re = re.compile(r"^(?:#{1,6}\s+|[-*]\s+\*\*|\*\*)(Issue|Rule|Application|Conclusion)\b", re.I)
     heading_stage_re = re.compile(r"^#{1,6}\s+(?:Issue|Rule|Application|Conclusion)\b", re.I)
     prob_re = re.compile(r"^#{1,2}\s+(?:Problem|Question|Q\d+)\b", re.I)
-    code_mask, _, _, block_break_mask = _code_and_break_masks(lines)
-    masked_lines = _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=block_break_mask)
+    code_mask, _, _, block_break_mask, container_start_mask = _code_and_structure_masks(lines)
+    masked_lines = _mask_multiline_code_and_comments(
+        lines, code_mask, block_break_mask=block_break_mask, container_start_mask=container_start_mask
+    )
     prob_starts = []
     heading_stage = False
     distinct_stages = set()
@@ -4447,6 +4462,7 @@ class App:
         self._spool_backlog = {}
         self._spool_sweeping = False
         self._spool_overflow = False
+        self._spool_scan_error = False
         self._spool_sweep_cap = None
         self._max_seen_fence_seq = 0
         self._ack_seq = 0
@@ -5131,9 +5147,14 @@ class App:
                     return out
         return out
 
-    def _drain_session_commands(self, discard=False, max_seq=None, signal_more=True):
+    def _drain_session_commands(self, discard=False, max_seq=None, signal_more=True, return_seqs=False):
+        def _ret(had, items, seqs=None):
+            if return_seqs:
+                return had, items, ([0] * len(items) if seqs is None else seqs)
+            return had, items
+
         if not SESSION_FILE:
-            return False, []
+            return _ret(False, [])
         if max_seq is not None:
             self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
         fence_cap = getattr(self, "_max_seen_fence_seq", 0)
@@ -5143,6 +5164,7 @@ class App:
                 self._spool_backlog = {}
                 self._spool_sweeping = False
                 self._spool_overflow = False
+                self._spool_scan_error = False
                 self._spool_sweep_cap = None
                 self._scan_cursor = 0
             backlog = getattr(self, "_spool_backlog", None)
@@ -5206,10 +5228,12 @@ class App:
                     self._spool_overflow = False
                 found, reached_eof = _scan_spool(start_cursor)
                 if found is None:
+                    backlog.clear()
                     self._scan_cursor = 0
                     self._spool_sweeping = False
                     self._spool_overflow = False
-                    return False, []
+                    self._spool_scan_error = True
+                    return _ret(False, [])
                 _record_scanned(found)
                 if not reached_eof:
                     self._scan_cursor = start_cursor + self.SESSION_MAX_SCAN_ENTRIES
@@ -5217,14 +5241,15 @@ class App:
                     self._inbox_scan_progressed = True
                     if signal_more:
                         self._inbox_signal = True
-                    return False, []
+                    return _ret(False, [])
                 self._scan_cursor = 0
                 self._spool_sweeping = False
+                self._spool_scan_error = False
 
             if not backlog:
                 if getattr(self, "_spool_overflow", False):
                     self._spool_overflow = False
-                return False, []
+                return _ret(False, [])
 
             # Phase 2: drain globally sorted backlog cleanly within per-pass limits.
             batch = sorted(backlog.values(), key=lambda item: item[0])[:self.SESSION_MAX_FILES_PER_PASS]
@@ -5237,10 +5262,12 @@ class App:
                     backlog.pop(name, None)
                 if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                     self._inbox_signal = True
-                return True, []
+                return _ret(True, [])
             cmds = []
+            cmd_seqs = []
             had_any = False
-            for _, fpath, name in batch:
+            for sort_key, fpath, name in batch:
+                file_seq = sort_key[0] if sort_key[0] > 0 else 0
                 text = self._safe_read_spool(fpath, name)
                 if text is None:
                     had_any = True
@@ -5259,6 +5286,7 @@ class App:
                     tail = file_cmds[self.SESSION_MAX_CMDS_PER_PASS:]
                     log(f"session cmd pass deferred {len(tail)} of {len(file_cmds)} cmds in {name}")
                     cmds.extend(head)
+                    cmd_seqs.extend([file_seq] * len(head))
                     try:
                         rem_text = json.dumps({"cmds": tail}, ensure_ascii=False, separators=(",", ":")) + "\n"
                         try:
@@ -5280,6 +5308,7 @@ class App:
                         backlog.pop(name, None)
                     break
                 cmds.extend(file_cmds)
+                cmd_seqs.extend([file_seq] * len(file_cmds))
                 try:
                     os.remove(fpath)
                 except OSError:
@@ -5287,13 +5316,13 @@ class App:
                 backlog.pop(name, None)
             if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                 self._inbox_signal = True
-            return had_any, cmds
+            return _ret(had_any, cmds, cmd_seqs)
         chunks = self._read_session_chunks(max_seq=max_seq)
         if not chunks:
-            return False, []
+            return _ret(False, [])
         if discard:
-            return True, []
-        return True, self._parse_session_chunks(chunks)
+            return _ret(True, [])
+        return _ret(True, self._parse_session_chunks(chunks))
 
     def _drain_pending_cmds(self, extra=None, prepend=False):
         pending = getattr(self, "_pending_nav_cmds", None)
@@ -5322,7 +5351,8 @@ class App:
                 and not getattr(self, "_running_cmd_depth", 0)
                 and not getattr(self, "_spool_sweeping", False)
                 and not getattr(self, "_spool_backlog", None)
-                and not getattr(self, "_spool_overflow", False)):
+                and not getattr(self, "_spool_overflow", False)
+                and not getattr(self, "_spool_scan_error", False)):
             self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
 
     def _consume_session_file(self, discard=False, max_seq=None, signal_more=True):
@@ -5368,8 +5398,10 @@ class App:
             and getattr(self, "_pending_nav_cmds", None)
             and not getattr(self, "_running_cmd_depth", 0)
         ):
+            before_pending = len(self._pending_nav_cmds)
             self._drain_pending_cmds()
-            any_work = True
+            if len(self._pending_nav_cmds) < before_pending:
+                any_work = True
         self._inbox_last_worked = bool(any_work or getattr(self, "_inbox_scan_progressed", False))
         still_pending = (
             getattr(self, "_spool_sweeping", False)
@@ -5378,14 +5410,22 @@ class App:
         )
         if still_pending or (hit_deadline and any_work):
             self._inbox_signal = True
-        elif not hit_deadline and not getattr(self, "_pending_nav_cmds", None) and not getattr(self, "_running_cmd_depth", 0):
+        elif (not hit_deadline
+              and not getattr(self, "_spool_scan_error", False)
+              and not getattr(self, "_pending_nav_cmds", None)
+              and not getattr(self, "_running_cmd_depth", 0)):
             self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
         return any_work
 
     def _drain_modal_inbox(self, allow_nav=False, max_seq=None):
-        had_work, cmds = False, []
+        had_work, cmds, cmd_seqs = False, [], []
         for _ in range(64):
-            had_work, cmds = self._drain_session_commands(discard=False, max_seq=max_seq, signal_more=False)
+            res = self._drain_session_commands(discard=False, max_seq=max_seq, signal_more=False, return_seqs=True)
+            if len(res) == 3:
+                had_work, cmds, cmd_seqs = res
+            else:
+                had_work, cmds = res
+                cmd_seqs = [0] * len(cmds)
             if had_work or not (getattr(self, "_spool_sweeping", False) or getattr(self, "_spool_overflow", False)):
                 break
         still_pending = (
@@ -5400,64 +5440,76 @@ class App:
         if rej is None:
             rej = {}
             self._rejected_seqs = rej
-        can_ack = not still_pending and not getattr(self, "_pending_nav_cmds", None) and not getattr(self, "_running_cmd_depth", 0)
+        can_ack = (
+            not still_pending
+            and not getattr(self, "_spool_scan_error", False)
+            and not getattr(self, "_pending_nav_cmds", None)
+            and not getattr(self, "_running_cmd_depth", 0)
+        )
         if not had_work:
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
             return []
-        remaining = []
-        for c in cmds:
+        rem_pairs = []
+        for c, cseq in zip(cmds, cmd_seqs):
             if isinstance(c, dict) and c.get("cmd") == "tutorial_event":
                 ev = c.get("event")
                 if isinstance(ev, str) and self.tutorial:
                     self.tutorial.mark(ev)
             else:
-                remaining.append(c)
-        if not remaining:
+                rem_pairs.append((c, cseq if cseq > 0 else seen_seq))
+        if not rem_pairs:
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
             return []
         self._reported_tabs = None
         if not allow_nav:
             self._set_modal_msg("Close this dialog first", 3)
-            kinds = sorted({
-                (c.get("cmd") if isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") else "other")
-                for c in remaining
-            })
+            rej_seq_by_kind = {}
+            for c, cseq in rem_pairs:
+                key = c.get("cmd") if isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") else "other"
+                rej_seq_by_kind[key] = max(rej_seq_by_kind.get(key, 0), cseq)
+            log("session cmd rejected during modal: " + ",".join(sorted(rej_seq_by_kind)))
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
                 if REPORT_TABS:
-                    self.report_tabs(note=False, rejected=True, rejected_cmds=kinds)
+                    self.report_tabs(note=False, rejected=True, rejected_cmds=sorted(rej_seq_by_kind), rejected_seqs=rej_seq_by_kind)
             elif REPORT_TABS:
-                for key in kinds:
-                    rej[key] = max(rej.get(key, 0), seen_seq)
+                for key, cseq in rej_seq_by_kind.items():
+                    rej[key] = max(rej.get(key, 0), cseq)
             return []
-        first_nav = next((i for i, c in enumerate(remaining) if self._is_picker_nav_cmd(c)), None)
+        first_nav = next((i for i, (c, _) in enumerate(rem_pairs) if self._is_picker_nav_cmd(c)), None)
         if first_nav is None:
             self._set_modal_msg("Close this dialog first", 3)
-            kinds = sorted({
-                (c.get("cmd") if isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") else "other")
-                for c in remaining
-            })
+            rej_seq_by_kind = {}
+            for c, cseq in rem_pairs:
+                key = c.get("cmd") if isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") else "other"
+                rej_seq_by_kind[key] = max(rej_seq_by_kind.get(key, 0), cseq)
+            log("session cmd rejected during modal: " + ",".join(sorted(rej_seq_by_kind)))
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
                 if REPORT_TABS:
-                    self.report_tabs(note=False, rejected=True, rejected_cmds=kinds)
+                    self.report_tabs(note=False, rejected=True, rejected_cmds=sorted(rej_seq_by_kind), rejected_seqs=rej_seq_by_kind)
             elif REPORT_TABS:
-                for key in kinds:
-                    rej[key] = max(rej.get(key, 0), seen_seq)
+                for key, cseq in rej_seq_by_kind.items():
+                    rej[key] = max(rej.get(key, 0), cseq)
             return []
         if first_nav > 0:
             self._set_modal_msg("Close this dialog first", 3)
-            if REPORT_TABS:
-                dropped = remaining[:first_nav]
-                kept = remaining[first_nav:]
-                kept_kinds = {c.get("cmd") for c in kept if isinstance(c, dict)}
-                for c in dropped:
-                    cname = c.get("cmd") if isinstance(c, dict) else None
-                    if cname in ("close_others", "reorder_tab") and cname not in kept_kinds:
-                        rej[cname] = max(rej.get(cname, 0), seen_seq)
-        return remaining[first_nav:]
+            dropped_pairs = rem_pairs[:first_nav]
+            kept_pairs = rem_pairs[first_nav:]
+            kept_identities = {(c.get("cmd"), kseq) for c, kseq in kept_pairs if isinstance(c, dict)}
+            logged_rej = set()
+            for c, dseq in dropped_pairs:
+                cname = c.get("cmd") if isinstance(c, dict) else None
+                key = cname if cname in ("close_others", "reorder_tab") else "other"
+                if (cname, dseq) not in kept_identities:
+                    logged_rej.add(key)
+                    if REPORT_TABS and cname in ("close_others", "reorder_tab"):
+                        rej[cname] = max(rej.get(cname, 0), dseq)
+            if logged_rej:
+                log("session cmd rejected during modal: " + ",".join(sorted(logged_rej)))
+        return [c for c, _ in rem_pairs[first_nav:]]
 
     def check_inbox(self, deadline=None):
         """Requests from the launcher ("open this note") and host-window session commands."""
@@ -5679,19 +5731,22 @@ class App:
             return None, None, tab.last_note_path, leaves
         return None, None, None, leaves
 
-    def report_tabs(self, note=True, rejected=False, rejected_cmds=None):
+    def report_tabs(self, note=True, rejected=False, rejected_cmds=None, rejected_seqs=None):
         """Tell a host window (LAWNOTES_REPORT_TABS) the open workspace tabs as OSC 7770;<json>."""
         ack = int(getattr(self, "_ack_seq", 0))
         rej = getattr(self, "_rejected_seqs", None)
         rej_kinds = set(rejected_cmds or ())
+        rej_seq_map = {k: int(v) for k, v in (rejected_seqs or {}).items() if v is not None}
         if rej:
-            ready = [k for k, seq in rej.items() if seq <= ack]
+            ready = [(k, seq) for k, seq in rej.items() if seq <= ack]
             if ready:
                 rejected = True
-                rej_kinds.update(ready)
-                for k in ready:
+                for k, seq in ready:
+                    rej_kinds.add(k)
+                    rej_seq_map[k] = max(rej_seq_map.get(k, 0), seq)
                     rej.pop(k, None)
         rej_list = sorted(rej_kinds) if rejected and rej_kinds else []
+        rej_seq_out = {k: rej_seq_map[k] for k in sorted(rej_seq_map)} if rejected and rej_seq_map else {}
         items = []
         active_id = ""
         for idx, t in enumerate(self.tabs):
@@ -5733,6 +5788,8 @@ class App:
                 obj["rejected"] = True
                 if rej_list:
                     obj["rejected_cmds"] = rej_list
+                if rej_seq_out:
+                    obj["rejected_seqs"] = rej_seq_out
             return json.dumps(obj, separators=(",", ":"), sort_keys=True)
 
         max_bytes = 56 * 1024
@@ -5770,6 +5827,8 @@ class App:
                 obj["rejected"] = True
                 if rej_list:
                     obj["rejected_cmds"] = rej_list
+                if rej_seq_out:
+                    obj["rejected_seqs"] = rej_seq_out
             return json.dumps(obj, separators=(",", ":"), sort_keys=True)
 
         def _pack_chunks(tab_items):

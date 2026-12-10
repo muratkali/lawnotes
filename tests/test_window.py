@@ -1233,18 +1233,27 @@ class TabModelTests(unittest.TestCase):
         s_ord = self.ask(f"report {rep_base}", f"report {rep_reordered}")
         self.assertEqual([t["path"] for t in s_ord["tabs"]], ["/n/B.md", "/n/A.md"])
 
-        # Multi-part TabsReport chunk reassembly (`gen`, `part`, `total`) preserves rejected_cmds
-        chunk0 = json.dumps({"gen": 9, "part": 0, "total": 2, "active": "t2", "ack": 4, "rejected": True, "rejected_cmds": ["reorder_tab"], "tabs": [
-            {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "a"},
-        ]})
-        chunk1 = json.dumps({"gen": 9, "part": 1, "total": 2, "active": "t2", "ack": 4, "tabs": [
-            {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
-        ]})
+        # Multi-part TabsReport chunk reassembly (`gen`, `part`, `total`) preserves rejected_cmds and max rejected_seqs
+        chunk0 = json.dumps({
+            "gen": 9, "part": 0, "total": 2, "active": "t2", "ack": 4,
+            "rejected": True, "rejected_cmds": ["reorder_tab"], "rejected_seqs": {"reorder_tab": 4},
+            "tabs": [
+                {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "a"},
+            ],
+        })
+        chunk1 = json.dumps({
+            "gen": 9, "part": 1, "total": 2, "active": "t2", "ack": 4,
+            "rejected_cmds": ["close_others"], "rejected_seqs": {"close_others": 3, "reorder_tab": 2},
+            "tabs": [
+                {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
+            ],
+        })
         s_chunked = self.ask(f"report {chunk0}", f"report {chunk1}")
         self.assertEqual([t["path"] for t in s_chunked["tabs"]], ["/n/A.md", "/n/B.md"])
         self.assertEqual(self.active(s_chunked), ["/n/B.md"])
         self.assertTrue(s_chunked["rejected"])
-        self.assertEqual(s_chunked["rejected_cmds"], ["reorder_tab"])
+        self.assertEqual(s_chunked["rejected_cmds"], ["close_others", "reorder_tab"])
+        self.assertEqual(s_chunked["rejected_seqs"], {"reorder_tab": 4, "close_others": 3})
 
     def test_load_preserves_pinned_and_active_tabs_over_cap(self):
         entries = [{"path": f"/n/N{i:02d}.md", "pinned": (i < 2)} for i in range(14)]
@@ -1557,7 +1566,7 @@ class TabsHostTests(SpacesCase):
         self.run_host("wait 1500\nopen Tort/Other.md\nwait 1500\n")
         # Open full-screen note picker (^O) while only Tort/Other.md is live and Tort/Duty.md is dormant, then close Tort/Other.md
         _screen, info, r = self.run_host(
-            "wait 1500\nsend \\x0f\nwait 800\nclosetab Tort/Other.md\nwait 1500\n"
+            "wait 1500\nkey ctrl+o\nwait 800\nclosetab Tort/Other.md\nwait 1500\n"
         )
         self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
         self.assertEqual([t["title"] for t in info["tabs"]], ["Duty"], info["tabs"])
@@ -1634,14 +1643,17 @@ class TabsHostTests(SpacesCase):
                 pin.write(script.encode())
             deadline = time.monotonic() + 10.0
             seen_initial = False
+            disappeared = False
             while time.monotonic() < deadline:
                 exists = os.path.exists(running_path)
                 if exists:
                     seen_initial = True
                 elif seen_initial:
+                    disappeared = True
                     break
                 time.sleep(0.05)
             self.assertTrue(seen_initial, "SpaceA never wrote running.json before tutorial switch")
+            self.assertTrue(disappeared, "SpaceA did not remove running.json after tutorial switch")
             payload["started"] = time.time()
             with open(running_path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh)
@@ -1695,10 +1707,13 @@ class TabsHostTests(SpacesCase):
 
     def test_modal_rejected_reorder_does_not_block_close_others_dormant_cleanup(self):
         # Populate dormant Tort/Duty.md alongside Tort/Other.md and Contract.md
-        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1200\nopen Contract.md\nwait 1500\n")
+        self.run_host("wait 1500\ntab Tort/Other.md\nwait 1200\ntab Contract.md\nwait 1500\n")
         _screen, info, r = self.run_host(
-            "wait 1500\nopen Tort/Other.md\nwait 1200\nsend \\x0f\nwait 800\nreordertab Contract.md 0\ntab Contract.md\ncloseothers Contract.md\nwait 2000\n"
+            "wait 1500\ntab Tort/Other.md\nwait 1200\nkey ctrl+o\nwait 800\nreordertab Contract.md 0\nwait 500\ntab Contract.md\ncloseothers Contract.md\nwait 2000\n"
         )
+        log_path = os.path.join(self.home, ".cache", "lawnotes", "lawnotes.log")
+        with open(log_path, encoding="utf-8") as fh:
+            self.assertIn("session cmd rejected during modal: reorder_tab", fh.read())
         self.assertEqual(info["note"], "Contract.md", r.stderr.decode())
         self.assertEqual([t["title"] for t in info["tabs"]], ["Contract"], info["tabs"])
 

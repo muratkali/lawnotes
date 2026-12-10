@@ -7662,6 +7662,9 @@ class ReviewRegressionTests(unittest.TestCase):
 
             self.assertEqual(app_lk.exit_reason, "quit with ^Q")
             self.assertFalse(app_lk._spool_sweeping)
+            self.assertEqual(app_lk._spool_backlog, {})
+            self.assertFalse(app_lk._inbox_signal)
+            self.assertEqual(app_lk._ack_seq, 0)
 
         # 3. Reverse cross-kind modal batch [reorder_tab, switch_tab, close_others] emits rejected_cmds=["reorder_tab"]
         rev_notes = tempfile.mkdtemp(dir=TMP)
@@ -7732,6 +7735,172 @@ class ReviewRegressionTests(unittest.TestCase):
         hub_nb = lawnotes.authority_hub_entries([("NB.md", "NB.md", nested_bullet)])
         self.assertEqual([c["name"] for c in hub_nb["cases"]], ["Caparo Industries v Dickman"])
         self.assertEqual(lawnotes.irac_issues(nested_bullet), [])
+
+    def test_round12_spool_error_ordering_exact_rejected_seqs_and_code_comment_masking(self):
+        # 1a. Mid-sweep OSError discards partial backlog and prevents out-of-order drain; recovery runs FIFO
+        rec_notes = tempfile.mkdtemp(dir=TMP)
+        rec_spool = tempfile.mkdtemp(dir=TMP)
+        note_a = os.path.join(rec_notes, "A.md")
+        note_b = os.path.join(rec_notes, "B.md")
+        note_c = os.path.join(rec_notes, "C.md")
+        for p, title in ((note_a, "# A\n"), (note_b, "# B\n"), (note_c, "# C\n")):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(title)
+        with open(os.path.join(rec_spool, "fenced-000000000002-b.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "open", "path": note_b}) + "\n")
+        with open(os.path.join(rec_spool, "fenced-000000000001-c.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "open", "path": note_c}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", rec_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", rec_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_err = self._make_app(rec_notes)
+            app_err.open(note_a)
+            opened = []
+            app_err.goto = lambda path, *a, **kw: opened.append(os.path.basename(path))
+            e2 = mock.MagicMock()
+            e2.name = "fenced-000000000002-b.json"
+            e2.path = os.path.join(rec_spool, e2.name)
+            e1 = mock.MagicMock()
+            e1.name = "fenced-000000000001-c.json"
+            e1.path = os.path.join(rec_spool, e1.name)
+            real_os_remove = os.remove
+            scan_state = {"n": 0}
+
+            def flaky_scandir(_path):
+                scan_state["n"] += 1
+                if scan_state["n"] == 2:
+                    raise OSError("transient scandir failure")
+                return contextlib.nullcontext(iter([e2, e1]))
+
+            def fake_read(fpath, _name):
+                with open(fpath, encoding="utf-8") as fh:
+                    return fh.read()
+
+            app_err.SESSION_MAX_SCAN_ENTRIES = 1
+            with mock.patch.object(lawnotes.os, "scandir", side_effect=flaky_scandir), \
+                 mock.patch.object(lawnotes.os, "remove", side_effect=real_os_remove), \
+                 mock.patch.object(app_err, "_safe_read_spool", side_effect=fake_read):
+                # Pass 1 hits EOF=False after seq 2; pass 2 fails scandir -> clears partial backlog, ack stays 0
+                app_err._drain_session_commands(max_seq=2, signal_more=False)
+                app_err._consume_session_until_idle(max_seq=2)
+                self.assertEqual(app_err._spool_backlog, {})
+                self.assertFalse(app_err._spool_sweeping)
+                self.assertTrue(app_err._spool_scan_error)
+                self.assertFalse(app_err._inbox_signal)
+                self.assertEqual(app_err._ack_seq, 0)
+                self.assertEqual(opened, [])
+
+                # Once scandir recovers, full sweep runs seq 1 before seq 2 cleanly
+                app_err.SESSION_MAX_SCAN_ENTRIES = 10
+                app_err._consume_session_until_idle(max_seq=2)
+                self.assertFalse(app_err._spool_scan_error)
+                self.assertEqual(opened, ["C.md", "B.md"])
+                self.assertEqual(app_err._ack_seq, 2)
+
+            # 1b. Empty backlog + OSError does NOT advance ack_seq over unread fenced command
+            with open(os.path.join(rec_spool, "fenced-000000000003-c.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "open", "path": note_a}) + "\n")
+            app_err._max_seen_fence_seq = 2
+            app_err._ack_seq = 2
+            with mock.patch.object(lawnotes.os, "scandir", side_effect=OSError("down")):
+                app_err._consume_session_until_idle(max_seq=3)
+                self.assertEqual(app_err._ack_seq, 2)
+                self.assertTrue(app_err._spool_scan_error)
+
+        # 2. Same-kind rejected_seqs carries rejected seq 4 without tagging newer accepted seq 6 close_others
+        rej_notes = tempfile.mkdtemp(dir=TMP)
+        rej_spool = tempfile.mkdtemp(dir=TMP)
+        note_old = os.path.join(rej_notes, "Old.md")
+        note_new = os.path.join(rej_notes, "New.md")
+        for p, title in ((note_old, "# Old\n"), (note_new, "# New\n")):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(title)
+        with mock.patch.object(lawnotes, "NOTES_DIR", rej_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", rej_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_sk = self._make_app(rej_notes)
+            app_sk.open(note_old)
+            app_sk.new_tab(note_new)
+            with open(os.path.join(rej_spool, "fenced-000000000004-rej.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "close_others", "id": app_sk.tabs[0].id}) + "\n")
+            with open(os.path.join(rej_spool, "fenced-000000000005-pin.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "pin_tab", "id": app_sk.tabs[1].id, "pinned": True}) + "\n")
+            with open(os.path.join(rej_spool, "fenced-000000000006-ok.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "close_others", "id": app_sk.tabs[1].id}) + "\n")
+            app_sk.SESSION_MAX_FILES_PER_PASS = 1
+            app_sk._drain_modal_inbox(allow_nav=False, max_seq=5)
+            self.assertEqual(app_sk._rejected_seqs, {"close_others": 4})
+            self.assertEqual(app_sk._ack_seq, 0)
+            app_sk._consume_session_until_idle(max_seq=6)
+            out_sk = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_sk):
+                app_sk.report_tabs(note=False)
+            rep_sk = json.loads(out_sk.getvalue().split("\x1b]7770;", 1)[1].split("\x07", 1)[0])
+            self.assertEqual(rep_sk["ack"], 6)
+            self.assertTrue(rep_sk["rejected"])
+            self.assertEqual(rep_sk["rejected_cmds"], ["close_others"])
+            self.assertEqual(rep_sk["rejected_seqs"], {"close_others": 4})
+
+        # 3. Non-1 ordered continuation line does not split multiline inline code span; real sibling ol item does
+        non1_lines = [
+            "Live[^7] and `code",
+            "2. Donoghue v Stevenson [1932] AC 562 [^7]` end.",
+            "",
+            "[^7]: Authority.",
+        ]
+        out_n1, map_n1, err_n1 = lawnotes.renumber_footnotes_checked(non1_lines)
+        self.assertIsNone(err_n1, err_n1)
+        self.assertEqual(map_n1, {7: 1})
+        self.assertEqual(out_n1[0], "Live[^1] and `code")
+        self.assertEqual(out_n1[1], non1_lines[1])
+
+        irac_non1 = [
+            "## Problem: Negligence",
+            "### Issue",
+            "Duty?",
+            "### Rule",
+            "See `code",
+            "2. Donoghue v Stevenson [1932] AC 562`.",
+            "### Application",
+            "Applied cleanly here to the defendant.",
+            "### Conclusion",
+            "Not liable.",
+        ]
+        self.assertEqual(lawnotes.authority_hub_entries([("N1.md", "N1.md", irac_non1)])["cases"], [])
+        self.assertIn("Rule section cites no case or statute", [m[3] for m in lawnotes.irac_issues(irac_non1)])
+
+        sib_ol = [
+            "1. `code",
+            "2. end` [^7]",
+            "",
+            "[^7]: Authority.",
+        ]
+        out_ol, map_ol, err_ol = lawnotes.renumber_footnotes_checked(sib_ol)
+        self.assertIsNone(err_ol, err_ol)
+        self.assertEqual(map_ol, {7: 1})
+        self.assertEqual(out_ol[1], "2. end` [^1]")
+
+        # 4. Comment stripping across all COMMENT_RE forms in Authority Hub and IRAC Rule check
+        comment_note = [
+            "## Problem: Negligence",
+            "### Issue",
+            "Duty?",
+            "### Rule",
+            "// Donoghue v Stevenson [1932] AC 562",
+            "Duty applies in principle // Donoghue v Stevenson [1932] AC 562",
+            "General test only\t// Donoghue v Stevenson [1932] AC 562",
+            "### Application",
+            "Defendant owed no established duty on these facts.",
+            "### Conclusion",
+            "Not liable.",
+        ]
+        hub_cm = lawnotes.authority_hub_entries([("C.md", "C.md", comment_note)])
+        self.assertEqual(hub_cm["cases"], [])
+        self.assertEqual(hub_cm["statutes"], [])
+        self.assertIn("Rule section cites no case or statute", [m[3] for m in lawnotes.irac_issues(comment_note)])
 
 
 if __name__ == "__main__":

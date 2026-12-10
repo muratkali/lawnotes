@@ -32,15 +32,21 @@ struct TabsReport: Codable, Equatable, Sendable {
     var total: Int? = nil
     var rejected: Bool? = nil
     var rejectedCmds: [String]? = nil
+    var rejectedSeqs: [String: UInt64]? = nil
     var ack: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
         case active, tabs, gen, part, total, rejected, ack
         case rejectedCmds = "rejected_cmds"
+        case rejectedSeqs = "rejected_seqs"
     }
 
-    func wasRejected(_ cmd: String) -> Bool {
+    func wasRejected(_ cmd: String, commandSeq: UInt64? = nil) -> Bool {
         guard rejected == true else { return false }
+        if let seqs = rejectedSeqs, !seqs.isEmpty {
+            guard let maxRej = seqs[cmd] else { return false }
+            return commandSeq.map { $0 <= maxRej } ?? true
+        }
         guard let cmds = rejectedCmds, !cmds.isEmpty else { return true }
         return cmds.contains(cmd)
     }
@@ -52,6 +58,7 @@ struct TabsReportAssembler: Sendable {
     private var activeID = ""
     private var isRejected = false
     private var rejectedCmdSet = Set<String>()
+    private var rejectedSeqMap: [String: UInt64] = [:]
     private var pendingAck: UInt64? = nil
     private var chunks: [Int: [ReportedTab]] = [:]
 
@@ -61,6 +68,7 @@ struct TabsReportAssembler: Sendable {
         activeID = ""
         isRejected = false
         rejectedCmdSet.removeAll()
+        rejectedSeqMap.removeAll()
         pendingAck = nil
         chunks.removeAll()
     }
@@ -80,6 +88,7 @@ struct TabsReportAssembler: Sendable {
             activeID = report.active
             isRejected = false
             rejectedCmdSet.removeAll()
+            rejectedSeqMap.removeAll()
             pendingAck = nil
             chunks.removeAll()
         }
@@ -90,6 +99,11 @@ struct TabsReportAssembler: Sendable {
         isRejected = isRejected || (report.rejected == true)
         if let cmds = report.rejectedCmds {
             rejectedCmdSet.formUnion(cmds)
+        }
+        if let seqs = report.rejectedSeqs {
+            for (cmd, seq) in seqs {
+                rejectedSeqMap[cmd] = max(rejectedSeqMap[cmd] ?? 0, seq)
+            }
         }
         if let ack = report.ack {
             pendingAck = max(pendingAck ?? 0, ack)
@@ -102,7 +116,8 @@ struct TabsReportAssembler: Sendable {
             merged.append(contentsOf: partTabs)
         }
         let cmds = rejectedCmdSet.isEmpty ? nil : Array(rejectedCmdSet).sorted()
-        let out = TabsReport(active: activeID, tabs: merged, rejected: isRejected ? true : nil, rejectedCmds: cmds, ack: pendingAck)
+        let seqs = rejectedSeqMap.isEmpty ? nil : rejectedSeqMap
+        let out = TabsReport(active: activeID, tabs: merged, rejected: isRejected ? true : nil, rejectedCmds: cmds, rejectedSeqs: seqs, ack: pendingAck)
         reset()
         return out
     }
@@ -547,6 +562,7 @@ func tabsCommand() {
     var lastAck: UInt64? = nil
     var lastRejected = false
     var lastRejectedCmds: [String] = []
+    var lastRejectedSeqs: [String: UInt64] = [:]
     var gone = Set<String>()
     var requests: [String] = []
     func show() {
@@ -556,7 +572,7 @@ func tabsCommand() {
              "examLeft": $0.examLeft, "oscolaCount": $0.oscolaCount] as [String: Any]
         }
         let all = book.lists.mapValues { $0.tabs.map(\.path) }
-        var out: [String: Any] = ["space": book.current, "tabs": tabs, "requests": requests, "lists": all, "rejected": lastRejected, "rejected_cmds": lastRejectedCmds]
+        var out: [String: Any] = ["space": book.current, "tabs": tabs, "requests": requests, "lists": all, "rejected": lastRejected, "rejected_cmds": lastRejectedCmds, "rejected_seqs": lastRejectedSeqs]
         if let lastAck { out["ack"] = lastAck }
         print(jsonLine(out))
     }
@@ -574,6 +590,7 @@ func tabsCommand() {
                 lastAck = full.ack ?? lastAck
                 lastRejected = (full.rejected == true)
                 lastRejectedCmds = full.rejectedCmds ?? []
+                lastRejectedSeqs = full.rejectedSeqs ?? [:]
                 book.applyReport(full)
             }
         case "active": book.activate(rest)
