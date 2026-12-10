@@ -67,7 +67,7 @@ final class TabPill: NSView {
     private let examBadge = NSTextField(labelWithString: "")
     private let oscolaDot = NSView()
     private let close = StripButton(symbols: ["xmark"], fallback: "×", tip: "Close Tab")
-    private var hovering = false { didSet { restyle(); scheduleHoverPreview() } }
+    private var hovering = false { didSet { if oldValue != hovering { restyle(); needsLayout = true; scheduleHoverPreview() } } }
     private var dark = true
     private var hoverTask: Task<Void, Never>?
     private var popover: NSPopover?
@@ -156,8 +156,8 @@ final class TabPill: NSView {
         }
 
         var rx = bounds.width - 8
+        close.frame = NSRect(x: bounds.width - 23, y: (h - 18) / 2, width: 18, height: 18)
         if !close.isHidden {
-            close.frame = NSRect(x: bounds.width - 23, y: (h - 18) / 2, width: 18, height: 18)
             rx = bounds.width - 24
         }
         if !oscolaDot.isHidden {

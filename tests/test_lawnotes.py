@@ -8133,7 +8133,7 @@ class ReviewRegressionTests(unittest.TestCase):
             e_mid.name = "mid.tmp"
             e_two = mock.MagicMock(name="fenced-000000000002-two.json", path=f_two)
             e_two.name = "fenced-000000000002-two.json"
-            disk = [e_done, e_mid, e_two]
+            disk = [e_done, e_two, e_mid]  # eager mid-scan unlink would shift e_two out of page 2
             real_rm = os.remove
 
             def list_scandir(_p):
@@ -8156,10 +8156,21 @@ class ReviewRegressionTests(unittest.TestCase):
             f_extra = os.path.join(ef_spool, "fenced-000000000003-keep.json")
             with open(f_extra, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps({"cmd": "duplicate_tab", "id": app_ef.tabs[0].id}) + "\n")
-            app_ef._done_spool_names = {f"fenced-{i:012d}-x.json" for i in range(4096)}
+            markers = [f"fenced-{i:012d}-x.json" for i in range(4096)]
+            app_ef._done_spool_names = set(markers)
             app_ef._remove_defer_logged = set()
             app_ef.SESSION_MAX_SCAN_ENTRIES = 100
-            with mock.patch.object(lawnotes.os, "remove", side_effect=OSError(errno.EIO, "sticky")):
+            cap_disk = []
+            for nm in markers:
+                ent = mock.MagicMock(path=os.path.join(ef_spool, nm))
+                ent.name = nm
+                cap_disk.append(ent)
+            e_extra = mock.MagicMock(path=f_extra)
+            e_extra.name = os.path.basename(f_extra)
+            cap_disk.append(e_extra)
+            cap_scandir = lambda _p: contextlib.nullcontext(iter(list(cap_disk)))  # noqa: E731
+            with mock.patch.object(lawnotes.os, "scandir", side_effect=cap_scandir), \
+                 mock.patch.object(lawnotes.os, "remove", side_effect=OSError(errno.EIO, "sticky")):
                 app_ef._consume_session_until_idle(max_seq=3)
             self.assertEqual(len(app_ef._done_spool_names), 4096)
             self.assertTrue(app_ef._spool_scan_error)
@@ -8230,6 +8241,174 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(len(ran), 65)
             self.assertFalse(os.path.exists(f_bw))
 
+
+    def test_round16_codex_r7_spool_cap_taking_backtick_ctrl_o_and_irac(self):
+        # 1. 4,095 deferred markers + 2 queued files whose unlinks fail: only the first runs and the
+        #    done set stops at 4,096; once the markers vanish, the EOF sweep prunes them and resumes.
+        cp_notes = tempfile.mkdtemp(dir=TMP)
+        cp_spool = tempfile.mkdtemp(dir=TMP)
+        cp_a = os.path.join(cp_notes, "A.md")
+        with open(cp_a, "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        markers = [f"zz-marker-{i:05d}.json" for i in range(4095)]
+        for nm in markers:
+            open(os.path.join(cp_spool, nm), "w").close()
+        f_first = os.path.join(cp_spool, "fenced-000000000001-first.json")
+        f_second = os.path.join(cp_spool, "fenced-000000000002-second.json")
+        with open(f_first, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "pin_tab", "pinned": True, "tag": "first"}) + "\n")
+        with open(f_second, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "pin_tab", "pinned": False, "tag": "second"}) + "\n")
+        real_rm = os.remove
+
+        def spool_rm_fails(path):
+            if os.path.dirname(path) == cp_spool:
+                raise OSError(errno.EIO, "sticky unlink")
+            real_rm(path)
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", cp_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", cp_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_cp = self._make_app(cp_notes)
+            app_cp.open(cp_a)
+            ran = []
+            app_cp._run_session_cmd = lambda c: ran.append(c.get("tag"))
+            app_cp._spool_dir = cp_spool
+            app_cp._done_spool_names = set(markers)
+            app_cp._remove_defer_logged = set(markers)
+            with mock.patch.object(lawnotes.os, "remove", side_effect=spool_rm_fails):
+                app_cp._consume_session_until_idle(max_seq=2)
+                self.assertEqual(ran, ["first"])
+                self.assertEqual(len(app_cp._done_spool_names), 4096)
+                self.assertTrue(app_cp._spool_scan_error)
+                self.assertEqual(getattr(app_cp, "_ack_seq", 0), 0)
+                app_cp._consume_session_until_idle(max_seq=2)  # still wedged: no replay, no growth
+                self.assertEqual(ran, ["first"])
+                self.assertEqual(len(app_cp._done_spool_names), 4096)
+                self.assertEqual(getattr(app_cp, "_ack_seq", 0), 0)
+            for nm in markers + [os.path.basename(f_first)]:
+                real_rm(os.path.join(cp_spool, nm))
+            app_cp._consume_session_until_idle(max_seq=2)
+            self.assertEqual(ran, ["first", "second"])
+            self.assertEqual(app_cp._done_spool_names, set())
+            self.assertEqual(app_cp._remove_defer_logged, set())
+            self.assertFalse(app_cp._spool_scan_error)
+            self.assertEqual(app_cp._ack_seq, 2)
+            self.assertFalse(os.path.exists(f_second))
+
+        # 2. Legacy single-file .taking.<pid>: a failed unlink never replays and holds the ack;
+        #    a recovered .taking with a newer SESSION_FILE holds the ack until both are drained.
+        sf_notes = tempfile.mkdtemp(dir=TMP)
+        sf_a = os.path.join(sf_notes, "A.md")
+        with open(sf_a, "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        sf_file = os.path.join(tempfile.mkdtemp(dir=TMP), "session.json")
+        taking_path = f"{sf_file}.taking.{os.getpid()}"
+        with open(sf_file, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "pin_tab", "tag": "x"}) + "\n")
+
+        def taking_rm_fails(path):
+            if path == taking_path:
+                raise OSError(errno.EIO, "sticky taking unlink")
+            real_rm(path)
+
+        with mock.patch.object(lawnotes, "NOTES_DIR", sf_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", sf_file), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_sf = self._make_app(sf_notes)
+            app_sf.open(sf_a)
+            sf_ran = []
+            app_sf._run_session_cmd = lambda c: sf_ran.append(c.get("tag"))
+            with mock.patch.object(lawnotes.os, "remove", side_effect=taking_rm_fails):
+                app_sf._consume_session_until_idle(max_seq=1)
+                self.assertEqual(sf_ran, ["x"])
+                self.assertTrue(app_sf._spool_scan_error)
+                self.assertEqual(getattr(app_sf, "_ack_seq", 0), 0)
+                self.assertTrue(os.path.exists(taking_path))
+                app_sf._consume_session_until_idle(max_seq=1)
+                self.assertEqual(sf_ran, ["x"])
+                self.assertEqual(getattr(app_sf, "_ack_seq", 0), 0)
+            app_sf._consume_session_until_idle(max_seq=1)
+            self.assertEqual(sf_ran, ["x"])
+            self.assertFalse(os.path.exists(taking_path))
+            self.assertFalse(app_sf._spool_scan_error)
+            self.assertEqual(app_sf._ack_seq, 1)
+
+            with open(taking_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "pin_tab", "tag": "recovered"}) + "\n")
+            with open(sf_file, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "pin_tab", "tag": "newer"}) + "\n")
+            app_sf._consume_session_until_idle(max_seq=3, max_passes=1)
+            self.assertEqual(sf_ran, ["x", "recovered"])
+            self.assertEqual(app_sf._ack_seq, 1)
+            self.assertTrue(app_sf._singlefile_more)
+            self.assertTrue(app_sf._has_pending_inbox_work())
+            app_sf._consume_session_until_idle(max_seq=3)
+            self.assertEqual(sf_ran, ["x", "recovered", "newer"])
+            self.assertFalse(app_sf._singlefile_more)
+            self.assertEqual(app_sf._ack_seq, 3)
+            self.assertFalse(os.path.exists(sf_file))
+            self.assertFalse(os.path.exists(taking_path))
+
+        # 3. Escaped backticks do not open code spans; backslashes inside a span stay literal
+        fn_lines = [
+            "Escaped \\` tick [^9] and `code` here.",
+            "",
+            "[^9]: Def",
+        ]
+        renumbered, mapping = lawnotes.renumber_footnotes(fn_lines)
+        self.assertEqual(renumbered[0], "Escaped \\` tick [^1] and `code` here.")
+        self.assertEqual(renumbered[2], "[^1]: Def")
+        self.assertEqual(mapping, {9: 1})
+        masked = lawnotes._mask_code_and_comments("a \\\\`[^7]` b")
+        self.assertNotIn("[^7]", masked)
+        self.assertEqual(len(masked), len("a \\\\`[^7]` b"))
+        self.assertIn("[^9]", lawnotes._mask_code_and_comments("`foo\\` [^9]"))
+        self.assertNotIn("foo", lawnotes._mask_code_and_comments("`foo\\` [^9]"))
+
+        # 4. Ctrl+O on a note duplicated into another tab keeps the one shared Buffer
+        co_notes = tempfile.mkdtemp(dir=TMP)
+        co_a = os.path.join(co_notes, "A.md")
+        with open(co_a, "w", encoding="utf-8") as fh:
+            fh.write("# A\n\nbody\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", co_notes), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_co = self._make_app(co_notes)
+            app_co.open(co_a)
+            self.assertTrue(app_co.duplicate_tab())
+            self.assertEqual(len(app_co.tabs), 2)
+            self.assertTrue(app_co.switch_tab(0))
+            self.assertEqual(app_co.tab_index, 0)
+            dup_pane = app_co.tabs[1].layout.leaves()[0]
+            self.assertIs(app_co.buf, dup_pane.buf)
+            self.assertTrue(app_co.open(co_a))
+            self.assertIs(app_co.buf, dup_pane.buf)
+            app_co.buf.lines[2] = "edited in tab 0"
+            self.assertEqual(dup_pane.buf.lines[2], "edited in tab 0")
+            app_co.store_view()
+            self.assertIs(app_co.tabs[0].layout.leaves()[0].buf, app_co.tabs[1].layout.leaves()[0].buf)
+
+        # 5. IRAC Application made only of inline code is too brief; five prose words pass
+        def irac(app_line):
+            return [
+                "## Problem 1",
+                "### Issue",
+                "- Whether Alex owes Sam a duty of care.",
+                "### Rule",
+                "- Under Donoghue v Stevenson [1932] AC 562, a neighbour is owed reasonable care.",
+                "### Application",
+                app_line,
+                "### Conclusion",
+                "- Therefore Alex owes a duty of care.",
+            ]
+
+        code_msgs = [m[3] for m in lawnotes.irac_issues(irac("- `alpha` `beta` `gamma` `delta` `epsilon`"))]
+        self.assertIn("Application section is too brief", code_msgs)
+        self.assertNotIn("Empty Application section", code_msgs)
+        self.assertEqual(lawnotes.irac_issues(irac("- Alex foresaw injury to Sam.")), [])
 
 if __name__ == "__main__":
     unittest.main()

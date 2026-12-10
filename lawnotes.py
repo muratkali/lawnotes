@@ -834,6 +834,9 @@ def _mask_code_and_comments(line):
             clean[k] = " "
     pos = 0
     while pos < n:
+        if line[pos] == "\\" and pos + 1 < n and line[pos + 1] in ("\\", "`"):
+            pos += 2
+            continue
         if line[pos] != "`":
             pos += 1
             continue
@@ -1376,6 +1379,9 @@ def _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=None, c
         work = "".join(chars)
         pos = 0
         while pos < m_len:
+            if work[pos] == "\\" and pos + 1 < m_len and work[pos + 1] in ("\\", "`"):
+                pos += 2
+                continue
             if work[pos] != "`":
                 pos += 1
                 continue
@@ -3111,12 +3117,12 @@ def irac_issues(lines):
             if not body:
                 issues.append((si, 0, len(lines[si]), f"Empty {sname} section"))
                 continue
+            masked_body = "\n".join(rule_parts).strip()
             if sname == "Rule":
-                rule_body = "\n".join(rule_parts).strip()
-                if not (CASE_RE.search(rule_body) or STATUTE_RE.search(rule_body) or CITE_RE.search(rule_body)):
+                if not (CASE_RE.search(masked_body) or STATUTE_RE.search(masked_body) or CITE_RE.search(masked_body)):
                     issues.append((si, 0, len(lines[si]), "Rule section cites no case or statute"))
             elif sname == "Application":
-                if len(re.findall(r"\b[\w'’]+\b", body)) < 5:
+                if len(re.findall(r"\b[\w'’]+\b", masked_body)) < 5:
                     issues.append((si, 0, len(lines[si]), "Application section is too brief"))
     return sorted(issues, key=lambda item: (item[0], item[1]))
 
@@ -4771,8 +4777,13 @@ class App:
             return False
         self.history.snapshot()
         self.remember_position()
-        shared = [b for p, b in self.buffers() if p is not self.pane
-                  and os.path.realpath(b.path) == os.path.realpath(path)]
+        target_real = os.path.realpath(path)
+        shared = [
+            p.buf
+            for tab in self.tabs
+            for p in tab.layout.leaves()
+            if p is not self.pane and p.buf is not None and os.path.realpath(p.buf.path) == target_real
+        ]
         try:
             new_buf = shared[0] if shared else Buffer(path)  # same note in two panes: one shared text
         except OSError as e:
@@ -5104,6 +5115,22 @@ class App:
                 log(f"session spool remove deferred ({name}): {e}")
             return False
 
+    def _prune_done_spool_names(self, seen_names):
+        """After a full sweep, forget done markers the sweep did not see and that are gone from disk,
+        so vanished names cannot wedge the 4,096 cap or swallow a reused filename."""
+        done = getattr(self, "_done_spool_names", None)
+        if done:
+            for name in [nm for nm in done if nm not in seen_names]:
+                try:
+                    os.lstat(os.path.join(SESSION_FILE, name))
+                except FileNotFoundError:
+                    done.discard(name)
+                except OSError:
+                    pass  # can't tell; keep the marker so the file is never replayed
+        logged = getattr(self, "_remove_defer_logged", None)
+        if logged:
+            logged.intersection_update(done or ())
+
     def _parse_chunk_unbounded(self, text):
         stripped = text.strip()
         if not stripped:
@@ -5135,6 +5162,7 @@ class App:
     def _read_session_chunks(self, max_seq=None):
         if not SESSION_FILE:
             return []
+        self._singlefile_more = False
         if max_seq is not None:
             self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
         fence_cap = getattr(self, "_max_seen_fence_seq", 0)
@@ -5189,8 +5217,10 @@ class App:
                 self._spool_scan_error = True
                 return []
             if not truncated_scan:
+                seen_done_names = {nm for _, nm in stale_done}
                 for p, nm in stale_done:
                     self._remove_spool_file(p, nm)
+                self._prune_done_spool_names(seen_done_names)
             done = getattr(self, "_done_spool_names", None)
             if done and len(done) >= 4096:
                 self._spool_scan_error = True
@@ -5203,16 +5233,25 @@ class App:
                 eligible = eligible[:self.SESSION_MAX_FILES_PER_PASS]
                 self._inbox_signal = True
             for _, fpath, name in eligible:
+                done = getattr(self, "_done_spool_names", None)
+                if done and len(done) >= 4096:
+                    self._spool_scan_error = True
+                    break
                 text = self._safe_read_spool(fpath, name)
                 if getattr(self, "_last_spool_transient_error", False):
                     self._spool_scan_error = True
                     break
-                self._remove_spool_file(fpath, name)
                 if text is not None:
                     chunks.append(text)
+                if not self._remove_spool_file(fpath, name):
+                    done = getattr(self, "_done_spool_names", None)
+                    if done and len(done) >= 4096:
+                        self._spool_scan_error = True
+                        break
             return chunks
         taking = f"{SESSION_FILE}.taking.{os.getpid()}"
         have_taking = False
+        taking_st = None
         try:
             taking_st = os.lstat(taking)
             if stat.S_ISREG(taking_st.st_mode):
@@ -5225,9 +5264,22 @@ class App:
                     return []
         except FileNotFoundError:
             have_taking = False
+            self._consumed_taking_id = None
         except OSError:
             self._spool_scan_error = True
             return []
+        if have_taking and (taking, taking_st.st_dev, taking_st.st_ino, taking_st.st_size,
+                            taking_st.st_mtime_ns) == getattr(self, "_consumed_taking_id", None):
+            # Already read and run; only its unlink failed. Never replay it.
+            try:
+                os.remove(taking)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                self._spool_scan_error = True
+                return []
+            self._consumed_taking_id = None
+            have_taking = False
         if not have_taking:
             try:
                 st = os.lstat(SESSION_FILE)
@@ -5249,16 +5301,43 @@ class App:
             except OSError:
                 self._spool_scan_error = True
                 return []
+            try:
+                taking_st = os.lstat(taking)
+            except FileNotFoundError:
+                self._spool_scan_error = False
+                return []
+            except OSError:
+                self._spool_scan_error = True
+                return []
         text = self._safe_read_spool(taking, os.path.basename(SESSION_FILE))
         if getattr(self, "_last_spool_transient_error", False):
             self._spool_scan_error = True
             return []
+        out = [text] if text is not None else []
         try:
             os.remove(taking)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            # Hold the ack while the stuck .taking blocks delivery; the next poll retries only the unlink.
+            self._consumed_taking_id = (taking, taking_st.st_dev, taking_st.st_ino, taking_st.st_size,
+                                        taking_st.st_mtime_ns)
+            self._spool_scan_error = True
+            return out
+        self._consumed_taking_id = None
+        try:
+            st2 = os.lstat(SESSION_FILE)
+        except FileNotFoundError:
+            self._spool_scan_error = False
+            return out
+        except OSError:
+            self._spool_scan_error = True
+            return out
         self._spool_scan_error = False
-        return [text] if text is not None else []
+        if stat.S_ISREG(st2.st_mode):
+            self._singlefile_more = True  # a newer command file landed while this one was in flight
+            self._inbox_signal = True
+        return out
 
     def _parse_session_chunks(self, chunks):
         out = []
@@ -5278,6 +5357,7 @@ class App:
 
         if not SESSION_FILE:
             return _ret(False, [])
+        self._singlefile_more = False
         if max_seq is not None:
             self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
         fence_cap = getattr(self, "_max_seen_fence_seq", 0)
@@ -5397,10 +5477,12 @@ class App:
                     if signal_more:
                         self._inbox_signal = True
                     return _ret(False, [])
-                if stale_done:
-                    for stale_path, stale_name in stale_done:
-                        self._remove_spool_file(stale_path, stale_name)
-                    stale_done.clear()
+                # stale_done holds every done marker seen on each page since cursor 0.
+                seen_done_names = {nm for _, nm in stale_done}
+                for stale_path, stale_name in stale_done:
+                    self._remove_spool_file(stale_path, stale_name)
+                stale_done.clear()
+                self._prune_done_spool_names(seen_done_names)
                 done = getattr(self, "_done_spool_names", None)
                 if done and len(done) >= 4096:
                     backlog.clear()
@@ -5418,12 +5500,28 @@ class App:
                     self._spool_overflow = False
                 return _ret(False, [])
 
+            def _done_cap_hit():
+                # A full done set holds the ack and stops the batch before a 4,097th marker is added.
+                done = getattr(self, "_done_spool_names", None)
+                if not (done and len(done) >= 4096):
+                    return False
+                backlog.clear()
+                self._scan_cursor = 0
+                self._spool_sweeping = False
+                self._spool_overflow = False
+                self._spool_scan_error = True
+                return True
+
             # Phase 2: drain globally sorted backlog cleanly within per-pass limits.
             batch = sorted(backlog.values(), key=lambda item: item[0])[:self.SESSION_MAX_FILES_PER_PASS]
             if discard:
                 for _, fpath, name in batch:
-                    self._remove_spool_file(fpath, name)
+                    if _done_cap_hit():
+                        break
+                    removed = self._remove_spool_file(fpath, name)
                     backlog.pop(name, None)
+                    if not removed and _done_cap_hit():
+                        break
                 if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                     self._inbox_signal = True
                 return _ret(True, [])
@@ -5431,6 +5529,8 @@ class App:
             cmd_seqs = []
             had_any = False
             for sort_key, fpath, name in batch:
+                if _done_cap_hit():
+                    break
                 file_seq = sort_key[0] if sort_key[0] > 0 else 0
                 text = self._safe_read_spool(fpath, name)
                 if getattr(self, "_last_spool_transient_error", False):
@@ -5442,8 +5542,10 @@ class App:
                     break
                 if text is None:
                     had_any = True
-                    self._remove_spool_file(fpath, name)
+                    removed = self._remove_spool_file(fpath, name)
                     backlog.pop(name, None)
+                    if not removed and _done_cap_hit():
+                        break
                     continue
                 file_cmds = self._parse_chunk_unbounded(text)
                 if cmds and len(cmds) + len(file_cmds) > self.SESSION_MAX_CMDS_PER_PASS:
@@ -5475,11 +5577,13 @@ class App:
                         break
                     except (RecursionError, ValueError, TypeError) as e:
                         log(f"session spool rewrite failed for {name}: {e}")
-                        self._remove_spool_file(fpath, name)
+                        removed = self._remove_spool_file(fpath, name)
                         backlog.pop(name, None)
                         had_any = True
                         cmds.extend(head)
                         cmd_seqs.extend([file_seq] * len(head))
+                        if not removed:
+                            _done_cap_hit()
                         break
                     log(f"session cmd pass deferred {len(tail)} of {len(file_cmds)} cmds in {name}")
                     had_any = True
@@ -5489,8 +5593,10 @@ class App:
                 had_any = True
                 cmds.extend(file_cmds)
                 cmd_seqs.extend([file_seq] * len(file_cmds))
-                self._remove_spool_file(fpath, name)
+                removed = self._remove_spool_file(fpath, name)
                 backlog.pop(name, None)
+                if not removed and _done_cap_hit():
+                    break
             if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                 self._inbox_signal = True
             return _ret(had_any, cmds, cmd_seqs)
@@ -5529,6 +5635,7 @@ class App:
                 and not getattr(self, "_spool_sweeping", False)
                 and not getattr(self, "_spool_backlog", None)
                 and not getattr(self, "_spool_overflow", False)
+                and not getattr(self, "_singlefile_more", False)
                 and not getattr(self, "_spool_scan_error", False)):
             self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
 
@@ -5548,6 +5655,7 @@ class App:
             or bool(getattr(self, "_spool_sweeping", False))
             or bool(getattr(self, "_spool_backlog", None))
             or bool(getattr(self, "_spool_overflow", False))
+            or bool(getattr(self, "_singlefile_more", False))
             or bool(getattr(self, "_pending_nav_cmds", None))
         )
 
@@ -5565,9 +5673,10 @@ class App:
             sweeping = getattr(self, "_spool_sweeping", False)
             backlog = getattr(self, "_spool_backlog", None)
             overflow = getattr(self, "_spool_overflow", False)
-            if not (sweeping or backlog or overflow):
+            more = getattr(self, "_singlefile_more", False)
+            if not (sweeping or backlog or overflow or more):
                 break
-            if not worked and not sweeping and not overflow:
+            if not worked and not sweeping and not overflow and not more:
                 break
         if (
             not hit_deadline
@@ -5584,6 +5693,7 @@ class App:
             getattr(self, "_spool_sweeping", False)
             or bool(getattr(self, "_spool_backlog", None))
             or getattr(self, "_spool_overflow", False)
+            or getattr(self, "_singlefile_more", False)
         )
         if still_pending or (hit_deadline and any_work):
             self._inbox_signal = True
@@ -5603,12 +5713,14 @@ class App:
             else:
                 had_work, cmds = res
                 cmd_seqs = [0] * len(cmds)
-            if had_work or not (getattr(self, "_spool_sweeping", False) or getattr(self, "_spool_overflow", False)):
+            if had_work or not (getattr(self, "_spool_sweeping", False) or getattr(self, "_spool_overflow", False)
+                                or getattr(self, "_singlefile_more", False)):
                 break
         still_pending = (
             getattr(self, "_spool_sweeping", False)
             or bool(getattr(self, "_spool_backlog", None))
             or getattr(self, "_spool_overflow", False)
+            or getattr(self, "_singlefile_more", False)
         )
         if still_pending:
             self._inbox_signal = True
@@ -6360,7 +6472,8 @@ class App:
             self.say("This is the only pane; ^Q quits", 4)
             return
         b = self.buf
-        if b.dirty and sum(1 for p, _ in self.buffers() if (self.buf if p is self.pane else p.buf) is b) == 1:
+        if b.dirty and sum(1 for tab in self.tabs for p in tab.layout.leaves()
+                           if (self.buf if p is self.pane else p.buf) is b) == 1:
             if not self.safe_save():
                 return
         sibling = self.layout.remove(self.pane)
