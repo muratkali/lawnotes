@@ -1248,12 +1248,20 @@ class TabModelTests(unittest.TestCase):
                 {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
             ],
         })
-        s_chunked = self.ask(f"report {chunk0}", f"report {chunk1}")
+        s_chunked = self.ask(
+            f"report {chunk0}",
+            f"report {chunk1}",
+            "wasrejected close_others 3",
+            "wasrejected close_others 4",
+            "wasrejected reorder_tab 4",
+            "wasrejected reorder_tab 5",
+        )
         self.assertEqual([t["path"] for t in s_chunked["tabs"]], ["/n/A.md", "/n/B.md"])
         self.assertEqual(self.active(s_chunked), ["/n/B.md"])
         self.assertTrue(s_chunked["rejected"])
         self.assertEqual(s_chunked["rejected_cmds"], ["close_others", "reorder_tab"])
         self.assertEqual(s_chunked["rejected_seqs"], {"reorder_tab": 4, "close_others": 3})
+        self.assertEqual(s_chunked["requests"], ["1", "0", "1", "0"])
 
     def test_load_preserves_pinned_and_active_tabs_over_cap(self):
         entries = [{"path": f"/n/N{i:02d}.md", "pinned": (i < 2)} for i in range(14)]

@@ -563,6 +563,7 @@ func tabsCommand() {
     var lastRejected = false
     var lastRejectedCmds: [String] = []
     var lastRejectedSeqs: [String: UInt64] = [:]
+    var lastReport: TabsReport? = nil
     var gone = Set<String>()
     var requests: [String] = []
     func show() {
@@ -591,6 +592,7 @@ func tabsCommand() {
                 lastRejected = (full.rejected == true)
                 lastRejectedCmds = full.rejectedCmds ?? []
                 lastRejectedSeqs = full.rejectedSeqs ?? [:]
+                lastReport = full
                 book.applyReport(full)
             }
         case "active": book.activate(rest)
@@ -620,6 +622,11 @@ func tabsCommand() {
             if parts.count >= 3, let src = Int(parts[0]), let dropX = Double(parts[1]) {
                 let mids = parts.dropFirst(2).compactMap(Double.init)
                 requests.append(String(TabsBar.dropDestination(src: src, midXs: mids, dropX: dropX)))
+            }
+        case "wasrejected":
+            let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
+            if parts.count == 2, let seq = UInt64(parts[1]) {
+                requests.append((lastReport?.wasRejected(parts[0], commandSeq: seq) == true) ? "1" : "0")
             }
         case "show": show()
         default: break

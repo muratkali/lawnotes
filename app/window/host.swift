@@ -371,12 +371,15 @@ final class EditorHost {
         reportSeen = true
         if let pending = pendingReorder {
             let reportIDs = report.tabs.map(\.id)
-            if pending.spaceKey == tabs.current && pending.expectedLiveIDs == reportIDs {
-                tabs.applySlotOrder(pending.slotTokens)
+            if pending.spaceKey != tabs.current || Date().timeIntervalSince(pending.createdAt) > 2.0 {
                 pendingReorder = nil
-            } else if pending.spaceKey != tabs.current || Set(pending.expectedLiveIDs) != Set(reportIDs)
-                || Date().timeIntervalSince(pending.createdAt) > 2.0
-                || (report.wasRejected("reorder_tab", commandSeq: pending.commandSeq) && ackReady(pending.commandSeq, in: report)) {
+            } else if ackReady(pending.commandSeq, in: report) {
+                if !report.wasRejected("reorder_tab", commandSeq: pending.commandSeq)
+                    && pending.expectedLiveIDs == reportIDs {
+                    tabs.applySlotOrder(pending.slotTokens)
+                }
+                pendingReorder = nil
+            } else if Set(pending.expectedLiveIDs) != Set(reportIDs) {
                 pendingReorder = nil
             }
         }

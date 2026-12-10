@@ -973,6 +973,7 @@ _THEMATIC_RE = re.compile(r"^[ ]*(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
 _BQ_PREFIX_RE = re.compile(r"^[ ]{0,3}>[ ]?")
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^[ ]{0,3}(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^[ ]{0,3}(?:=+|-+)[ ]*$")
 
 
 def _list_marker_info(expanded_line, allow_non1_ordered=True, allow_empty=True):
@@ -1080,12 +1081,14 @@ def _code_and_structure_masks(lines):
     containers = []  # inside active scope (after outer 4-space fn indent when in_fn_def is True)
     in_indented_code = False
     prev_blank = True
+    in_para = False
 
     for i, line in enumerate(lines):
         expanded = line.expandtabs(4)
         indent = len(expanded) - len(expanded.lstrip(" "))
 
         if fence is not None:
+            in_para = False
             f_char, f_len, in_fn_cont, fence_containers = fence
             rest = _match_containers(expanded, fence_containers)
             if rest is not None:
@@ -1142,17 +1145,20 @@ def _code_and_structure_masks(lines):
                 in_indented_code = False
             mask[i] = in_indented_code
             prev_blank = True
+            in_para = False
             continue
 
         if in_fn_def and indent < 4:
             in_fn_def = False
             containers.clear()
             in_indented_code = False
+            in_para = False
 
         if not in_fn_def and _FN_DEF_LINE_RE.match(line):
             in_indented_code = False
             in_fn_def = True
             containers.clear()
+            in_para = False
             opened = _fn_def_opens_fence(line)
             if opened is not None:
                 fence_only_mask[i] = True
@@ -1182,6 +1188,7 @@ def _code_and_structure_masks(lines):
                 in_indented_code = False
             mask[i] = in_indented_code
             prev_blank = True
+            in_para = False
             continue
 
         closing_ol_kind = None
@@ -1190,6 +1197,7 @@ def _code_and_structure_masks(lines):
             if has_unmatched_bq or prev_blank:
                 containers = containers[:matched_len]
                 in_indented_code = False
+                in_para = False
             else:
                 cur_indent = len(cur) - len(cur.lstrip(" "))
                 if cur_indent < 4:
@@ -1205,14 +1213,28 @@ def _code_and_structure_masks(lines):
                     if (fm_chk and not (fm_chk.group(1)[0] == "`" and "`" in fm_chk.group(2))) or bm_chk or lm_chk is not None or _ATX_HEADING_RE.match(cur) or _THEMATIC_BREAK_RE.match(cur):
                         containers = containers[:matched_len]
                         in_indented_code = False
+                        in_para = False
 
         cur_indent = len(cur) - len(cur.lstrip(" "))
         if in_indented_code:
+            in_para = False
             if cur_indent >= 4:
                 mask[i] = True
                 prev_blank = False
                 continue
             in_indented_code = False
+
+        if (
+            not prev_blank
+            and in_para
+            and matched_len == len(containers)
+            and cur_indent <= 3
+            and _SETEXT_UNDERLINE_RE.match(cur)
+        ):
+            block_break_mask[i] = True
+            prev_blank = True
+            in_para = False
+            continue
 
         base = ((("indent", 4),) if in_fn_def else ()) + tuple(containers)
         allow_list_edge = prev_blank or closing_ol_kind is not None
@@ -1230,32 +1252,40 @@ def _code_and_structure_masks(lines):
                 fn_fence_mask[i] = True
             fence = (opened[0], opened[1], in_fn_def, opened[2])
             prev_blank = False
+            in_para = False
             continue
         if added:
             container_start_mask[i] = True
             containers.extend(added)
             if not tail.strip():
                 prev_blank = True
+                in_para = False
             elif _ATX_HEADING_RE.match(tail) or _THEMATIC_BREAK_RE.match(tail):
                 block_break_mask[i] = True
                 prev_blank = True
+                in_para = False
             elif len(tail) - len(tail.lstrip(" ")) >= 4:
                 in_indented_code = True
                 mask[i] = True
                 prev_blank = False
+                in_para = False
             else:
                 prev_blank = False
+                in_para = True
             continue
 
         if prev_blank and cur_indent >= 4:
             in_indented_code = True
             mask[i] = True
             prev_blank = False
+            in_para = False
         elif _ATX_HEADING_RE.match(cur) or _THEMATIC_BREAK_RE.match(cur):
             block_break_mask[i] = True
             prev_blank = True
+            in_para = False
         else:
             prev_blank = False
+            in_para = True
 
     return mask, fn_fence_mask, fence_only_mask, block_break_mask, container_start_mask
 
@@ -5074,7 +5104,15 @@ class App:
             self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
         fence_cap = getattr(self, "_max_seen_fence_seq", 0)
         chunks = []
-        if os.path.isdir(SESSION_FILE):
+        try:
+            root_st = os.stat(SESSION_FILE)
+        except FileNotFoundError:
+            self._spool_scan_error = False
+            return []
+        except OSError:
+            self._spool_scan_error = True
+            return []
+        if stat.S_ISDIR(root_st.st_mode):
             eligible = []
             scanned = 0
             truncated_scan = False
@@ -5098,7 +5136,9 @@ class App:
                             seq = int(sm.group(1)) if sm else -1
                             eligible.append(((seq, 0, name), entry.path, name))
             except OSError:
+                self._spool_scan_error = True
                 return []
+            self._spool_scan_error = False
             if truncated_scan:
                 self._inbox_signal = True
             eligible.sort(key=lambda item: item[0])
@@ -5118,15 +5158,24 @@ class App:
             return chunks
         try:
             st = os.lstat(SESSION_FILE)
+        except FileNotFoundError:
+            self._spool_scan_error = False
+            return []
         except OSError:
+            self._spool_scan_error = True
             return []
         if not stat.S_ISREG(st.st_mode):
+            self._spool_scan_error = False
             log("session cmd non-regular file skipped")
             return []
         taking = f"{SESSION_FILE}.taking.{os.getpid()}"
         try:
             os.replace(SESSION_FILE, taking)
+        except FileNotFoundError:
+            self._spool_scan_error = False
+            return []
         except OSError:
+            self._spool_scan_error = True
             return []
         try:
             text = self._safe_read_spool(taking, os.path.basename(SESSION_FILE))
@@ -5135,6 +5184,7 @@ class App:
                 os.remove(taking)
             except OSError:
                 pass
+        self._spool_scan_error = False
         return [text] if text is not None else []
 
     def _parse_session_chunks(self, chunks):
@@ -5158,7 +5208,21 @@ class App:
         if max_seq is not None:
             self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
         fence_cap = getattr(self, "_max_seen_fence_seq", 0)
-        if os.path.isdir(SESSION_FILE):
+        try:
+            root_st = os.stat(SESSION_FILE)
+        except FileNotFoundError:
+            self._spool_scan_error = False
+            return _ret(False, [])
+        except OSError:
+            backlog = getattr(self, "_spool_backlog", None)
+            if isinstance(backlog, dict):
+                backlog.clear()
+            self._scan_cursor = 0
+            self._spool_sweeping = False
+            self._spool_overflow = False
+            self._spool_scan_error = True
+            return _ret(False, [])
+        if stat.S_ISDIR(root_st.st_mode):
             if SESSION_FILE != getattr(self, "_spool_dir", None):
                 self._spool_dir = SESSION_FILE
                 self._spool_backlog = {}
@@ -5498,10 +5562,14 @@ class App:
             self._set_modal_msg("Close this dialog first", 3)
             dropped_pairs = rem_pairs[:first_nav]
             kept_pairs = rem_pairs[first_nav:]
-            kept_identities = {(c.get("cmd"), kseq) for c, kseq in kept_pairs if isinstance(c, dict)}
+            kept_identities = {
+                (c.get("cmd"), kseq)
+                for c, kseq in kept_pairs
+                if isinstance(c, dict) and isinstance(c.get("cmd"), str)
+            }
             logged_rej = set()
             for c, dseq in dropped_pairs:
-                cname = c.get("cmd") if isinstance(c, dict) else None
+                cname = c.get("cmd") if isinstance(c, dict) and isinstance(c.get("cmd"), str) else None
                 key = cname if cname in ("close_others", "reorder_tab") else "other"
                 if (cname, dseq) not in kept_identities:
                     logged_rej.add(key)
@@ -8958,6 +9026,7 @@ class App:
             if time.time() >= self.msg_until:
                 self.say("Tip: ^G shows every shortcut")
 
+            inbox_continues = 0
             while True:
                 inbox_deadline = time.monotonic() + 0.05
                 inbox_worked = False
@@ -8970,8 +9039,10 @@ class App:
                 if self.speller:
                     self.speller.poll()
                 self.draw()
-                if inbox_worked and self._has_pending_inbox_work():
+                if inbox_worked and self._has_pending_inbox_work() and inbox_continues < 32:
+                    inbox_continues += 1
                     continue
+                inbox_continues = 0
                 busy = self.speller and self.speller.busy
                 self.scr.timeout(0 if getattr(self, "_inbox_signal", False) else (50 if busy or self.flash else 1000))  # redraw when a flash ends; once a second the exam clock moves
                 key = self.get_key()

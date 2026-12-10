@@ -7902,6 +7902,106 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(hub_cm["statutes"], [])
         self.assertIn("Rule section cites no case or statute", [m[3] for m in lawnotes.irac_issues(comment_note)])
 
+    def test_round13_stat_eio_barrier_setext_heading_and_malformed_cmd_type(self):
+        # 1. Transient os.stat / os.lstat EIO prevents premature ack advancement
+        eio_notes = tempfile.mkdtemp(dir=TMP)
+        eio_spool = tempfile.mkdtemp(dir=TMP)
+        note_a = os.path.join(eio_notes, "A.md")
+        note_b = os.path.join(eio_notes, "B.md")
+        for p, title in ((note_a, "# A\n"), (note_b, "# B\n")):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(title)
+        with open(os.path.join(eio_spool, "fenced-000000000002-b.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "open", "path": note_b}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", eio_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", eio_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_e = self._make_app(eio_notes)
+            app_e.open(note_a)
+            app_e._ack_seq = 1
+            app_e._max_seen_fence_seq = 1
+            real_stat = os.stat
+            with mock.patch.object(lawnotes.os, "stat", side_effect=OSError(errno.EIO, "i/o error")), \
+                 mock.patch.object(lawnotes.os, "lstat", side_effect=OSError(errno.EIO, "i/o error")):
+                app_e._consume_session_until_idle(max_seq=2)
+                self.assertTrue(app_e._spool_scan_error)
+                self.assertEqual(app_e._ack_seq, 1)
+                self.assertEqual(app_e._read_session_chunks(max_seq=2), [])
+            with mock.patch.object(lawnotes.os, "stat", side_effect=real_stat):
+                app_e._consume_session_until_idle(max_seq=2)
+            self.assertFalse(app_e._spool_scan_error)
+            self.assertEqual(app_e._ack_seq, 2)
+            self.assertEqual(os.path.realpath(app_e.buf.path), os.path.realpath(note_b))
+
+        # 2. Setext heading === breaks before 2. continuation, while === after blank line is not Setext
+        setext_lines = ["Heading `x [^7]", "===", "2. item `y` [^8]", "", "[^7]: A.", "[^8]: B."]
+        out_sx, map_sx, err_sx = lawnotes.renumber_footnotes_checked(setext_lines)
+        self.assertIsNone(err_sx, err_sx)
+        self.assertEqual(map_sx, {7: 1, 8: 2})
+        self.assertEqual(out_sx[0], "Heading `x [^1]")
+        self.assertEqual(out_sx[2], "2. item `y` [^2]")
+
+        self.assertEqual(lawnotes._code_and_structure_masks(["", "==="])[3], [False, False])
+        self.assertEqual(lawnotes._code_and_structure_masks(["Heading", "==="])[3], [False, True])
+        self.assertEqual(lawnotes._code_and_structure_masks(["> quote", "==="])[3], [False, False])
+
+        # 3. Non-string (unhashable list) cmd in kept tail of modal batch does not raise TypeError
+        mal_notes = tempfile.mkdtemp(dir=TMP)
+        mal_spool = tempfile.mkdtemp(dir=TMP)
+        for nm in ("A.md", "B.md"):
+            with open(os.path.join(mal_notes, nm), "w", encoding="utf-8") as fh:
+                fh.write(f"# {nm}\n")
+        with open(os.path.join(mal_spool, "fenced-000000000003-m.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmds": [
+                {"cmd": "reorder_tab", "path": os.path.join(mal_notes, "A.md"), "index": 0},
+                {"cmd": "switch_tab", "path": os.path.join(mal_notes, "B.md")},
+                {"cmd": ["bad"]},
+            ]}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", mal_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", mal_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_m = self._make_app(mal_notes)
+            app_m.open(os.path.join(mal_notes, "A.md"))
+            app_m.new_tab(os.path.join(mal_notes, "B.md"))
+            kept = app_m._drain_modal_inbox(allow_nav=True, max_seq=3)
+            self.assertEqual(len(kept), 2)
+            self.assertEqual(app_m._rejected_seqs, {"reorder_tab": 3})
+
+        # 4. Run-loop inbox continue cap lets ^Q preempt continuous spool work after 32 slices
+        cap_notes = tempfile.mkdtemp(dir=TMP)
+        with open(os.path.join(cap_notes, "A.md"), "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", cap_notes), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_cap = self._make_app(cap_notes)
+            key_calls = []
+
+            def spin_inbox(**_kw):
+                app_cap._inbox_last_worked = True
+                app_cap._pending_nav_cmds = [{"cmd": "pin_tab"}]
+                return True
+
+            def stop_on_key():
+                key_calls.append(1)
+                return "\x11"
+
+            with mock.patch.object(lawnotes, "write_running"), \
+                 mock.patch.object(lawnotes, "clear_running"), \
+                 mock.patch.object(lawnotes, "take_request", return_value=None), \
+                 mock.patch.object(lawnotes, "abbreviation_rejects", return_value=[]), \
+                 mock.patch.object(app_cap, "_consume_session_until_idle", side_effect=spin_inbox), \
+                 mock.patch.object(app_cap, "draw"), \
+                 mock.patch.object(app_cap, "get_key", side_effect=stop_on_key), \
+                 mock.patch.object(app_cap, "safe_save", return_value=True), \
+                 mock.patch.object(app_cap.history, "snapshot"):
+                app_cap.run(path=os.path.join(cap_notes, "A.md"))
+            self.assertEqual(app_cap.exit_reason, "quit with ^Q")
+            self.assertEqual(len(key_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
