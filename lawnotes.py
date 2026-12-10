@@ -972,6 +972,7 @@ _LIST_ITEM_RE = re.compile(r"^([ ]*(?:[-+*]|\d{1,9}[.)]))([ ]+)")
 _THEMATIC_RE = re.compile(r"^[ ]*(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
 _BQ_PREFIX_RE = re.compile(r"^[ ]{0,3}>[ ]?")
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
+_THEMATIC_BREAK_RE = re.compile(r"^[ ]{0,3}(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
 
 
 def _list_marker_info(expanded_line, allow_non1_ordered=True, allow_empty=True):
@@ -1199,7 +1200,7 @@ def _code_masks(lines):
                         if cand is not None and cand[1] == outer_kind:
                             lm_chk = cand
                             closing_ol_kind = outer_kind
-                    if (fm_chk and not (fm_chk.group(1)[0] == "`" and "`" in fm_chk.group(2))) or bm_chk or lm_chk is not None or _ATX_HEADING_RE.match(cur):
+                    if (fm_chk and not (fm_chk.group(1)[0] == "`" and "`" in fm_chk.group(2))) or bm_chk or lm_chk is not None or _ATX_HEADING_RE.match(cur) or _THEMATIC_BREAK_RE.match(cur):
                         containers = containers[:matched_len]
                         in_indented_code = False
 
@@ -1230,7 +1231,7 @@ def _code_masks(lines):
             continue
         if added:
             containers.extend(added)
-            if not tail.strip() or _ATX_HEADING_RE.match(tail):
+            if not tail.strip() or _ATX_HEADING_RE.match(tail) or _THEMATIC_BREAK_RE.match(tail):
                 prev_blank = True
             elif len(tail) - len(tail.lstrip(" ")) >= 4:
                 in_indented_code = True
@@ -1244,7 +1245,7 @@ def _code_masks(lines):
             in_indented_code = True
             mask[i] = True
             prev_blank = False
-        elif _ATX_HEADING_RE.match(cur):
+        elif _ATX_HEADING_RE.match(cur) or _THEMATIC_BREAK_RE.match(cur):
             prev_blank = True
         else:
             prev_blank = False
@@ -1377,7 +1378,7 @@ def _mask_footnote_lines(lines, code_mask):
             run = []
             run_depth = depth
             out[i] = _mask_footnote_escapes_and_comments(line)
-        elif _ATX_HEADING_RE.match(rest):
+        elif _ATX_HEADING_RE.match(rest) or _THEMATIC_BREAK_RE.match(rest.expandtabs(4)):
             _flush(run)
             run = []
             run_depth = depth
@@ -2913,8 +2914,11 @@ def authority_hub_entries(notes):
     cases = {}
     statutes = {}
     for path, rel, lines in notes:
+        code_mask = _code_line_mask(lines)
         for i, line in enumerate(lines):
-            clean = COMMENT_RE.sub("", line)
+            if code_mask[i]:
+                continue
+            clean = _mask_code_and_comments(line)
             for m in CASE_RE.finditer(clean):
                 name = re.sub(r"\bv\.(?=\s)", "v", " ".join(m.group().split()))
                 key = name.lower().replace("’", "'")
@@ -2966,13 +2970,13 @@ def irac_issues(lines):
     stage_re = re.compile(r"^(?:#{1,6}\s+|[-*]\s+\*\*|\*\*)(Issue|Rule|Application|Conclusion)\b", re.I)
     heading_stage_re = re.compile(r"^#{1,6}\s+(?:Issue|Rule|Application|Conclusion)\b", re.I)
     prob_re = re.compile(r"^#{1,2}\s+(?:Problem|Question|Q\d+)\b", re.I)
-    fence_mask = _fenced_code_mask(lines)
+    code_mask = _code_line_mask(lines)
     prob_starts = []
     heading_stage = False
     distinct_stages = set()
 
     for i, line in enumerate(lines):
-        if fence_mask[i]:
+        if code_mask[i]:
             continue
         if prob_re.match(line):
             prob_starts.append(i)
@@ -2999,7 +3003,7 @@ def irac_issues(lines):
         found = {}
         stage_lines = []
         for i in range(start, end):
-            if fence_mask[i]:
+            if code_mask[i]:
                 continue
             line = lines[i]
             sm = stage_re.match(line)
@@ -3016,20 +3020,27 @@ def irac_issues(lines):
             seg_end = stage_lines[pos + 1][1] if pos + 1 < len(stage_lines) else end
             first = stage_re.sub("", COMMENT_RE.sub("", lines[si]), count=1).lstrip(":* ").strip()
             body_parts = [first] if first else []
+            first_rule = stage_re.sub("", _mask_code_and_comments(lines[si]), count=1).lstrip(":* ").strip()
+            rule_parts = [first_rule] if first_rule else []
             for j in range(si + 1, seg_end):
-                if fence_mask[j]:
+                if code_mask[j]:
                     continue
                 l = lines[j]
                 c = COMMENT_RE.sub("", l).strip()
                 c = re.sub(r"^[-*+]\s*$", "", c)
                 if c:
                     body_parts.append(c)
+                rc = _mask_code_and_comments(l).strip()
+                rc = re.sub(r"^[-*+]\s*$", "", rc)
+                if rc:
+                    rule_parts.append(rc)
             body = "\n".join(body_parts).strip()
             if not body:
                 issues.append((si, 0, len(lines[si]), f"Empty {sname} section"))
                 continue
             if sname == "Rule":
-                if not (CASE_RE.search(body) or STATUTE_RE.search(body) or CITE_RE.search(body)):
+                rule_body = "\n".join(rule_parts).strip()
+                if not (CASE_RE.search(rule_body) or STATUTE_RE.search(rule_body) or CITE_RE.search(rule_body)):
                     issues.append((si, 0, len(lines[si]), "Rule section cites no case or statute"))
             elif sname == "Application":
                 if len(re.findall(r"\b[\w'’]+\b", body)) < 5:
@@ -4927,14 +4938,12 @@ class App:
             if src_target is not None and cmd_idx is not None:
                 rej = getattr(self, "_rejected_seqs", None)
                 if rej:
-                    for k in ("close_others", "reorder_tab", "nav"):
-                        rej.pop(k, None)
+                    rej.pop("reorder_tab", None)
                 self.reorder_tab(src_target, cmd_idx)
         elif name == "close_others":
             rej = getattr(self, "_rejected_seqs", None)
             if rej:
-                for k in ("close_others", "reorder_tab", "nav"):
-                    rej.pop(k, None)
+                rej.pop("close_others", None)
             self.close_other_tabs(target)
         elif name == "duplicate_tab":
             self.duplicate_tab(target)
@@ -5300,10 +5309,21 @@ class App:
         self._drain_pending_cmds(extra=cmds)
         return True
 
+    def _has_pending_inbox_work(self):
+        return (
+            bool(getattr(self, "_inbox_signal", False))
+            or bool(getattr(self, "_spool_sweeping", False))
+            or bool(getattr(self, "_spool_backlog", None))
+            or bool(getattr(self, "_spool_overflow", False))
+            or bool(getattr(self, "_pending_nav_cmds", None))
+        )
+
     def _consume_session_until_idle(self, discard=False, max_seq=None, max_passes=64, deadline=None):
         any_work = False
+        hit_deadline = False
         for pass_idx in range(max_passes):
             if deadline is not None and pass_idx > 0 and time.monotonic() >= deadline:
+                hit_deadline = True
                 break
             worked = self._consume_session_file(discard=discard, max_seq=max_seq, signal_more=False)
             if worked:
@@ -5315,14 +5335,22 @@ class App:
                 break
             if not worked and not sweeping and not overflow:
                 break
+        if (
+            not hit_deadline
+            and not discard
+            and getattr(self, "_pending_nav_cmds", None)
+            and not getattr(self, "_running_cmd_depth", 0)
+        ):
+            self._drain_pending_cmds()
+            any_work = True
         still_pending = (
             getattr(self, "_spool_sweeping", False)
             or bool(getattr(self, "_spool_backlog", None))
             or getattr(self, "_spool_overflow", False)
         )
-        if still_pending:
+        if still_pending or (hit_deadline and any_work):
             self._inbox_signal = True
-        elif not getattr(self, "_pending_nav_cmds", None) and not getattr(self, "_running_cmd_depth", 0):
+        elif not hit_deadline and not getattr(self, "_pending_nav_cmds", None) and not getattr(self, "_running_cmd_depth", 0):
             self._ack_seq = max(getattr(self, "_ack_seq", 0), getattr(self, "_max_seen_fence_seq", 0))
         return any_work
 
@@ -5366,34 +5394,37 @@ class App:
             self._set_modal_msg("Close this dialog first", 3)
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
-            if not can_ack or not REPORT_TABS:
+                if REPORT_TABS:
+                    self.report_tabs(note=False, rejected=True)
+            elif REPORT_TABS:
                 for c in remaining:
                     cname = c.get("cmd") if isinstance(c, dict) else "other"
                     key = cname if cname in ("close_others", "reorder_tab") else "other"
                     rej[key] = max(rej.get(key, 0), seen_seq)
-            if REPORT_TABS:
-                self.report_tabs(note=False, rejected=True)
             return []
         first_nav = next((i for i, c in enumerate(remaining) if self._is_picker_nav_cmd(c)), None)
         if first_nav is None:
             self._set_modal_msg("Close this dialog first", 3)
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
-            if not can_ack or not REPORT_TABS:
+                if REPORT_TABS:
+                    self.report_tabs(note=False, rejected=True)
+            elif REPORT_TABS:
                 for c in remaining:
                     cname = c.get("cmd") if isinstance(c, dict) else "other"
                     key = cname if cname in ("close_others", "reorder_tab") else "other"
                     rej[key] = max(rej.get(key, 0), seen_seq)
-            if REPORT_TABS:
-                self.report_tabs(note=False, rejected=True)
             return []
         if first_nav > 0:
             self._set_modal_msg("Close this dialog first", 3)
-            dropped = remaining[:first_nav]
-            kept = remaining[first_nav:]
-            if (any(isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") for c in dropped)
-                    and not any(isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") for c in kept)):
-                rej["nav"] = max(rej.get("nav", 0), seen_seq)
+            if REPORT_TABS:
+                dropped = remaining[:first_nav]
+                kept = remaining[first_nav:]
+                kept_kinds = {c.get("cmd") for c in kept if isinstance(c, dict)}
+                for c in dropped:
+                    cname = c.get("cmd") if isinstance(c, dict) else None
+                    if cname in ("close_others", "reorder_tab") and cname not in kept_kinds:
+                        rej[cname] = max(rej.get(cname, 0), seen_seq)
         return remaining[first_nav:]
 
     def check_inbox(self, deadline=None):
@@ -5619,14 +5650,7 @@ class App:
         """Tell a host window (LAWNOTES_REPORT_TABS) the open workspace tabs as OSC 7770;<json>."""
         ack = int(getattr(self, "_ack_seq", 0))
         rej = getattr(self, "_rejected_seqs", None)
-        idle = (
-            not getattr(self, "_pending_nav_cmds", None)
-            and not getattr(self, "_running_cmd_depth", 0)
-            and not getattr(self, "_spool_sweeping", False)
-            and not getattr(self, "_spool_backlog", None)
-            and not getattr(self, "_spool_overflow", False)
-        )
-        if idle and rej:
+        if rej:
             ready = [k for k, seq in rej.items() if seq <= ack]
             if ready:
                 rejected = True
@@ -8843,6 +8867,8 @@ class App:
                 if self.speller:
                     self.speller.poll()
                 self.draw()
+                if self._has_pending_inbox_work():
+                    continue
                 busy = self.speller and self.speller.busy
                 self.scr.timeout(0 if getattr(self, "_inbox_signal", False) else (50 if busy or self.flash else 1000))  # redraw when a flash ends; once a second the exam clock moves
                 key = self.get_key()
@@ -9153,6 +9179,8 @@ def main():
                     out_name = f"{base_title} Attack Sheet"
                 else:
                     note = resolve_note(arg)
+                    if not os.path.isfile(note):
+                        raise FileNotFoundError(f"note not found: {arg}")
                     rel = os.path.relpath(note, NOTES_DIR) if inside_notes(note) else os.path.basename(note)
                     collected = [(rel, Buffer(note).lines)]
                     stem = os.path.splitext(os.path.basename(note))[0]

@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import unittest
 from collections import deque
@@ -1610,6 +1611,84 @@ class TabsHostTests(SpacesCase):
         os.remove(os.path.join(self.a, "Contract.md"))
         os.mkdir(os.path.join(self.a, "Contract.md"))
         _screen, info, r = self.run_host("wait 1500\n")
+        self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
+
+    def test_leaving_tutorial_is_blocked_when_another_editor_holds_running_file(self):
+        cache_dir = os.path.join(self.home, ".cache", "lawnotes")
+        os.makedirs(cache_dir, exist_ok=True)
+        running_path = os.path.join(cache_dir, "running.json")
+        space_name = self.listing()[0]["name"]
+        payload = {"pid": os.getpid(), "terminal": "Apple_Terminal"}
+        script = f"wait 1200\ntutorial\nwait 3500\nselect {space_name}\nwait 1200\n"
+        r_fd, w_fd = os.pipe()
+        proc = subprocess.Popen(
+            [EXE, "--repo", base.ROOT, "--spaces-run", "100", "30"],
+            stdin=r_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=self.env(),
+        )
+        os.close(r_fd)
+        try:
+            with os.fdopen(w_fd, "wb") as pin:
+                pin.write(script.encode())
+            deadline = time.monotonic() + 10.0
+            seen_initial = False
+            while time.monotonic() < deadline:
+                exists = os.path.exists(running_path)
+                if exists:
+                    seen_initial = True
+                elif seen_initial:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(seen_initial, "SpaceA never wrote running.json before tutorial switch")
+            payload["started"] = time.time()
+            with open(running_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            out_b, err_b = proc.communicate(timeout=90)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, err_b.decode())
+        out_lines = out_b.decode().split("\n")
+        end = max(i for i, line in enumerate(out_lines) if line.startswith("space "))
+        info2 = {}
+        for line in out_lines[end:]:
+            key, _, value = line.partition(" ")
+            info2.setdefault(key.rstrip(":"), value)
+        self.assertIn("already open", info2.get("blocked", ""), err_b.decode())
+        self.assertEqual(info2.get("space"), "Interactive Tutorial", err_b.decode())
+        with open(running_path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), payload)
+
+    def test_saved_tab_restore_rejects_escaped_symlink_dir_and_keeps_symlinked_note_file(self):
+        outside = tempfile.mkdtemp(dir=base.TMP)
+        escaped_note = os.path.join(outside, "Outside.md")
+        in_ws_target = os.path.join(outside, "InWorkspaceTarget.md")
+        with open(escaped_note, "w", encoding="utf-8") as fh:
+            fh.write("# Outside\n")
+        with open(in_ws_target, "w", encoding="utf-8") as fh:
+            fh.write("# Symlinked Note\n")
+        os.symlink(outside, os.path.join(self.a, "EscapedDir"))
+        os.symlink(in_ws_target, os.path.join(self.a, "LinkedInside.md"))
+
+        self.run_host("wait 1500\n")
+        cfg = os.path.join(self.home, ".config", "lawnotes", "spaces.json")
+        with open(cfg, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["spaces"][0]["savedTabs"] = [
+            {"path": "EscapedDir/Outside.md", "pinned": False},
+            {"path": "LinkedInside.md", "pinned": False},
+            {"path": "Tort/Duty.md", "pinned": False},
+        ]
+        data["spaces"][0]["tabs"] = ["EscapedDir/Outside.md", "LinkedInside.md", "Tort/Duty.md"]
+        data["spaces"][0]["activeTab"] = "EscapedDir/Outside.md"
+        with open(cfg, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+
+        _screen, info, r = self.run_host("wait 1500\n")
+        paths = [t["path"] for t in info["tabs"]]
+        self.assertFalse(any(p.endswith("Outside.md") for p in paths), info["tabs"])
+        self.assertTrue(any(p.endswith("/LinkedInside.md") for p in paths), info["tabs"])
         self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
 
 class CompileTests(unittest.TestCase):

@@ -7329,8 +7329,7 @@ class ReviewRegressionTests(unittest.TestCase):
             with mock.patch.object(sys, "stdout", out_imm):
                 nav = app_r._drain_modal_inbox(allow_nav=False, max_seq=2)
             self.assertEqual(nav, [])
-            self.assertIn('"ack":0', out_imm.getvalue())
-            self.assertIn('"rejected":true', out_imm.getvalue())
+            self.assertEqual(out_imm.getvalue(), "")
             self.assertEqual(app_r._rejected_seqs.get("close_others"), 2)
             app_r._running_cmd_depth = 0
             app_r._drain_pending_cmds()
@@ -7385,13 +7384,31 @@ class ReviewRegressionTests(unittest.TestCase):
                 ]}) + "\n")
             nav_drop = app_m2._drain_modal_inbox(allow_nav=True, max_seq=7)
             self.assertEqual([c["cmd"] for c in nav_drop], ["switch_tab"])
-            self.assertEqual(app_m2._rejected_seqs.get("nav"), 7)
+            self.assertEqual(app_m2._rejected_seqs.get("reorder_tab"), 7)
             app_m2._drain_pending_cmds(extra=nav_drop)
             out_drop = io.StringIO()
             with mock.patch.object(sys, "stdout", out_drop):
                 app_m2.report_tabs()
             self.assertIn('"ack":7', out_drop.getvalue())
             self.assertIn('"rejected":true', out_drop.getvalue())
+
+            # Cross-kind dropped close_others before kept [switch_tab, reorder_tab] still preserves close_others rejection
+            with open(os.path.join(mix_spool, "fenced-000000000008-x.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmds": [
+                    {"cmd": "close_others", "path": os.path.join(mix_notes, "A.md")},
+                    {"cmd": "switch_tab", "path": os.path.join(mix_notes, "B.md")},
+                    {"cmd": "reorder_tab", "path": os.path.join(mix_notes, "A.md"), "index": 0},
+                ]}) + "\n")
+            nav_cross = app_m2._drain_modal_inbox(allow_nav=True, max_seq=8)
+            self.assertEqual([c["cmd"] for c in nav_cross], ["switch_tab", "reorder_tab"])
+            self.assertEqual(app_m2._rejected_seqs.get("close_others"), 8)
+            app_m2._drain_pending_cmds(extra=nav_cross)
+            out_cross = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_cross):
+                app_m2.report_tabs()
+            self.assertIn('"ack":8', out_cross.getvalue())
+            self.assertIn('"rejected":true', out_cross.getvalue())
+            self.assertEqual(app_m2._rejected_seqs, {})
 
         # 3. Quoted heading with 2-space indent splits inline-code run cleanly
         out_q2, map_q2, err_q2 = lawnotes.renumber_footnotes_checked(
@@ -7459,6 +7476,7 @@ class ReviewRegressionTests(unittest.TestCase):
             with mock.patch.object(lawnotes.time, "monotonic", side_effect=fake_mono), \
                  mock.patch.object(app_b, "_consume_session_file", side_effect=fake_consume):
                 app_b._consume_session_until_idle(deadline=100.065)
+            self.assertGreaterEqual(len(calls), 1)
             self.assertLessEqual(len(calls), 5)
             self.assertTrue(app_b._inbox_signal)
             self.assertEqual(app_b._ack_seq, 0)
@@ -7471,9 +7489,122 @@ class ReviewRegressionTests(unittest.TestCase):
                  mock.patch.object(app_b, "_consume_session_file", side_effect=fake_consume):
                 res = app_b._handle(("inbox", 1))
             self.assertEqual(res, "inbox")
+            self.assertGreaterEqual(len(calls), 1)
             self.assertLessEqual(len(calls), 5)
             self.assertTrue(app_b._inbox_signal)
             self.assertEqual(app_b._ack_seq, 0)
+
+    def test_round10_thematic_breaks_post_fence_typing_attack_sheet_and_code_masking(self):
+        # 1. Thematic breaks (***, ---, > ***) open blank/container boundaries for indented code & inline-code runs
+        for sample in (
+            ["Live[^7]", "***", "2.     literal [^7]", "", "[^7]: Authority."],
+            ["Live[^7]", "---", "    literal [^7]", "", "[^7]: Authority."],
+            ["Live[^7]", "> ***", ">     literal [^7]", "", "[^7]: Authority."],
+        ):
+            out_tb, map_tb, err_tb = lawnotes.renumber_footnotes_checked(sample)
+            self.assertEqual(map_tb, {7: 1})
+            self.assertIsNone(err_tb)
+            lit_idx = next(i for i, ln in enumerate(sample) if "literal" in ln)
+            self.assertEqual(out_tb[lit_idx], sample[lit_idx])
+
+        out_tq, map_tq, err_tq = lawnotes.renumber_footnotes_checked(
+            ["> stray `", "> ***", "> real [^7]", "", "[^7]: Authority."]
+        )
+        self.assertEqual(map_tq, {7: 1})
+        self.assertIsNone(err_tq)
+        self.assertEqual(out_tq[2], "> real [^1]")
+
+        # 2. Post-fence keystroke ('X') does not preempt a deadline-split fenced switch_tab command
+        pf_notes = tempfile.mkdtemp(dir=TMP)
+        pf_spool = tempfile.mkdtemp(dir=TMP)
+        note_a = os.path.join(pf_notes, "A.md")
+        note_b = os.path.join(pf_notes, "B.md")
+        with open(note_a, "w", encoding="utf-8") as fh:
+            fh.write("# Alpha\n")
+        with open(note_b, "w", encoding="utf-8") as fh:
+            fh.write("# Beta\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", pf_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", pf_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_pf = self._make_app(pf_notes)
+            app_pf.open(note_a)
+            app_pf.new_tab(note_b)
+            app_pf.switch_tab(0)
+            b_id = app_pf.tabs[1].id
+            with open(os.path.join(pf_spool, "fenced-000000000001-a.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "pin_tab", "id": b_id, "pinned": True}) + "\n")
+            with open(os.path.join(pf_spool, "fenced-000000000002-b.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "switch_tab", "id": b_id}) + "\n")
+
+            key_events = [("inbox", 2), "X", "\x11"]
+            clock = [1000.0]
+
+            def fake_mono_pf():
+                clock[0] += 0.060  # pass 1 reaches deadline so switch_tab waits for next inbox slice
+                return clock[0]
+
+            def fake_get_key():
+                return key_events.pop(0) if key_events else "\x11"
+
+            orig_handle = app_pf.handle
+
+            def test_handle(k):
+                if k == "\x11":
+                    return "quit"
+                return orig_handle(k)
+
+            with mock.patch.object(app_pf, "SESSION_MAX_FILES_PER_PASS", 1), \
+                 mock.patch.object(lawnotes, "write_running"), \
+                 mock.patch.object(lawnotes, "clear_running"), \
+                 mock.patch.object(lawnotes, "take_request", return_value=None), \
+                 mock.patch.object(lawnotes, "abbreviation_rejects", return_value=[]), \
+                 mock.patch.object(lawnotes.time, "monotonic", side_effect=fake_mono_pf), \
+                 mock.patch.object(app_pf, "draw"), \
+                 mock.patch.object(app_pf, "get_key", side_effect=fake_get_key), \
+                 mock.patch.object(app_pf, "handle", side_effect=test_handle), \
+                 mock.patch.object(app_pf, "safe_save", return_value=True), \
+                 mock.patch.object(app_pf.history, "snapshot"):
+                app_pf.run(path=note_a)
+
+            self.assertEqual(os.path.realpath(app_pf.buf.path), os.path.realpath(note_b))
+            tab_a = next(t for t in app_pf.tabs if os.path.realpath(t.pane.buf.path) == os.path.realpath(note_a))
+            tab_b = next(t for t in app_pf.tabs if os.path.realpath(t.pane.buf.path) == os.path.realpath(note_b))
+            self.assertIn("X", tab_b.pane.buf.lines[0])
+            self.assertNotIn("X", "\n".join(tab_a.pane.buf.lines))
+
+        # 3. --attack-sheet on missing single note exits non-zero
+        miss_notes = tempfile.mkdtemp(dir=TMP)
+        r_miss = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "lawnotes.py"), "--attack-sheet", "DoesNotExist.md"],
+            capture_output=True, text=True,
+            env={**os.environ, "LAWNOTES_DIR": miss_notes, "LAWNOTES_SPELL": "0"},
+            timeout=30,
+        )
+        self.assertEqual(r_miss.returncode, 1)
+        self.assertIn("note not found", r_miss.stderr.lower())
+
+        # 4. Authority Hub and IRAC skip fenced, indented, and inline-code citations
+        code_note = [
+            "## Problem: Negligence",
+            "### Issue",
+            "Does D owe a duty?",
+            "### Rule",
+            "Compare `Donoghue v Stevenson` or `Occupiers' Liability Act 1957`:",
+            "",
+            "    Caparo Industries v Dickman [1990] 2 AC 605",
+            "```",
+            "R v Brown [1994] 1 AC 212",
+            "```",
+            "### Application",
+            "Here D clearly owed C a duty on the facts.",
+            "### Conclusion",
+            "Liable.",
+        ]
+        hub = lawnotes.authority_hub_entries([("Note.md", "Note.md", code_note)])
+        self.assertEqual(hub["cases"], [])
+        self.assertEqual(hub["statutes"], [])
+        self.assertIn("Rule section cites no case or statute", [m[3] for m in lawnotes.irac_issues(code_note)])
 
 
 if __name__ == "__main__":

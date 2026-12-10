@@ -76,7 +76,6 @@ final class PTYSession {
         var size = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
         var master: Int32 = -1
         let pid = forkpty(&master, nil, nil, &size)
-        if pid < 0 { throw PTYError(description: "forkpty failed: \(String(cString: strerror(errno)))") }
         if pid == 0 {
             signal(SIGPIPE, SIG_DFL)
             var none = sigset_t()
@@ -86,6 +85,11 @@ final class PTYSession {
             execve(cPath, argv, envp)
             _exit(127)
         }
+        let savedErrno = errno
+        free(cPath)
+        for ptr in argv { free(ptr) }
+        for ptr in envp { free(ptr) }
+        if pid < 0 { throw PTYError(description: "forkpty failed: \(String(cString: strerror(savedErrno)))") }
         var t = termios()
         if tcgetattr(master, &t) == 0 { t.c_iflag |= tcflag_t(IUTF8); tcsetattr(master, TCSANOW, &t) }
 

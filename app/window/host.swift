@@ -34,6 +34,7 @@ final class EditorHost {
         let spaceKey: String
         let expectedLiveIDs: [String]
         let slotTokens: [String]
+        let commandSeq: UInt64
         let createdAt: Date
     }
     private var pendingReorder: PendingReorder?
@@ -91,18 +92,22 @@ final class EditorHost {
 
     func launch(_ space: Space, extraArguments: [String] = [], persistSelection: Bool = true) {
         guard state == .idle else { return }
+        let isTutorial = extraArguments.contains("--tutorial") || TabBook.key(space.folder) == TabBook.key(Self.tutorialFolder(environment: environment))
+        if !isTutorial, let refusal = singleInstanceRefusal(bridge) {
+            onSwitchBlocked(refusal)
+            return
+        }
         terminal.feed([0x1b, 0x63])               // a clean screen for the next editor
         openNote = nil
         reportSeen = false
         tabsReportSeen = false
         tabsAssembler.reset()
-        let isTutorial = extraArguments.contains("--tutorial") || TabBook.key(space.folder) == TabBook.key(Self.tutorialFolder(environment: environment))
         var note: [String] = extraArguments
         if note.isEmpty {
             let candidates = [!isTutorial ? store.savedTabEntries(space.name).active : nil, space.last]
             for candidate in candidates.compactMap({ $0 }) {
                 let path = space.folder + "/" + candidate
-                if Self.isRegularNoteFile(path) {
+                if Self.relative(path, in: space.folder) != nil && Self.isRegularNoteFile(path) {
                     note = [path]
                     break
                 }
@@ -191,6 +196,7 @@ final class EditorHost {
                 try? FileManager.default.removeItem(atPath: sessionDirPath)
                 sessionDirPath = ""
             }
+            let wasTutorial = runningTutorial
             if let r = running { remember(r) }
             runningTutorial = false
             pendingReorder = nil
@@ -202,6 +208,14 @@ final class EditorHost {
                 persistNextSelection = true
                 let target = nextArgs.contains("--tutorial") ? next : ((try? store.space(named: next.name)) ?? next)
                 launch(target, extraArguments: nextArgs, persistSelection: persist)
+                if state == .idle {
+                    if wasTutorial && !nextArgs.contains("--tutorial") {
+                        launchTutorial()
+                    } else {
+                        running = nil
+                        onEditorExit()
+                    }
+                }
             } else {
                 running = nil
                 onEditorExit()
@@ -214,6 +228,12 @@ final class EditorHost {
     /// Ask for another space. The editor in the way is asked to leave first; it saves on the way out.
     func switchTo(_ target: Space, force: Bool = false, extraArguments: [String] = [], persistSelection: Bool = true) {
         let targetIsTutorial = extraArguments.contains("--tutorial") || TabBook.key(target.folder) == TabBook.key(Self.tutorialFolder(environment: environment))
+        if !targetIsTutorial && (state == .idle || runningTutorial) {
+            if let refusal = singleInstanceRefusal(bridge) {
+                onSwitchBlocked(refusal)
+                return
+            }
+        }
         switch state {
         case .idle: launch(target, extraArguments: extraArguments, persistSelection: persistSelection)
         case .stopping:
@@ -349,16 +369,14 @@ final class EditorHost {
               let report = tabsAssembler.receive(decoded) else { return }
         tabsReportSeen = true
         reportSeen = true
-        if report.rejected == true {
-            pendingReorder = nil
-        }
         if let pending = pendingReorder {
             let reportIDs = report.tabs.map(\.id)
             if pending.spaceKey == tabs.current && pending.expectedLiveIDs == reportIDs {
                 tabs.applySlotOrder(pending.slotTokens)
                 pendingReorder = nil
             } else if pending.spaceKey != tabs.current || Set(pending.expectedLiveIDs) != Set(reportIDs)
-                || Date().timeIntervalSince(pending.createdAt) > 2.0 {
+                || Date().timeIntervalSince(pending.createdAt) > 2.0
+                || (report.rejected == true && ackReady(pending.commandSeq, in: report)) {
                 pendingReorder = nil
             }
         }
@@ -435,7 +453,9 @@ final class EditorHost {
         if restored.insert(space.name).inserted {
             let saved = store.savedTabEntries(space.name)
             tabs.load(space: space.name, entries: saved.entries.map { (space.folder + "/" + $0.path, $0.pinned) },
-                      active: saved.active.map { space.folder + "/" + $0 }) { Self.isRegularNoteFile($0) }
+                      active: saved.active.map { space.folder + "/" + $0 }) {
+                Self.relative($0, in: space.folder) != nil && Self.isRegularNoteFile($0)
+            }
         }
         tabs.detachLiveIDs()
         onTabsChanged()
@@ -487,8 +507,8 @@ final class EditorHost {
         pendingCloseOthers = nil
         if state == .running && !entry.id.isEmpty {
             var payload: [String: Any] = ["cmd": "close_tab", "id": entry.id]
-            if let nextDormant = tabs.list.tabs.first(where: {
-                $0.id.isEmpty && $0.key != entry.key && Self.isRegularNoteFile($0.path)
+            if let folder = running?.folder, let nextDormant = tabs.list.tabs.first(where: {
+                $0.id.isEmpty && $0.key != entry.key && Self.relative($0.path, in: folder) != nil && Self.isRegularNoteFile($0.path)
             }) {
                 payload["fallback_path"] = nextDormant.path
                 payload["fallback_pinned"] = nextDormant.pinned
@@ -551,13 +571,15 @@ final class EditorHost {
             if newLiveIdx != oldLiveIdx, let liveIdx = newLiveIdx {
                 let expectedLiveIDs = simulated.filter { !$0.id.isEmpty }.map(\.id)
                 let slotTokens = simulated.map { $0.id.isEmpty ? "key:" + $0.key : "id:" + $0.id }
-                pendingReorder = PendingReorder(
-                    spaceKey: tabs.current,
-                    expectedLiveIDs: expectedLiveIDs,
-                    slotTokens: slotTokens,
-                    createdAt: Date()
-                )
-                sendSessionCommand(["cmd": "reorder_tab", "id": entry.id, "index": liveIdx])
+                if let commandSeq = sendSessionCommand(["cmd": "reorder_tab", "id": entry.id, "index": liveIdx]) {
+                    pendingReorder = PendingReorder(
+                        spaceKey: tabs.current,
+                        expectedLiveIDs: expectedLiveIDs,
+                        slotTokens: slotTokens,
+                        commandSeq: commandSeq,
+                        createdAt: Date()
+                    )
+                }
                 return
             }
         }
