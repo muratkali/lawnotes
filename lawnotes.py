@@ -5029,17 +5029,26 @@ class App:
                 self.tutorial.mark(ev)
 
     def _safe_read_spool(self, fpath, label):
+        self._last_spool_transient_error = False
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(fpath, flags)
+        except FileNotFoundError:
+            return None
         except OSError as e:
             if e.errno == errno.ELOOP:
                 log(f"session cmd symlink skipped ({label})")
+            else:
+                self._last_spool_transient_error = True
             return None
         raw_parts = []
         total = 0
         try:
-            st = os.fstat(fd)
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                self._last_spool_transient_error = True
+                return None
             if not stat.S_ISREG(st.st_mode):
                 log(f"session cmd non-regular file skipped ({label})")
                 return None
@@ -5049,6 +5058,7 @@ class App:
                 except OSError as e:
                     if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                         continue
+                    self._last_spool_transient_error = True
                     return None
                 if not chunk:
                     break
@@ -5068,6 +5078,25 @@ class App:
         except UnicodeDecodeError as e:
             log(f"session cmd bad utf-8 ({label}): {e}")
             return None
+
+    def _remove_spool_file(self, fpath, name):
+        done = getattr(self, "_done_spool_names", None)
+        if done is None:
+            done = set()
+            self._done_spool_names = done
+        try:
+            os.remove(fpath)
+            done.discard(name)
+            return True
+        except FileNotFoundError:
+            done.discard(name)
+            return True
+        except OSError as e:
+            if len(done) >= 4096:
+                done.clear()
+            done.add(name)
+            log(f"session spool remove deferred ({name}): {e}")
+            return False
 
     def _parse_chunk_unbounded(self, text):
         stripped = text.strip()
@@ -5126,6 +5155,10 @@ class App:
                         name = entry.name
                         if not name.endswith(".json") or name.startswith("."):
                             continue
+                        done = getattr(self, "_done_spool_names", None)
+                        if done and name in done:
+                            self._remove_spool_file(entry.path, name)
+                            continue
                         m = self._SESSION_FENCED_RE.match(name)
                         if m:
                             seq = int(m.group(1))
@@ -5146,13 +5179,11 @@ class App:
                 eligible = eligible[:self.SESSION_MAX_FILES_PER_PASS]
                 self._inbox_signal = True
             for _, fpath, name in eligible:
-                try:
-                    text = self._safe_read_spool(fpath, name)
-                finally:
-                    try:
-                        os.remove(fpath)
-                    except OSError:
-                        pass
+                text = self._safe_read_spool(fpath, name)
+                if getattr(self, "_last_spool_transient_error", False):
+                    self._spool_scan_error = True
+                    break
+                self._remove_spool_file(fpath, name)
                 if text is not None:
                     chunks.append(text)
             return chunks
@@ -5229,6 +5260,7 @@ class App:
                 self._spool_sweeping = False
                 self._spool_overflow = False
                 self._spool_scan_error = False
+                self._done_spool_names = set()
                 self._spool_sweep_cap = None
                 self._scan_cursor = 0
             backlog = getattr(self, "_spool_backlog", None)
@@ -5260,6 +5292,10 @@ class App:
                                 break
                             name = entry.name
                             if not name.endswith(".json") or name.startswith("."):
+                                continue
+                            done = getattr(self, "_done_spool_names", None)
+                            if done and name in done:
+                                self._remove_spool_file(entry.path, name)
                                 continue
                             m = self._SESSION_FENCED_RE.match(name)
                             if m:
@@ -5319,10 +5355,7 @@ class App:
             batch = sorted(backlog.values(), key=lambda item: item[0])[:self.SESSION_MAX_FILES_PER_PASS]
             if discard:
                 for _, fpath, name in batch:
-                    try:
-                        os.remove(fpath)
-                    except OSError:
-                        pass
+                    self._remove_spool_file(fpath, name)
                     backlog.pop(name, None)
                 if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                     self._inbox_signal = True
@@ -5333,12 +5366,16 @@ class App:
             for sort_key, fpath, name in batch:
                 file_seq = sort_key[0] if sort_key[0] > 0 else 0
                 text = self._safe_read_spool(fpath, name)
+                if getattr(self, "_last_spool_transient_error", False):
+                    backlog.clear()
+                    self._scan_cursor = 0
+                    self._spool_sweeping = False
+                    self._spool_overflow = False
+                    self._spool_scan_error = True
+                    break
                 if text is None:
                     had_any = True
-                    try:
-                        os.remove(fpath)
-                    except OSError:
-                        pass
+                    self._remove_spool_file(fpath, name)
                     backlog.pop(name, None)
                     continue
                 file_cmds = self._parse_chunk_unbounded(text)
@@ -5367,16 +5404,12 @@ class App:
                         )
                     except (OSError, RecursionError, ValueError, TypeError) as e:
                         log(f"session spool rewrite failed for {name}: {e}")
-                        with contextlib.suppress(OSError):
-                            os.remove(fpath)
+                        self._remove_spool_file(fpath, name)
                         backlog.pop(name, None)
                     break
                 cmds.extend(file_cmds)
                 cmd_seqs.extend([file_seq] * len(file_cmds))
-                try:
-                    os.remove(fpath)
-                except OSError:
-                    pass
+                self._remove_spool_file(fpath, name)
                 backlog.pop(name, None)
             if (backlog or getattr(self, "_spool_overflow", False)) and signal_more:
                 self._inbox_signal = True

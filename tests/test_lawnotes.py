@@ -8002,6 +8002,108 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(app_cap.exit_reason, "quit with ^Q")
             self.assertEqual(len(key_calls), 1)
 
+    def test_round14_read_eio_barrier_unlink_no_replay_and_leading_bad_cmd(self):
+        # 1. Transient os.open / os.fstat EIO on spool read leaves file intact & holds _ack_seq
+        rd_notes = tempfile.mkdtemp(dir=TMP)
+        rd_spool = tempfile.mkdtemp(dir=TMP)
+        note_a = os.path.join(rd_notes, "A.md")
+        note_b = os.path.join(rd_notes, "B.md")
+        for p, title in ((note_a, "# A\n"), (note_b, "# B\n")):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(title)
+        f2 = os.path.join(rd_spool, "fenced-000000000002-open.json")
+        with open(f2, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "open", "path": note_b}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", rd_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", rd_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_rd = self._make_app(rd_notes)
+            app_rd.open(note_a)
+            app_rd._ack_seq = 1
+            app_rd._max_seen_fence_seq = 1
+            real_open = os.open
+
+            def eio_open(path, flags, *a, **kw):
+                if path == f2:
+                    raise OSError(errno.EIO, "transient read err")
+                return real_open(path, flags, *a, **kw)
+
+            with mock.patch.object(lawnotes.os, "open", side_effect=eio_open):
+                app_rd._consume_session_until_idle(max_seq=2)
+                self.assertTrue(app_rd._spool_scan_error)
+                self.assertEqual(app_rd._ack_seq, 1)
+                self.assertTrue(os.path.exists(f2))
+
+            with mock.patch.object(lawnotes.os, "fstat", side_effect=OSError(errno.EIO, "fstat err")):
+                app_rd._consume_session_until_idle(max_seq=2)
+                self.assertTrue(app_rd._spool_scan_error)
+                self.assertEqual(app_rd._ack_seq, 1)
+                self.assertTrue(os.path.exists(f2))
+
+            app_rd._consume_session_until_idle(max_seq=2)
+            self.assertFalse(app_rd._spool_scan_error)
+            self.assertEqual(app_rd._ack_seq, 2)
+            self.assertFalse(os.path.exists(f2))
+            self.assertEqual(os.path.realpath(app_rd.buf.path), os.path.realpath(note_b))
+
+        # 2. Failed os.remove after consuming fenced command does not replay it on next poll
+        rp_notes = tempfile.mkdtemp(dir=TMP)
+        rp_spool = tempfile.mkdtemp(dir=TMP)
+        rp_a = os.path.join(rp_notes, "A.md")
+        with open(rp_a, "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", rp_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", rp_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_rp = self._make_app(rp_notes)
+            app_rp.open(rp_a)
+            f_dup = os.path.join(rp_spool, "fenced-000000000001-dup.json")
+            with open(f_dup, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "duplicate_tab", "id": app_rp.tabs[0].id}) + "\n")
+            real_rm = os.remove
+
+            def flaky_rm(path):
+                if path == f_dup:
+                    raise OSError(errno.EIO, "unlink failed")
+                return real_rm(path)
+
+            with mock.patch.object(lawnotes.os, "remove", side_effect=flaky_rm):
+                app_rp._consume_session_until_idle(max_seq=1)
+                self.assertEqual(len(app_rp.tabs), 2)
+                app_rp._consume_session_until_idle(max_seq=1)
+                self.assertEqual(len(app_rp.tabs), 2)
+            # Once os.remove recovers, stale file is swept without replaying
+            app_rp._consume_session_until_idle(max_seq=1)
+            self.assertEqual(len(app_rp.tabs), 2)
+            self.assertFalse(os.path.exists(f_dup))
+
+        # 3. Leading non-string cmd {"cmd": ["bad"]} before switch_tab in modal batch does not fail
+        ld_notes = tempfile.mkdtemp(dir=TMP)
+        ld_spool = tempfile.mkdtemp(dir=TMP)
+        for nm in ("A.md", "B.md"):
+            with open(os.path.join(ld_notes, nm), "w", encoding="utf-8") as fh:
+                fh.write(f"# {nm}\n")
+        with open(os.path.join(ld_spool, "fenced-000000000004-lead.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmds": [
+                {"cmd": ["bad"]},
+                {"cmd": "reorder_tab", "path": os.path.join(ld_notes, "A.md"), "index": 0},
+                {"cmd": "switch_tab", "path": os.path.join(ld_notes, "B.md")},
+            ]}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", ld_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", ld_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_ld = self._make_app(ld_notes)
+            app_ld.open(os.path.join(ld_notes, "A.md"))
+            app_ld.new_tab(os.path.join(ld_notes, "B.md"))
+            kept = app_ld._drain_modal_inbox(allow_nav=True, max_seq=4)
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]["cmd"], "switch_tab")
+            self.assertEqual(app_ld._rejected_seqs, {"reorder_tab": 4})
+
 
 if __name__ == "__main__":
     unittest.main()

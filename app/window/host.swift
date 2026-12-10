@@ -211,7 +211,8 @@ final class EditorHost {
                 if state == .idle {
                     if wasTutorial && !nextArgs.contains("--tutorial") {
                         launchTutorial()
-                    } else {
+                    }
+                    if state == .idle {
                         running = nil
                         onEditorExit()
                     }
@@ -588,6 +589,7 @@ final class EditorHost {
                 return
             }
         }
+        pendingReorder = nil
         tabs.reorder(idOrPath, to: destinationIndex)
         saveTabs()
         onTabsChanged()

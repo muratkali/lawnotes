@@ -41,6 +41,7 @@ struct TabsReport: Codable, Equatable, Sendable {
         case rejectedSeqs = "rejected_seqs"
     }
 
+    /// Compare against `rejected_seqs` when present; valid because `EditorHost` keeps at most one in-flight command per kind (`pendingReorder` / `pendingCloseOthers`).
     func wasRejected(_ cmd: String, commandSeq: UInt64? = nil) -> Bool {
         guard rejected == true else { return false }
         if let seqs = rejectedSeqs, !seqs.isEmpty {
