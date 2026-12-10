@@ -8104,6 +8104,132 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(kept[0]["cmd"], "switch_tab")
             self.assertEqual(app_ld._rejected_seqs, {"reorder_tab": 4})
 
+    def test_round15_eof_cleanup_cap_singlefile_and_batch_rewrite(self):
+        # 1. Paginated scan defers _done_spool_names unlink until EOF so later commands are not skipped/acked early
+        ef_notes = tempfile.mkdtemp(dir=TMP)
+        ef_spool = tempfile.mkdtemp(dir=TMP)
+        note_a = os.path.join(ef_notes, "A.md")
+        note_b = os.path.join(ef_notes, "B.md")
+        for p, title in ((note_a, "# A\n"), (note_b, "# B\n")):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(title)
+        f_done = os.path.join(ef_spool, "fenced-000000000001-done.json")
+        f_two = os.path.join(ef_spool, "fenced-000000000002-two.json")
+        with open(f_done, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "pin_tab", "pinned": True}) + "\n")
+        with open(f_two, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "open", "path": note_b}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", ef_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", ef_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_ef = self._make_app(ef_notes)
+            app_ef.open(note_a)
+            app_ef._spool_dir = ef_spool
+            app_ef._done_spool_names = {"fenced-000000000001-done.json"}
+            e_done = mock.MagicMock(name="fenced-000000000001-done.json", path=f_done)
+            e_done.name = "fenced-000000000001-done.json"
+            e_mid = mock.MagicMock(name="mid.tmp", path=os.path.join(ef_spool, "mid.tmp"))
+            e_mid.name = "mid.tmp"
+            e_two = mock.MagicMock(name="fenced-000000000002-two.json", path=f_two)
+            e_two.name = "fenced-000000000002-two.json"
+            disk = [e_done, e_mid, e_two]
+            real_rm = os.remove
+
+            def list_scandir(_p):
+                return contextlib.nullcontext(iter(list(disk)))
+
+            def sync_rm(path):
+                nonlocal disk
+                disk = [e for e in disk if e.path != path]
+                real_rm(path)
+
+            app_ef.SESSION_MAX_SCAN_ENTRIES = 1
+            with mock.patch.object(lawnotes.os, "scandir", side_effect=list_scandir), \
+                 mock.patch.object(lawnotes.os, "remove", side_effect=sync_rm):
+                app_ef._consume_session_until_idle(max_seq=2)
+            self.assertEqual(os.path.realpath(app_ef.buf.path), os.path.realpath(note_b))
+            self.assertEqual(app_ef._ack_seq, 2)
+            self.assertFalse(os.path.exists(f_done))
+
+            # 2. 4,096 failed unlink cap retains all markers (never replays or clears them) and holds ack
+            f_extra = os.path.join(ef_spool, "fenced-000000000003-keep.json")
+            with open(f_extra, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "duplicate_tab", "id": app_ef.tabs[0].id}) + "\n")
+            app_ef._done_spool_names = {f"fenced-{i:012d}-x.json" for i in range(4096)}
+            app_ef._remove_defer_logged = set()
+            app_ef.SESSION_MAX_SCAN_ENTRIES = 100
+            with mock.patch.object(lawnotes.os, "remove", side_effect=OSError(errno.EIO, "sticky")):
+                app_ef._consume_session_until_idle(max_seq=3)
+            self.assertEqual(len(app_ef._done_spool_names), 4096)
+            self.assertTrue(app_ef._spool_scan_error)
+            self.assertEqual(app_ef._ack_seq, 2)
+            self.assertEqual(len(app_ef.tabs), 1)
+
+        # 3. Legacy single-file SESSION_FILE retains .taking.<pid> on transient EIO and retries cleanly
+        sf_notes = tempfile.mkdtemp(dir=TMP)
+        sf_a = os.path.join(sf_notes, "A.md")
+        sf_b = os.path.join(sf_notes, "B.md")
+        for p, title in ((sf_a, "# A\n"), (sf_b, "# B\n")):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(title)
+        sf_file = os.path.join(tempfile.mkdtemp(dir=TMP), "session.json")
+        with open(sf_file, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmd": "open", "path": sf_b}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", sf_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", sf_file), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_sf = self._make_app(sf_notes)
+            app_sf.open(sf_a)
+            real_open = os.open
+            taking_path = f"{sf_file}.taking.{os.getpid()}"
+
+            def eio_taking(path, flags, *a, **kw):
+                if path == taking_path:
+                    raise OSError(errno.EIO, "transient single-file read err")
+                return real_open(path, flags, *a, **kw)
+
+            with mock.patch.object(lawnotes.os, "open", side_effect=eio_taking):
+                app_sf._consume_session_until_idle(max_seq=1)
+            self.assertTrue(app_sf._spool_scan_error)
+            self.assertEqual(app_sf._ack_seq, 0)
+            self.assertTrue(os.path.exists(taking_path))
+            app_sf._consume_session_until_idle(max_seq=1)
+            self.assertFalse(app_sf._spool_scan_error)
+            self.assertEqual(app_sf._ack_seq, 1)
+            self.assertEqual(os.path.realpath(app_sf.buf.path), os.path.realpath(sf_b))
+            self.assertFalse(os.path.exists(taking_path))
+
+        # 4. Batched >64 cmd rewrite preserves original file and holds head+ack on transient OSError
+        bw_notes = tempfile.mkdtemp(dir=TMP)
+        bw_spool = tempfile.mkdtemp(dir=TMP)
+        bw_a = os.path.join(bw_notes, "A.md")
+        with open(bw_a, "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        f_bw = os.path.join(bw_spool, "fenced-000000000001-batch.json")
+        with open(f_bw, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cmds": [{"cmd": "pin_tab", "pinned": i % 2 == 1} for i in range(65)]}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", bw_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", bw_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_bw = self._make_app(bw_notes)
+            app_bw.open(bw_a)
+            ran = []
+            app_bw._run_session_cmd = lambda c: ran.append(c)
+            with mock.patch.object(lawnotes, "_atomic_write_text", side_effect=OSError(errno.EIO, "rewrite eio")):
+                app_bw._consume_session_until_idle(max_seq=1)
+            self.assertTrue(app_bw._spool_scan_error)
+            self.assertEqual(app_bw._ack_seq, 0)
+            self.assertEqual(len(ran), 0)
+            self.assertTrue(os.path.exists(f_bw))
+            app_bw._consume_session_until_idle(max_seq=1)
+            self.assertFalse(app_bw._spool_scan_error)
+            self.assertEqual(app_bw._ack_seq, 1)
+            self.assertEqual(len(ran), 65)
+            self.assertFalse(os.path.exists(f_bw))
+
 
 if __name__ == "__main__":
     unittest.main()

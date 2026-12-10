@@ -5084,18 +5084,24 @@ class App:
         if done is None:
             done = set()
             self._done_spool_names = done
+        logged = getattr(self, "_remove_defer_logged", None)
+        if logged is None:
+            logged = set()
+            self._remove_defer_logged = logged
         try:
             os.remove(fpath)
             done.discard(name)
+            logged.discard(name)
             return True
         except FileNotFoundError:
             done.discard(name)
+            logged.discard(name)
             return True
         except OSError as e:
-            if len(done) >= 4096:
-                done.clear()
             done.add(name)
-            log(f"session spool remove deferred ({name}): {e}")
+            if name not in logged:
+                logged.add(name)
+                log(f"session spool remove deferred ({name}): {e}")
             return False
 
     def _parse_chunk_unbounded(self, text):
@@ -5136,13 +5142,24 @@ class App:
         try:
             root_st = os.stat(SESSION_FILE)
         except FileNotFoundError:
-            self._spool_scan_error = False
-            return []
+            root_st = None
         except OSError:
             self._spool_scan_error = True
             return []
-        if stat.S_ISDIR(root_st.st_mode):
+        if root_st is not None and stat.S_ISDIR(root_st.st_mode):
+            if SESSION_FILE != getattr(self, "_spool_dir", None):
+                self._spool_dir = SESSION_FILE
+                self._spool_backlog = {}
+                self._spool_sweeping = False
+                self._spool_overflow = False
+                self._spool_scan_error = False
+                self._done_spool_names = set()
+                self._remove_defer_logged = set()
+                self._stale_done_scan = []
+                self._spool_sweep_cap = None
+                self._scan_cursor = 0
             eligible = []
+            stale_done = []
             scanned = 0
             truncated_scan = False
             try:
@@ -5157,7 +5174,7 @@ class App:
                             continue
                         done = getattr(self, "_done_spool_names", None)
                         if done and name in done:
-                            self._remove_spool_file(entry.path, name)
+                            stale_done.append((entry.path, name))
                             continue
                         m = self._SESSION_FENCED_RE.match(name)
                         if m:
@@ -5169,6 +5186,13 @@ class App:
                             seq = int(sm.group(1)) if sm else -1
                             eligible.append(((seq, 0, name), entry.path, name))
             except OSError:
+                self._spool_scan_error = True
+                return []
+            if not truncated_scan:
+                for p, nm in stale_done:
+                    self._remove_spool_file(p, nm)
+            done = getattr(self, "_done_spool_names", None)
+            if done and len(done) >= 4096:
                 self._spool_scan_error = True
                 return []
             self._spool_scan_error = False
@@ -5187,34 +5211,52 @@ class App:
                 if text is not None:
                     chunks.append(text)
             return chunks
-        try:
-            st = os.lstat(SESSION_FILE)
-        except FileNotFoundError:
-            self._spool_scan_error = False
-            return []
-        except OSError:
-            self._spool_scan_error = True
-            return []
-        if not stat.S_ISREG(st.st_mode):
-            self._spool_scan_error = False
-            log("session cmd non-regular file skipped")
-            return []
         taking = f"{SESSION_FILE}.taking.{os.getpid()}"
+        have_taking = False
         try:
-            os.replace(SESSION_FILE, taking)
+            taking_st = os.lstat(taking)
+            if stat.S_ISREG(taking_st.st_mode):
+                have_taking = True
+            else:
+                try:
+                    os.remove(taking)
+                except OSError:
+                    self._spool_scan_error = True
+                    return []
         except FileNotFoundError:
-            self._spool_scan_error = False
-            return []
+            have_taking = False
         except OSError:
             self._spool_scan_error = True
             return []
-        try:
-            text = self._safe_read_spool(taking, os.path.basename(SESSION_FILE))
-        finally:
+        if not have_taking:
             try:
-                os.remove(taking)
+                st = os.lstat(SESSION_FILE)
+            except FileNotFoundError:
+                self._spool_scan_error = False
+                return []
             except OSError:
-                pass
+                self._spool_scan_error = True
+                return []
+            if not stat.S_ISREG(st.st_mode):
+                self._spool_scan_error = False
+                log("session cmd non-regular file skipped")
+                return []
+            try:
+                os.replace(SESSION_FILE, taking)
+            except FileNotFoundError:
+                self._spool_scan_error = False
+                return []
+            except OSError:
+                self._spool_scan_error = True
+                return []
+        text = self._safe_read_spool(taking, os.path.basename(SESSION_FILE))
+        if getattr(self, "_last_spool_transient_error", False):
+            self._spool_scan_error = True
+            return []
+        try:
+            os.remove(taking)
+        except OSError:
+            pass
         self._spool_scan_error = False
         return [text] if text is not None else []
 
@@ -5242,18 +5284,20 @@ class App:
         try:
             root_st = os.stat(SESSION_FILE)
         except FileNotFoundError:
-            self._spool_scan_error = False
-            return _ret(False, [])
+            root_st = None
         except OSError:
             backlog = getattr(self, "_spool_backlog", None)
             if isinstance(backlog, dict):
                 backlog.clear()
+            stale_done = getattr(self, "_stale_done_scan", None)
+            if isinstance(stale_done, list):
+                stale_done.clear()
             self._scan_cursor = 0
             self._spool_sweeping = False
             self._spool_overflow = False
             self._spool_scan_error = True
             return _ret(False, [])
-        if stat.S_ISDIR(root_st.st_mode):
+        if root_st is not None and stat.S_ISDIR(root_st.st_mode):
             if SESSION_FILE != getattr(self, "_spool_dir", None):
                 self._spool_dir = SESSION_FILE
                 self._spool_backlog = {}
@@ -5261,22 +5305,30 @@ class App:
                 self._spool_overflow = False
                 self._spool_scan_error = False
                 self._done_spool_names = set()
+                self._remove_defer_logged = set()
+                self._stale_done_scan = []
                 self._spool_sweep_cap = None
                 self._scan_cursor = 0
             backlog = getattr(self, "_spool_backlog", None)
             if backlog is None:
                 backlog = {}
                 self._spool_backlog = backlog
+            stale_done = getattr(self, "_stale_done_scan", None)
+            if stale_done is None:
+                stale_done = []
+                self._stale_done_scan = stale_done
             if getattr(self, "_spool_sweep_cap", None) != fence_cap:
                 if getattr(self, "_spool_sweeping", False) or backlog:
                     self._scan_cursor = 0
                     self._spool_sweeping = False
                     backlog.clear()
+                    stale_done.clear()
                     self._spool_overflow = False
                 self._spool_sweep_cap = fence_cap
 
             def _scan_spool(skip_first):
                 found = []
+                page_stale = []
                 skipped = 0
                 inspected = 0
                 reached_eof = True
@@ -5295,7 +5347,7 @@ class App:
                                 continue
                             done = getattr(self, "_done_spool_names", None)
                             if done and name in done:
-                                self._remove_spool_file(entry.path, name)
+                                page_stale.append((entry.path, name))
                                 continue
                             m = self._SESSION_FENCED_RE.match(name)
                             if m:
@@ -5307,8 +5359,8 @@ class App:
                                 seq = int(sm.group(1)) if sm else -1
                                 found.append(((seq, 0, name), entry.path, name))
                 except OSError:
-                    return None, True
-                return found, reached_eof
+                    return None, True, []
+                return found, reached_eof, page_stale
 
             def _record_scanned(entries):
                 for item in entries:
@@ -5326,21 +5378,36 @@ class App:
                 if start_cursor == 0:
                     self._spool_sweep_cap = fence_cap
                     self._spool_overflow = False
-                found, reached_eof = _scan_spool(start_cursor)
+                    stale_done.clear()
+                found, reached_eof, page_stale = _scan_spool(start_cursor)
                 if found is None:
                     backlog.clear()
+                    stale_done.clear()
                     self._scan_cursor = 0
                     self._spool_sweeping = False
                     self._spool_overflow = False
                     self._spool_scan_error = True
                     return _ret(False, [])
                 _record_scanned(found)
+                stale_done.extend(page_stale)
                 if not reached_eof:
                     self._scan_cursor = start_cursor + self.SESSION_MAX_SCAN_ENTRIES
                     self._spool_sweeping = True
                     self._inbox_scan_progressed = True
                     if signal_more:
                         self._inbox_signal = True
+                    return _ret(False, [])
+                if stale_done:
+                    for stale_path, stale_name in stale_done:
+                        self._remove_spool_file(stale_path, stale_name)
+                    stale_done.clear()
+                done = getattr(self, "_done_spool_names", None)
+                if done and len(done) >= 4096:
+                    backlog.clear()
+                    self._scan_cursor = 0
+                    self._spool_sweeping = False
+                    self._spool_overflow = False
+                    self._spool_scan_error = True
                     return _ret(False, [])
                 self._scan_cursor = 0
                 self._spool_sweeping = False
@@ -5381,13 +5448,9 @@ class App:
                 file_cmds = self._parse_chunk_unbounded(text)
                 if cmds and len(cmds) + len(file_cmds) > self.SESSION_MAX_CMDS_PER_PASS:
                     break
-                had_any = True
                 if not cmds and len(file_cmds) > self.SESSION_MAX_CMDS_PER_PASS:
                     head = file_cmds[:self.SESSION_MAX_CMDS_PER_PASS]
                     tail = file_cmds[self.SESSION_MAX_CMDS_PER_PASS:]
-                    log(f"session cmd pass deferred {len(tail)} of {len(file_cmds)} cmds in {name}")
-                    cmds.extend(head)
-                    cmd_seqs.extend([file_seq] * len(head))
                     try:
                         rem_text = json.dumps({"cmds": tail}, ensure_ascii=False, separators=(",", ":")) + "\n"
                         try:
@@ -5402,11 +5465,28 @@ class App:
                             mode=0o600,
                             fsync=False,
                         )
-                    except (OSError, RecursionError, ValueError, TypeError) as e:
+                    except OSError as e:
+                        log(f"session spool rewrite deferred for {name}: {e}")
+                        backlog.clear()
+                        self._scan_cursor = 0
+                        self._spool_sweeping = False
+                        self._spool_overflow = False
+                        self._spool_scan_error = True
+                        break
+                    except (RecursionError, ValueError, TypeError) as e:
                         log(f"session spool rewrite failed for {name}: {e}")
                         self._remove_spool_file(fpath, name)
                         backlog.pop(name, None)
+                        had_any = True
+                        cmds.extend(head)
+                        cmd_seqs.extend([file_seq] * len(head))
+                        break
+                    log(f"session cmd pass deferred {len(tail)} of {len(file_cmds)} cmds in {name}")
+                    had_any = True
+                    cmds.extend(head)
+                    cmd_seqs.extend([file_seq] * len(head))
                     break
+                had_any = True
                 cmds.extend(file_cmds)
                 cmd_seqs.extend([file_seq] * len(file_cmds))
                 self._remove_spool_file(fpath, name)
