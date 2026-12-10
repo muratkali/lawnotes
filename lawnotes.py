@@ -1046,8 +1046,8 @@ def _fn_def_opens_fence(line):
     return opened
 
 
-def _code_masks(lines):
-    """Return (code_mask, fn_fence_mask, fence_only_mask) with unified container-aware fence/list scoping."""
+def _code_and_break_masks(lines):
+    """Return (code_mask, fn_fence_mask, fence_only_mask, block_break_mask) with unified container-aware scoping."""
 
     def _match_containers(expanded_line, containers):
         cur = expanded_line
@@ -1073,6 +1073,7 @@ def _code_masks(lines):
     mask = [False] * n
     fn_fence_mask = [False] * n
     fence_only_mask = [False] * n
+    block_break_mask = [False] * n
     fence = None  # (char, length, inside_fn_cont, containers)
     in_fn_def = False
     containers = []  # inside active scope (after outer 4-space fn indent when in_fn_def is True)
@@ -1231,7 +1232,10 @@ def _code_masks(lines):
             continue
         if added:
             containers.extend(added)
-            if not tail.strip() or _ATX_HEADING_RE.match(tail) or _THEMATIC_BREAK_RE.match(tail):
+            if not tail.strip():
+                prev_blank = True
+            elif _ATX_HEADING_RE.match(tail) or _THEMATIC_BREAK_RE.match(tail):
+                block_break_mask[i] = True
                 prev_blank = True
             elif len(tail) - len(tail.lstrip(" ")) >= 4:
                 in_indented_code = True
@@ -1246,11 +1250,17 @@ def _code_masks(lines):
             mask[i] = True
             prev_blank = False
         elif _ATX_HEADING_RE.match(cur) or _THEMATIC_BREAK_RE.match(cur):
+            block_break_mask[i] = True
             prev_blank = True
         else:
             prev_blank = False
 
-    return mask, fn_fence_mask, fence_only_mask
+    return mask, fn_fence_mask, fence_only_mask, block_break_mask
+
+
+def _code_masks(lines):
+    """Return (code_mask, fn_fence_mask, fence_only_mask) with unified container-aware fence/list scoping."""
+    return _code_and_break_masks(lines)[:3]
 
 
 def _code_and_fn_fence_masks(lines):
@@ -1296,8 +1306,8 @@ def _mask_footnote_text(line):
     return _mask_footnote_escapes_and_comments(_mask_code_and_comments(line))
 
 
-def _mask_footnote_lines(lines, code_mask):
-    """Mask multiline paragraph inline code spans, // comments, and escaped brackets/parens per line."""
+def _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=None):
+    """Mask multiline paragraph inline code spans and // comments per line, preserving offsets."""
     n = len(lines)
     out = [""] * n
     fn_start_re = re.compile(r"^[ \t]{0,3}\[\^\d+\]:")
@@ -1353,7 +1363,7 @@ def _mask_footnote_lines(lines, code_mask):
                     chars[k] = " "
             pos = stop
         for idx, masked_line in zip(run, "".join(chars).split("\n")):
-            out[idx] = _mask_footnote_escapes_and_comments(masked_line)
+            out[idx] = masked_line
 
     bq_line_re = re.compile(r"[ \t]*>[ \t]?")
     run = []
@@ -1368,6 +1378,11 @@ def _mask_footnote_lines(lines, code_mask):
             depth += 1
             pos = bm.end()
         rest = line[pos:]
+        is_break = (
+            block_break_mask[i]
+            if block_break_mask is not None
+            else bool(_ATX_HEADING_RE.match(rest) or _THEMATIC_BREAK_RE.match(rest.expandtabs(4)))
+        )
         if code_mask[i]:
             _flush(run)
             run = []
@@ -1377,8 +1392,8 @@ def _mask_footnote_lines(lines, code_mask):
             _flush(run)
             run = []
             run_depth = depth
-            out[i] = _mask_footnote_escapes_and_comments(line)
-        elif _ATX_HEADING_RE.match(rest) or _THEMATIC_BREAK_RE.match(rest.expandtabs(4)):
+            out[i] = line
+        elif is_break:
             _flush(run)
             run = []
             run_depth = depth
@@ -1396,6 +1411,17 @@ def _mask_footnote_lines(lines, code_mask):
             run.append(i)
     _flush(run)
     return out
+
+
+def _mask_footnote_lines(lines, code_mask, block_break_mask=None):
+    """Mask multiline paragraph inline code spans, // comments, and escaped brackets/parens per line."""
+    if block_break_mask is None:
+        block_break_mask = _code_and_break_masks(lines)[3]
+    masked = _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=block_break_mask)
+    return [
+        " " * len(lines[i]) if code_mask[i] else _mask_footnote_escapes_and_comments(masked[i])
+        for i in range(len(lines))
+    ]
 
 
 _FN_REF_RE = re.compile(r"\[\^(\d+)\]")
@@ -2914,11 +2940,12 @@ def authority_hub_entries(notes):
     cases = {}
     statutes = {}
     for path, rel, lines in notes:
-        code_mask = _code_line_mask(lines)
+        code_mask, _, _, block_break_mask = _code_and_break_masks(lines)
+        masked_lines = _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=block_break_mask)
         for i, line in enumerate(lines):
             if code_mask[i]:
                 continue
-            clean = _mask_code_and_comments(line)
+            clean = masked_lines[i]
             for m in CASE_RE.finditer(clean):
                 name = re.sub(r"\bv\.(?=\s)", "v", " ".join(m.group().split()))
                 key = name.lower().replace("’", "'")
@@ -2970,7 +2997,8 @@ def irac_issues(lines):
     stage_re = re.compile(r"^(?:#{1,6}\s+|[-*]\s+\*\*|\*\*)(Issue|Rule|Application|Conclusion)\b", re.I)
     heading_stage_re = re.compile(r"^#{1,6}\s+(?:Issue|Rule|Application|Conclusion)\b", re.I)
     prob_re = re.compile(r"^#{1,2}\s+(?:Problem|Question|Q\d+)\b", re.I)
-    code_mask = _code_line_mask(lines)
+    code_mask, _, _, block_break_mask = _code_and_break_masks(lines)
+    masked_lines = _mask_multiline_code_and_comments(lines, code_mask, block_break_mask=block_break_mask)
     prob_starts = []
     heading_stage = False
     distinct_stages = set()
@@ -3020,7 +3048,7 @@ def irac_issues(lines):
             seg_end = stage_lines[pos + 1][1] if pos + 1 < len(stage_lines) else end
             first = stage_re.sub("", COMMENT_RE.sub("", lines[si]), count=1).lstrip(":* ").strip()
             body_parts = [first] if first else []
-            first_rule = stage_re.sub("", _mask_code_and_comments(lines[si]), count=1).lstrip(":* ").strip()
+            first_rule = stage_re.sub("", masked_lines[si], count=1).lstrip(":* ").strip()
             rule_parts = [first_rule] if first_rule else []
             for j in range(si + 1, seg_end):
                 if code_mask[j]:
@@ -3030,7 +3058,7 @@ def irac_issues(lines):
                 c = re.sub(r"^[-*+]\s*$", "", c)
                 if c:
                     body_parts.append(c)
-                rc = _mask_code_and_comments(l).strip()
+                rc = masked_lines[j].strip()
                 rc = re.sub(r"^[-*+]\s*$", "", rc)
                 if rc:
                     rule_parts.append(rc)
@@ -4936,14 +4964,8 @@ class App:
         elif name == "reorder_tab":
             src_target = cmd_id if cmd_id is not None else cmd_path
             if src_target is not None and cmd_idx is not None:
-                rej = getattr(self, "_rejected_seqs", None)
-                if rej:
-                    rej.pop("reorder_tab", None)
                 self.reorder_tab(src_target, cmd_idx)
         elif name == "close_others":
-            rej = getattr(self, "_rejected_seqs", None)
-            if rej:
-                rej.pop("close_others", None)
             self.close_other_tabs(target)
         elif name == "duplicate_tab":
             self.duplicate_tab(target)
@@ -5184,11 +5206,15 @@ class App:
                     self._spool_overflow = False
                 found, reached_eof = _scan_spool(start_cursor)
                 if found is None:
+                    self._scan_cursor = 0
+                    self._spool_sweeping = False
+                    self._spool_overflow = False
                     return False, []
                 _record_scanned(found)
                 if not reached_eof:
                     self._scan_cursor = start_cursor + self.SESSION_MAX_SCAN_ENTRIES
                     self._spool_sweeping = True
+                    self._inbox_scan_progressed = True
                     if signal_more:
                         self._inbox_signal = True
                     return False, []
@@ -5321,6 +5347,7 @@ class App:
     def _consume_session_until_idle(self, discard=False, max_seq=None, max_passes=64, deadline=None):
         any_work = False
         hit_deadline = False
+        self._inbox_scan_progressed = False
         for pass_idx in range(max_passes):
             if deadline is not None and pass_idx > 0 and time.monotonic() >= deadline:
                 hit_deadline = True
@@ -5343,6 +5370,7 @@ class App:
         ):
             self._drain_pending_cmds()
             any_work = True
+        self._inbox_last_worked = bool(any_work or getattr(self, "_inbox_scan_progressed", False))
         still_pending = (
             getattr(self, "_spool_sweeping", False)
             or bool(getattr(self, "_spool_backlog", None))
@@ -5392,27 +5420,31 @@ class App:
         self._reported_tabs = None
         if not allow_nav:
             self._set_modal_msg("Close this dialog first", 3)
+            kinds = sorted({
+                (c.get("cmd") if isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") else "other")
+                for c in remaining
+            })
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
                 if REPORT_TABS:
-                    self.report_tabs(note=False, rejected=True)
+                    self.report_tabs(note=False, rejected=True, rejected_cmds=kinds)
             elif REPORT_TABS:
-                for c in remaining:
-                    cname = c.get("cmd") if isinstance(c, dict) else "other"
-                    key = cname if cname in ("close_others", "reorder_tab") else "other"
+                for key in kinds:
                     rej[key] = max(rej.get(key, 0), seen_seq)
             return []
         first_nav = next((i for i, c in enumerate(remaining) if self._is_picker_nav_cmd(c)), None)
         if first_nav is None:
             self._set_modal_msg("Close this dialog first", 3)
+            kinds = sorted({
+                (c.get("cmd") if isinstance(c, dict) and c.get("cmd") in ("close_others", "reorder_tab") else "other")
+                for c in remaining
+            })
             if can_ack:
                 self._ack_seq = max(getattr(self, "_ack_seq", 0), seen_seq)
                 if REPORT_TABS:
-                    self.report_tabs(note=False, rejected=True)
+                    self.report_tabs(note=False, rejected=True, rejected_cmds=kinds)
             elif REPORT_TABS:
-                for c in remaining:
-                    cname = c.get("cmd") if isinstance(c, dict) else "other"
-                    key = cname if cname in ("close_others", "reorder_tab") else "other"
+                for key in kinds:
                     rej[key] = max(rej.get(key, 0), seen_seq)
             return []
         if first_nav > 0:
@@ -5430,6 +5462,7 @@ class App:
     def check_inbox(self, deadline=None):
         """Requests from the launcher ("open this note") and host-window session commands."""
         self._inbox_signal = False
+        self._inbox_last_worked = False
         self._consume_session_until_idle(deadline=deadline)
         if not (getattr(self, "tutorial_mode", False) or TUTORIAL_MODE):
             try:
@@ -5646,16 +5679,19 @@ class App:
             return None, None, tab.last_note_path, leaves
         return None, None, None, leaves
 
-    def report_tabs(self, note=True, rejected=False):
+    def report_tabs(self, note=True, rejected=False, rejected_cmds=None):
         """Tell a host window (LAWNOTES_REPORT_TABS) the open workspace tabs as OSC 7770;<json>."""
         ack = int(getattr(self, "_ack_seq", 0))
         rej = getattr(self, "_rejected_seqs", None)
+        rej_kinds = set(rejected_cmds or ())
         if rej:
             ready = [k for k, seq in rej.items() if seq <= ack]
             if ready:
                 rejected = True
+                rej_kinds.update(ready)
                 for k in ready:
                     rej.pop(k, None)
+        rej_list = sorted(rej_kinds) if rejected and rej_kinds else []
         items = []
         active_id = ""
         for idx, t in enumerate(self.tabs):
@@ -5695,6 +5731,8 @@ class App:
             obj = {"ack": int(getattr(self, "_ack_seq", 0)), "active": active_id, "tabs": tab_items}
             if rejected:
                 obj["rejected"] = True
+                if rej_list:
+                    obj["rejected_cmds"] = rej_list
             return json.dumps(obj, separators=(",", ":"), sort_keys=True)
 
         max_bytes = 56 * 1024
@@ -5730,6 +5768,8 @@ class App:
             }
             if rejected:
                 obj["rejected"] = True
+                if rej_list:
+                    obj["rejected_cmds"] = rej_list
             return json.dumps(obj, separators=(",", ":"), sort_keys=True)
 
         def _pack_chunks(tab_items):
@@ -8861,13 +8901,17 @@ class App:
 
             while True:
                 inbox_deadline = time.monotonic() + 0.05
+                inbox_worked = False
                 for _ in range(1024):
-                    if not self.check_inbox(deadline=inbox_deadline) or time.monotonic() >= inbox_deadline:
+                    more = self.check_inbox(deadline=inbox_deadline)
+                    if getattr(self, "_inbox_last_worked", False):
+                        inbox_worked = True
+                    if not more or time.monotonic() >= inbox_deadline:
                         break
                 if self.speller:
                     self.speller.poll()
                 self.draw()
-                if self._has_pending_inbox_work():
+                if inbox_worked and self._has_pending_inbox_work():
                     continue
                 busy = self.speller and self.speller.busy
                 self.scr.timeout(0 if getattr(self, "_inbox_signal", False) else (50 if busy or self.flash else 1000))  # redraw when a flash ends; once a second the exam clock moves

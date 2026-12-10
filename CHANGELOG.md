@@ -4,10 +4,11 @@
 
 - The Terminal product is now called Law Notes CLI, so it can sit beside the new Mac app, Law Notes. Its app in Applications is `Law Notes CLI.app` (same bundle ID); updating removes the old `Law Notes.app` only if it is this app, and never touches the Mac app. The `lawnotes` command, folders and settings are unchanged.
 - If the open editor is the Mac app's, `lawnotes` brings the Mac app forward instead of opening Terminal.
-- Command Palette (`^K` in Terminal, `⌘K` in the Mac app) to search and run any editor action from one list.
-- Workspace tabs in the Mac app with instant switching between open tabs, drag reordering, pinned tabs, duplicate-note protection, and native Mac menus.
-- Interactive UK law tutorial sandbox with live step tracking.
-- Smarter footnote renumbering that skips code blocks and horizontal rules, plus Authority Hub, IRAC problem-question checks, and exam attack-sheet exports.
+- Press `Option+P` in Terminal or `⌘K` in the Mac app to open the Command Palette and run any editor action from one searchable list.
+- The Mac app now shows workspace tabs with instant switching between open notes, drag reordering, pinned tabs, and native Mac menus, alongside duplicate-editor guards that stop two copies from overwriting your notes.
+- You can practise inside an interactive UK law tutorial sandbox with live step tracking before touching your own notes.
+- Footnote renumbering now respects headings and horizontal rules (`---`, `***`, `___`) as paragraph boundaries so inline-code spans cannot swallow later footnotes.
+- Authority Hub and the IRAC checker skip code blocks and inline code, and `lawnotes --attack-sheet` now reports missing notes cleanly with a non-zero exit status.
 
 ## 1.7.0
 

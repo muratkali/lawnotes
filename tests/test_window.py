@@ -1233,16 +1233,18 @@ class TabModelTests(unittest.TestCase):
         s_ord = self.ask(f"report {rep_base}", f"report {rep_reordered}")
         self.assertEqual([t["path"] for t in s_ord["tabs"]], ["/n/B.md", "/n/A.md"])
 
-        # Multi-part TabsReport chunk reassembly (`gen`, `part`, `total`)
-        chunk0 = json.dumps({"gen": 9, "part": 0, "total": 2, "active": "t2", "tabs": [
+        # Multi-part TabsReport chunk reassembly (`gen`, `part`, `total`) preserves rejected_cmds
+        chunk0 = json.dumps({"gen": 9, "part": 0, "total": 2, "active": "t2", "ack": 4, "rejected": True, "rejected_cmds": ["reorder_tab"], "tabs": [
             {"id": "t1", "path": "/n/A.md", "title": "A", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "a"},
         ]})
-        chunk1 = json.dumps({"gen": 9, "part": 1, "total": 2, "active": "t2", "tabs": [
+        chunk1 = json.dumps({"gen": 9, "part": 1, "total": 2, "active": "t2", "ack": 4, "tabs": [
             {"id": "t2", "path": "/n/B.md", "title": "B", "dirty": False, "pinned": False, "pane_count": 1, "exam_left": "", "oscola_count": 0, "preview": "b"},
         ]})
         s_chunked = self.ask(f"report {chunk0}", f"report {chunk1}")
         self.assertEqual([t["path"] for t in s_chunked["tabs"]], ["/n/A.md", "/n/B.md"])
         self.assertEqual(self.active(s_chunked), ["/n/B.md"])
+        self.assertTrue(s_chunked["rejected"])
+        self.assertEqual(s_chunked["rejected_cmds"], ["reorder_tab"])
 
     def test_load_preserves_pinned_and_active_tabs_over_cap(self):
         entries = [{"path": f"/n/N{i:02d}.md", "pinned": (i < 2)} for i in range(14)]
@@ -1690,6 +1692,15 @@ class TabsHostTests(SpacesCase):
         self.assertFalse(any(p.endswith("Outside.md") for p in paths), info["tabs"])
         self.assertTrue(any(p.endswith("/LinkedInside.md") for p in paths), info["tabs"])
         self.assertEqual(info["note"], "Tort/Duty.md", r.stderr.decode())
+
+    def test_modal_rejected_reorder_does_not_block_close_others_dormant_cleanup(self):
+        # Populate dormant Tort/Duty.md alongside Tort/Other.md and Contract.md
+        self.run_host("wait 1500\nopen Tort/Other.md\nwait 1200\nopen Contract.md\nwait 1500\n")
+        _screen, info, r = self.run_host(
+            "wait 1500\nopen Tort/Other.md\nwait 1200\nsend \\x0f\nwait 800\nreordertab Contract.md 0\ntab Contract.md\ncloseothers Contract.md\nwait 2000\n"
+        )
+        self.assertEqual(info["note"], "Contract.md", r.stderr.decode())
+        self.assertEqual([t["title"] for t in info["tabs"]], ["Contract"], info["tabs"])
 
 class CompileTests(unittest.TestCase):
     def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):

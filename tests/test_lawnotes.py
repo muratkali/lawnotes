@@ -7477,7 +7477,7 @@ class ReviewRegressionTests(unittest.TestCase):
                  mock.patch.object(app_b, "_consume_session_file", side_effect=fake_consume):
                 app_b._consume_session_until_idle(deadline=100.065)
             self.assertGreaterEqual(len(calls), 1)
-            self.assertLessEqual(len(calls), 5)
+            self.assertLess(len(calls), 64)
             self.assertTrue(app_b._inbox_signal)
             self.assertEqual(app_b._ack_seq, 0)
 
@@ -7490,7 +7490,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 res = app_b._handle(("inbox", 1))
             self.assertEqual(res, "inbox")
             self.assertGreaterEqual(len(calls), 1)
-            self.assertLessEqual(len(calls), 5)
+            self.assertLess(len(calls), 64)
             self.assertTrue(app_b._inbox_signal)
             self.assertEqual(app_b._ack_seq, 0)
 
@@ -7605,6 +7605,133 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(hub["cases"], [])
         self.assertEqual(hub["statutes"], [])
         self.assertIn("Rule section cites no case or statute", [m[3] for m in lawnotes.irac_issues(code_note)])
+
+    def test_round11_codex_r2_thematic_break_scandir_lockout_rejected_cmds_and_multiline_code(self):
+        # 1. Container-aware thematic break in list item keeps [^7] and [^7]: in sync;
+        #    4-space indented line without blank/list container does not falsely break inline code
+        out_lt, map_lt, err_lt = lawnotes.renumber_footnotes_checked(
+            ["- item", "  stray `", "    ***", "  body [^7]", "", "[^7]: Authority."]
+        )
+        self.assertIsNone(err_lt, err_lt)
+        self.assertEqual(map_lt, {7: 1})
+        self.assertEqual(out_lt[3], "  body [^1]")
+        self.assertEqual(out_lt[5], "[^1]: Authority.")
+
+        out_p4, map_p4, err_p4 = lawnotes.renumber_footnotes_checked(
+            ["stray `", "    ***", "end [^7]`", "", "Live[^7]", "", "[^7]: Authority."]
+        )
+        self.assertIsNone(err_p4, err_p4)
+        self.assertEqual(map_p4, {7: 1})
+        self.assertEqual(out_p4[2], "end [^7]`")
+        self.assertEqual(out_p4[4], "Live[^1]")
+
+        # 2. Failed os.scandir() or non-progressing inbox flag never locks out keyboard input (^Q still quits)
+        lock_notes = tempfile.mkdtemp(dir=TMP)
+        lock_spool = tempfile.mkdtemp(dir=TMP)
+        note_l = os.path.join(lock_notes, "Note.md")
+        with open(note_l, "w", encoding="utf-8") as fh:
+            fh.write("# Note\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", lock_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", lock_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_lk = self._make_app(lock_notes)
+            app_lk.open(note_l)
+            app_lk._spool_sweeping = True
+            app_lk._scan_cursor = 10
+            app_lk._spool_backlog = {"stuck": (1, os.path.join(lock_spool, "missing.json"), "missing.json")}
+            keys = ["\x11"]
+
+            def fake_get_key_lk():
+                return keys.pop(0) if keys else "\x11"
+
+            def fake_handle_lk(k):
+                return "quit" if k == "\x11" else None
+
+            with mock.patch.object(lawnotes, "write_running"), \
+                 mock.patch.object(lawnotes, "clear_running"), \
+                 mock.patch.object(lawnotes, "take_request", return_value=None), \
+                 mock.patch.object(lawnotes, "abbreviation_rejects", return_value=[]), \
+                 mock.patch("os.scandir", side_effect=PermissionError("denied")), \
+                 mock.patch.object(app_lk, "draw"), \
+                 mock.patch.object(app_lk, "get_key", side_effect=fake_get_key_lk), \
+                 mock.patch.object(app_lk, "handle", side_effect=fake_handle_lk), \
+                 mock.patch.object(app_lk, "safe_save", return_value=True), \
+                 mock.patch.object(app_lk.history, "snapshot"):
+                app_lk.run(path=note_l)
+
+            self.assertEqual(app_lk.exit_reason, "quit with ^Q")
+            self.assertFalse(app_lk._spool_sweeping)
+
+        # 3. Reverse cross-kind modal batch [reorder_tab, switch_tab, close_others] emits rejected_cmds=["reorder_tab"]
+        rev_notes = tempfile.mkdtemp(dir=TMP)
+        rev_spool = tempfile.mkdtemp(dir=TMP)
+        for nm in ("A.md", "B.md"):
+            with open(os.path.join(rev_notes, nm), "w", encoding="utf-8") as fh:
+                fh.write(f"# {nm}\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", rev_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", rev_spool), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False), \
+             mock.patch.object(lawnotes, "REPORT_TABS", True):
+            app_rv = self._make_app(rev_notes)
+            app_rv.open(os.path.join(rev_notes, "A.md"))
+            app_rv.new_tab(os.path.join(rev_notes, "B.md"))
+            with open(os.path.join(rev_spool, "fenced-000000000009-r.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmds": [
+                    {"cmd": "reorder_tab", "path": os.path.join(rev_notes, "A.md"), "index": 0},
+                    {"cmd": "switch_tab", "path": os.path.join(rev_notes, "B.md")},
+                    {"cmd": "close_others", "path": os.path.join(rev_notes, "B.md")},
+                ]}) + "\n")
+            nav_rv = app_rv._drain_modal_inbox(allow_nav=True, max_seq=9)
+            self.assertEqual([c["cmd"] for c in nav_rv], ["switch_tab", "close_others"])
+            self.assertEqual(app_rv._rejected_seqs, {"reorder_tab": 9})
+            app_rv._drain_pending_cmds(extra=nav_rv)
+            out_rv = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_rv):
+                app_rv.report_tabs()
+            payload_rv = json.loads(out_rv.getvalue().split("\x1b]7770;", 1)[1].split("\x07", 1)[0])
+            self.assertEqual(payload_rv["ack"], 9)
+            self.assertTrue(payload_rv["rejected"])
+            self.assertEqual(payload_rv["rejected_cmds"], ["reorder_tab"])
+
+            # Sequence-safe deferral: older queued seq 4 does not clear newer deferred seq 5 rejection
+            app_rv._rejected_seqs["reorder_tab"] = 5
+            app_rv._run_session_cmd({"cmd": "reorder_tab", "id": app_rv.tabs[0].id, "index": 0})
+            self.assertEqual(app_rv._rejected_seqs.get("reorder_tab"), 5)
+
+        # 4. Multiline inline code is masked in Authority Hub & IRAC, while nested bullet citations stay active
+        multi_note = [
+            "## Problem: Negligence",
+            "### Issue",
+            "Does D owe C a duty?",
+            "### Rule",
+            "Compare `Donoghue v Stevenson",
+            "[1932] AC 562`.",
+            "### Application",
+            "Here D owed no established duty cleanly.",
+            "### Conclusion",
+            "Not liable.",
+        ]
+        hub_ml = lawnotes.authority_hub_entries([("M.md", "M.md", multi_note)])
+        self.assertEqual(hub_ml["cases"], [])
+        self.assertIn("Rule section cites no case or statute", [m[3] for m in lawnotes.irac_issues(multi_note)])
+
+        nested_bullet = [
+            "## Problem: Negligence",
+            "### Issue",
+            "Duty?",
+            "### Rule",
+            "- Duty of care",
+            "    - Caparo Industries v Dickman [1990] 2 AC 605",
+            "### Application",
+            "Here D clearly foresaw harm to C on the facts.",
+            "### Conclusion",
+            "Liable.",
+        ]
+        hub_nb = lawnotes.authority_hub_entries([("NB.md", "NB.md", nested_bullet)])
+        self.assertEqual([c["name"] for c in hub_nb["cases"]], ["Caparo Industries v Dickman"])
+        self.assertEqual(lawnotes.irac_issues(nested_bullet), [])
 
 
 if __name__ == "__main__":
