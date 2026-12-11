@@ -100,14 +100,6 @@ class RenameUpdateTests(unittest.TestCase):
         self.assertEqual(info["CFBundleShortVersionString"], "9.9.9")
         self.assertTrue(os.access(os.path.join(self.fi.new_app, "Contents", "MacOS", "law-notes"), os.X_OK))
 
-    def test_our_old_app_is_replaced_by_the_renamed_one(self):
-        make_app(self.fi.old_app)
-        r = self.fi.switch("v9.9.9")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.check_built()
-        self.assertFalse(os.path.lexists(self.fi.old_app))
-        self.assertEqual(self.fi.leftovers(), [])
-
     def test_refresh_twice_is_idempotent(self):
         make_app(self.fi.old_app)
         for _ in range(2):

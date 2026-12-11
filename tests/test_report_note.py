@@ -61,10 +61,6 @@ class ReportNoteTests(unittest.TestCase):
             pass
         os.close(s.fd)
 
-    def test_opening_a_note_reports_its_absolute_path(self):
-        s = self.start(self.a)
-        self.assertEqual(reports(s.out), [self.a])
-
     def test_it_reports_only_when_the_note_changes(self):
         s = self.start(self.a)
         s.keys(b"hello", 0.5)

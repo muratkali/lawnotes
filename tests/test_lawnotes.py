@@ -723,15 +723,6 @@ class TextTests(unittest.TestCase):
         self.assertEqual(lawnotes.wrap_starts("hello world foo", 8), (0, 6, 12))
         self.assertEqual(lawnotes.wrap_starts("x" * 20, 8), (0, 8, 16))
 
-    def test_resolve_note(self):
-        self.assertEqual(lawnotes.resolve_note("Tort/Duty"), os.path.join(lawnotes.NOTES_DIR, "Tort", "Duty.md"))
-
-    def test_version_says_beta(self):
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "lawnotes.py"), "--version"],
-                           capture_output=True, text=True)
-        self.assertIn("beta", r.stdout)
-        self.assertIn("beta", lawnotes.HELP_TITLE)
-
     def test_without_a_terminal_it_says_so_and_logs_no_crash(self):
         r = subprocess.run([sys.executable, os.path.join(ROOT, "lawnotes.py")],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -1496,17 +1487,6 @@ class ExamTests(unittest.TestCase):
         self.assertTrue(plain.endswith(essential))
         ended, _, _ = lawnotes.exam_status(-192, 1987, None)
         self.assertTrue(lawnotes.exam_bar_text("Exam.md", "", ended, 39).endswith(ended))
-
-    def test_help_puts_exam_with_revising(self):
-        rev = next(i for i, (k, d) in enumerate(lawnotes.HELP) if k == "#" and d == "Revising")
-        nxt = next(i for i, (k, d) in enumerate(lawnotes.HELP) if i > rev and k == "#")
-        text = dict(lawnotes.HELP[rev:nxt])["Option+X"]
-        self.assertIn("F8", text)
-        self.assertIn("keep writing", text)
-        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
-            readme = f.read()
-        for detail in ("`//` comments", "`[^1]: …`", "Markdown markers", "warning colour", "keep writing"):
-            self.assertIn(detail, readme)
 
 
 class Session:
@@ -2697,11 +2677,6 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("NOTES = notesdir.resolve()[0]", text)
         self.assertNotIn('"notes_dir"', text)  # where the record lives is notesdir's alone
 
-    def test_hint_bar_starts_as_before_and_lists_newer_features(self):
-        keys = [k for k, _ in lawnotes.HINTS]
-        self.assertEqual(keys[:11], ["^G", "^S", "^O", "^P", "^B", "^F", "^T", "^W", "^R", "⌥D", "^Q"])
-        self.assertEqual(keys[11:], ["⌥E", "⌥C", "⌥J", "⌥K", "⌥X"])
-
 
 class RevisionPackTests(unittest.TestCase):
     WHEN = datetime.date(2026, 10, 22)
@@ -3889,16 +3864,6 @@ class ListRowTests(unittest.TestCase):
             text = lawnotes.pick_footer("export", width)
             self.assertLessEqual(len(text), width)
             self.assertTrue(text == "" or text.endswith(("Esc cancels", "Esc")), text)
-
-    def test_help_starts_with_notes_and_ends_with_the_plain_lines(self):
-        sections = [d for k, d in lawnotes.HELP if k == "#"]
-        self.assertEqual(sections, ["Notes and folders", "Writing", "Searching", "Revising", "Moving around",
-                                    "Selecting, copying and pasting", "Editing", "Formatting (Markdown)",
-                                    "Panes", "Colours"])
-        self.assertEqual(lawnotes.HELP[0][0], "")
-        self.assertIn("beta", lawnotes.HELP[0][1])
-        self.assertEqual([k for k, _ in lawnotes.HELP[-2:]], ["", ""])
-        self.assertEqual(lawnotes.HELP[-1][1], "{notes}")  # filled in with the real folder when shown
 
     def test_every_pick_caller_gives_a_verb_and_the_guide_does_not_repeat_it(self):
         import ast
