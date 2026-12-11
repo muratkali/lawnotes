@@ -160,17 +160,28 @@ final class TabPill: NSView {
         if !close.isHidden {
             rx = bounds.width - 24
         }
-        if !oscolaDot.isHidden {
+        // Badges never reach into the pin and dirty dot: when space runs out, drop split, then OSCOLA, then exam.
+        let ew = min(38, max(24, examBadge.intrinsicContentSize.width + 8))
+        let sw = max(16, splitBadge.intrinsicContentSize.width)
+        var showOscola = item.oscolaCount > 0
+        var showExam = !item.examLeft.isEmpty
+        var showSplit = item.paneCount > 1
+        var need: CGFloat { (showOscola ? 9 : 0) + (showExam ? ew + 4 : 0) + (showSplit ? sw + 4 : 0) }
+        if showSplit && rx - need < lx { showSplit = false }
+        if showOscola && rx - need < lx { showOscola = false }
+        if showExam && rx - need < lx { showExam = false }
+        if oscolaDot.isHidden == showOscola { oscolaDot.isHidden = !showOscola }
+        if examBadge.isHidden == showExam { examBadge.isHidden = !showExam }
+        if splitBadge.isHidden == showSplit { splitBadge.isHidden = !showSplit }
+        if showOscola {
             oscolaDot.frame = NSRect(x: rx - 6, y: (h - 5) / 2, width: 5, height: 5)
             rx -= 9
         }
-        if !examBadge.isHidden {
-            let ew = min(38, max(24, examBadge.intrinsicContentSize.width + 8))
+        if showExam {
             examBadge.frame = NSRect(x: rx - ew, y: (h - 14) / 2, width: ew, height: 14)
             rx -= ew + 4
         }
-        if !splitBadge.isHidden {
-            let sw = max(16, splitBadge.intrinsicContentSize.width)
+        if showSplit {
             splitBadge.frame = NSRect(x: rx - sw, y: (h - 14) / 2, width: sw, height: 14)
             rx -= sw + 4
         }

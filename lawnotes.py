@@ -3122,7 +3122,8 @@ def irac_issues(lines):
                 if not (CASE_RE.search(masked_body) or STATUTE_RE.search(masked_body) or CITE_RE.search(masked_body)):
                     issues.append((si, 0, len(lines[si]), "Rule section cites no case or statute"))
             elif sname == "Application":
-                if len(re.findall(r"\b[\w'’]+\b", masked_body)) < 5:
+                prose = re.sub(r"(?m)^[ \t]*(?:\d+[.)]|[-*+])(?:[ \t]+|$)", "", masked_body)  # list markers aren't words
+                if len(re.findall(r"\b[\w'’]+\b", prose)) < 5:
                     issues.append((si, 0, len(lines[si]), "Application section is too brief"))
     return sorted(issues, key=lambda item: (item[0], item[1]))
 
@@ -4494,6 +4495,8 @@ class App:
         self._tab_seq = 0
         self._inbox_signal = False
         self._scan_cursor = 0
+        self._scan_digest = None
+        self._singlefile_tail = []
         self._spool_dir = None
         self._spool_backlog = {}
         self._spool_sweeping = False
@@ -4793,15 +4796,17 @@ class App:
             return False
         if not shared and not os.path.exists(path) and not create:
             return False
+        reopening = bool(shared) and new_buf is self.buf  # same shared Buffer: keep caret and scroll
         self.buf = new_buf
         if getattr(self, "tabs", None) and os.path.realpath(new_buf.path) != os.path.realpath(ABBREV_FILE):
             self.tabs[self.tab_index].last_note_path = os.path.abspath(new_buf.path)
         if leaving:
             self.pane.exam = None  # the exam was for the note this pane is leaving
-        if shared:
+        if shared and not reopening:
             self.buf.cy = self.buf.cx = 0
-        self.top = self.top_seg = 0
-        self.free_view = False
+        if not reopening:
+            self.top = self.top_seg = 0
+            self.free_view = False
         self.search = ""
         self.recovery_path = getattr(self.buf, "recovery_path", None)
         if not shared and not os.path.exists(path):
@@ -5339,16 +5344,6 @@ class App:
             self._inbox_signal = True
         return out
 
-    def _parse_session_chunks(self, chunks):
-        out = []
-        for text in chunks:
-            for item in self._parse_chunk_unbounded(text):
-                out.append(item)
-                if len(out) >= self.SESSION_MAX_CMDS_PER_PASS:
-                    log(f"session cmd pass truncated at {self.SESSION_MAX_CMDS_PER_PASS}")
-                    return out
-        return out
-
     def _drain_session_commands(self, discard=False, max_seq=None, signal_more=True, return_seqs=False):
         def _ret(had, items, seqs=None):
             if return_seqs:
@@ -5361,6 +5356,17 @@ class App:
         if max_seq is not None:
             self._max_seen_fence_seq = max(getattr(self, "_max_seen_fence_seq", 0), max_seq)
         fence_cap = getattr(self, "_max_seen_fence_seq", 0)
+        tail = getattr(self, "_singlefile_tail", None)
+        if tail:
+            # A legacy single file's commands past one pass run before anything newer is read; the ack waits.
+            self._singlefile_more = True
+            if signal_more:
+                self._inbox_signal = True
+            if discard:
+                self._singlefile_tail = []
+                return _ret(True, [])
+            self._singlefile_tail = tail[self.SESSION_MAX_CMDS_PER_PASS:]
+            return _ret(True, tail[:self.SESSION_MAX_CMDS_PER_PASS])
         try:
             root_st = os.stat(SESSION_FILE)
         except FileNotFoundError:
@@ -5406,23 +5412,31 @@ class App:
                     self._spool_overflow = False
                 self._spool_sweep_cap = fence_cap
 
-            def _scan_spool(skip_first):
+            def _scan_spool(skip_first, prefix_digest):
+                # Pages resume by offset, so a digest of the skipped names proves the prefix did not
+                # shift (a publisher's temp file renamed or removed); a shifted prefix returns digest None.
                 found = []
                 page_stale = []
                 skipped = 0
                 inspected = 0
                 reached_eof = True
+                prefix_hash = hashlib.blake2b(digest_size=16)
+                seen_hash = hashlib.blake2b(digest_size=16)
                 try:
                     with os.scandir(SESSION_FILE) as it:
                         for entry in it:
                             if skipped < skip_first:
                                 skipped += 1
+                                key = os.fsencode(entry.name) + b"\0"
+                                prefix_hash.update(key)
+                                seen_hash.update(key)
                                 continue
                             inspected += 1
                             if inspected > self.SESSION_MAX_SCAN_ENTRIES:
                                 reached_eof = False
                                 break
                             name = entry.name
+                            seen_hash.update(os.fsencode(name) + b"\0")
                             if not name.endswith(".json") or name.startswith("."):
                                 continue
                             done = getattr(self, "_done_spool_names", None)
@@ -5439,8 +5453,10 @@ class App:
                                 seq = int(sm.group(1)) if sm else -1
                                 found.append(((seq, 0, name), entry.path, name))
                 except OSError:
-                    return None, True, []
-                return found, reached_eof, page_stale
+                    return None, True, [], None
+                if skip_first and (skipped < skip_first or prefix_hash.digest() != prefix_digest):
+                    return [], False, [], None
+                return found, reached_eof, page_stale, seen_hash.digest()
 
             def _record_scanned(entries):
                 for item in entries:
@@ -5459,7 +5475,18 @@ class App:
                     self._spool_sweep_cap = fence_cap
                     self._spool_overflow = False
                     stale_done.clear()
-                found, reached_eof, page_stale = _scan_spool(start_cursor)
+                found, reached_eof, page_stale, scan_digest = _scan_spool(
+                    start_cursor, getattr(self, "_scan_digest", None) if start_cursor else None)
+                if found is not None and scan_digest is None:
+                    # The scanned prefix changed between pages: resweep from the start, holding the ack.
+                    self._scan_cursor = 0
+                    self._scan_digest = None
+                    stale_done.clear()
+                    self._spool_sweeping = True
+                    self._inbox_scan_progressed = True
+                    if signal_more:
+                        self._inbox_signal = True
+                    return _ret(False, [])
                 if found is None:
                     backlog.clear()
                     stale_done.clear()
@@ -5472,6 +5499,7 @@ class App:
                 stale_done.extend(page_stale)
                 if not reached_eof:
                     self._scan_cursor = start_cursor + self.SESSION_MAX_SCAN_ENTRIES
+                    self._scan_digest = scan_digest
                     self._spool_sweeping = True
                     self._inbox_scan_progressed = True
                     if signal_more:
@@ -5605,7 +5633,15 @@ class App:
             return _ret(False, [])
         if discard:
             return _ret(True, [])
-        return _ret(True, self._parse_session_chunks(chunks))
+        cmds = [item for text in chunks for item in self._parse_chunk_unbounded(text)]
+        if len(cmds) > self.SESSION_MAX_CMDS_PER_PASS:
+            log(f"session cmd pass deferred {len(cmds) - self.SESSION_MAX_CMDS_PER_PASS} of {len(cmds)} single-file cmds")
+            self._singlefile_tail = cmds[self.SESSION_MAX_CMDS_PER_PASS:]
+            cmds = cmds[:self.SESSION_MAX_CMDS_PER_PASS]
+            self._singlefile_more = True
+            if signal_more:
+                self._inbox_signal = True
+        return _ret(True, cmds)
 
     def _drain_pending_cmds(self, extra=None, prepend=False):
         pending = getattr(self, "_pending_nav_cmds", None)

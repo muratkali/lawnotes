@@ -8372,7 +8372,7 @@ class ReviewRegressionTests(unittest.TestCase):
         co_notes = tempfile.mkdtemp(dir=TMP)
         co_a = os.path.join(co_notes, "A.md")
         with open(co_a, "w", encoding="utf-8") as fh:
-            fh.write("# A\n\nbody\n")
+            fh.write("# A\n\nbody\n" + "".join(f"line {k}\n" for k in range(60)))
         with mock.patch.object(lawnotes, "NOTES_DIR", co_notes), \
              mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
              mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
@@ -8384,8 +8384,11 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(app_co.tab_index, 0)
             dup_pane = app_co.tabs[1].layout.leaves()[0]
             self.assertIs(app_co.buf, dup_pane.buf)
+            app_co.buf.cy, app_co.buf.cx = 40, 3
+            app_co.top = 25
             self.assertTrue(app_co.open(co_a))
             self.assertIs(app_co.buf, dup_pane.buf)
+            self.assertEqual((app_co.buf.cy, app_co.buf.cx, app_co.top), (40, 3, 25))
             app_co.buf.lines[2] = "edited in tab 0"
             self.assertEqual(dup_pane.buf.lines[2], "edited in tab 0")
             app_co.store_view()
@@ -8409,6 +8412,123 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("Application section is too brief", code_msgs)
         self.assertNotIn("Empty Application section", code_msgs)
         self.assertEqual(lawnotes.irac_issues(irac("- Alex foresaw injury to Sam.")), [])
+
+    def test_round17_codex_r8_sweep_shift_singlefile_tail_and_irac_list_markers(self):
+        # 1. A temp file before an eligible command that vanishes (unlink or rename) between sweep pages
+        #    must not shift the command into the skipped prefix and let the ack pass it unhandled.
+        for mode in ("unlink", "rename"):
+            sh_notes = tempfile.mkdtemp(dir=TMP)
+            sh_spool = tempfile.mkdtemp(dir=TMP)
+            note_a = os.path.join(sh_notes, "A.md")
+            note_b = os.path.join(sh_notes, "B.md")
+            for p, title in ((note_a, "# A\n"), (note_b, "# B\n")):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(title)
+            f_cmd = os.path.join(sh_spool, "fenced-000000000002-cmd.json")
+            with open(f_cmd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"cmd": "open", "path": note_b}) + "\n")
+            e_tmp = mock.MagicMock(path=os.path.join(sh_spool, ".spool-pub.tmp"))
+            e_tmp.name = ".spool-pub.tmp"
+            e_cmd = mock.MagicMock(path=f_cmd)
+            e_cmd.name = os.path.basename(f_cmd)
+            e_new = mock.MagicMock(path=os.path.join(sh_spool, "fenced-000000000003-new.json"))
+            e_new.name = "fenced-000000000003-new.json"
+            disk = [e_tmp, e_cmd]
+            calls = []
+
+            def shifting_scandir(_p):
+                nonlocal disk
+                calls.append(1)
+                snap = list(disk)
+                if len(calls) == 1:  # the publisher finishes its temp file right after page 1
+                    disk = [e_cmd] if mode == "unlink" else [e_cmd, e_new]
+                return contextlib.nullcontext(iter(snap))
+
+            with mock.patch.object(lawnotes, "NOTES_DIR", sh_notes), \
+                 mock.patch.object(lawnotes, "SESSION_FILE", sh_spool), \
+                 mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+                 mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+                app_sh = self._make_app(sh_notes)
+                app_sh.open(note_a)
+                app_sh._spool_dir = sh_spool
+                app_sh.SESSION_MAX_SCAN_ENTRIES = 1
+                ran_at_ack = []
+                real_run = app_sh._run_session_cmd
+
+                def run_and_note_ack(item, _real=real_run, _app=app_sh, _log=ran_at_ack):
+                    _log.append(_app._ack_seq)
+                    return _real(item)
+
+                with mock.patch.object(app_sh, "_run_session_cmd", side_effect=run_and_note_ack), \
+                     mock.patch.object(lawnotes.os, "scandir", side_effect=shifting_scandir):
+                    app_sh._consume_session_file(max_seq=2)  # page 1: sees only the temp file
+                    self.assertEqual(app_sh._ack_seq, 0, mode)
+                    app_sh._consume_session_until_idle(max_seq=2)
+                self.assertEqual(ran_at_ack, [0], mode)
+                self.assertEqual(os.path.realpath(app_sh.buf.path), os.path.realpath(note_b), mode)
+                self.assertEqual(app_sh._ack_seq, 2, mode)
+
+        # 2. A legacy single-file inbox with 65 commands runs all 65 and holds the ack until the tail drains
+        lf_notes = tempfile.mkdtemp(dir=TMP)
+        lf_a = os.path.join(lf_notes, "A.md")
+        with open(lf_a, "w", encoding="utf-8") as fh:
+            fh.write("# A\n")
+        lf_file = os.path.join(tempfile.mkdtemp(dir=TMP), "session.json")
+        with open(lf_file, "w", encoding="utf-8") as fh:
+            for k in range(65):
+                fh.write(json.dumps({"cmd": "noop", "n": k}) + "\n")
+        with mock.patch.object(lawnotes, "NOTES_DIR", lf_notes), \
+             mock.patch.object(lawnotes, "SESSION_FILE", lf_file), \
+             mock.patch.object(lawnotes, "CACHE_DIR", tempfile.mkdtemp(dir=TMP)), \
+             mock.patch.object(lawnotes, "TUTORIAL_MODE", False):
+            app_lf = self._make_app(lf_notes)
+            app_lf.open(lf_a)
+            seen = []
+            with mock.patch.object(app_lf, "_run_session_cmd", side_effect=lambda c: seen.append((c["n"], app_lf._ack_seq))):
+                app_lf._consume_session_file(max_seq=5)
+                self.assertEqual([n for n, _ in seen], list(range(64)))
+                self.assertFalse(os.path.exists(lf_file))
+                self.assertEqual(app_lf._ack_seq, 0)
+                self.assertTrue(app_lf._has_pending_inbox_work())
+                app_lf._consume_session_until_idle(max_seq=5)
+            self.assertEqual([n for n, _ in seen], list(range(65)))
+            self.assertEqual(seen[64], (64, 0))
+            self.assertEqual(app_lf._ack_seq, 5)
+
+            # discard drops a pending tail instead of replaying it later
+            with open(lf_file, "w", encoding="utf-8") as fh:
+                for k in range(66):
+                    fh.write(json.dumps({"cmd": "noop", "n": 100 + k}) + "\n")
+            seen.clear()
+            with mock.patch.object(app_lf, "_run_session_cmd", side_effect=lambda c: seen.append((c["n"], app_lf._ack_seq))):
+                app_lf._consume_session_file(max_seq=6)
+                self.assertEqual(len(seen), 64)
+                app_lf._consume_session_until_idle(discard=True, max_seq=6)
+                app_lf._consume_session_until_idle(max_seq=6)
+            self.assertEqual(len(seen), 64)
+            self.assertEqual(app_lf._ack_seq, 6)
+
+        # 3. Line-leading list markers are not Application prose; inline numbers still count
+        def irac(*app_lines):
+            return [
+                "## Problem 1",
+                "### Issue",
+                "- Whether Alex owes Sam a duty of care.",
+                "### Rule",
+                "- Under Donoghue v Stevenson [1932] AC 562, a neighbour is owed reasonable care.",
+                "### Application",
+                *app_lines,
+                "### Conclusion",
+                "- Therefore Alex owes a duty of care.",
+            ]
+
+        too_brief = "Application section is too brief"
+        code_items = [f"{k}. `c{k}`" for k in range(1, 6)]
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac(*code_items))])
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("1) Alex foresaw", "2) injury here"))])
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("- `a`", "* `b`", "+ `c`", "-", "1."))])
+        self.assertEqual(lawnotes.irac_issues(irac("1. Alex foresaw", "2. injury to Sam")), [])
+        self.assertEqual(lawnotes.irac_issues(irac("- Under s 2(1) Alex")), [])
 
 if __name__ == "__main__":
     unittest.main()
