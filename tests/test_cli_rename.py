@@ -16,9 +16,41 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OURS, MAC = "li.muratka.lawnotes", "li.muratka.lawnotes.mac"
+LAST_RELEASE = "0bb5638"  # v1.7.0 (pinned below so tests never require full git history)
 
-# Self-contained pre-rename (v1.7.0) updater: handles `--switch TAG` the way 1.7.0 did
-# (builds Law Notes.app only, knows nothing about Law Notes CLI.app, and prunes other versions).
+# Exact bytes of 0bb5638:app/Info.plist (pre-rename v1.7.0).
+OLD_INFO_PLIST = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    b'<plist version="1.0">\n'
+    b'<dict>\n'
+    b'\t<key>CFBundleName</key>\n'
+    b'\t<string>Law Notes</string>\n'
+    b'\t<key>CFBundleDisplayName</key>\n'
+    b'\t<string>Law Notes</string>\n'
+    b'\t<key>CFBundleIdentifier</key>\n'
+    b'\t<string>li.muratka.lawnotes</string>\n'
+    b'\t<key>CFBundleExecutable</key>\n'
+    b'\t<string>law-notes</string>\n'
+    b'\t<key>CFBundleIconFile</key>\n'
+    b'\t<string>AppIcon</string>\n'
+    b'\t<key>CFBundlePackageType</key>\n'
+    b'\t<string>APPL</string>\n'
+    b'\t<key>CFBundleShortVersionString</key>\n'
+    b'\t<string>1.0</string>\n'
+    b'\t<key>CFBundleVersion</key>\n'
+    b'\t<string>1</string>\n'
+    b'\t<key>LSMinimumSystemVersion</key>\n'
+    b'\t<string>12.0</string>\n'
+    b'\t<key>LSApplicationCategoryType</key>\n'
+    b'\t<string>public.app-category.education</string>\n'
+    b'</dict>\n'
+    b'</plist>\n'
+)
+
+# Self-contained pre-rename (v1.7.0) updater: matches 0bb5638:update.py's `--switch TAG` path
+# (builds Law Notes.app only, knows nothing about Law Notes CLI.app, preserves state.json keys,
+# and prunes versions outside {current, previous}).
 OLD_UPDATE_PY = """#!/usr/bin/env python3
 import json
 import os
@@ -33,9 +65,12 @@ CURRENT = os.path.join(ROOT, "current")
 STATE = os.path.join(ROOT, "state.json")
 PROFILE = os.path.join(ROOT, "Law Notes.terminal")
 WINDOW = os.path.join(ROOT, "lawnotes-window")
+CACHE = os.path.expanduser("~/.cache/lawnotes")
 APP = os.path.expanduser(os.environ.get("LAWNOTES_APP", "~/Applications/Law Notes.app"))
 BIN = os.path.expanduser("~/.local/bin/lawnotes")
 BUNDLE_ID = "li.muratka.lawnotes"
+LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+              "LaunchServices.framework/Support/lsregister")
 
 
 def load_state():
@@ -74,11 +109,13 @@ def build_profile(path):
     with open(os.path.join(path, "app", "Law Notes.terminal"), "rb") as f:
         template = f.read()
     with open(WINDOW + ".tmp", "w") as f:
-        f.write('#!/bin/bash\\n'
+        f.write('#!/bin/bash\\n# Run by the Law Notes window (its Terminal profile\\'s command)\\n'
+                'echo "$(date \\'+%F %T\\') window started" >> "$HOME/.cache/lawnotes/window.log"\\n'
                 f'exec "{os.path.join(CURRENT, "lawnotes")}" --here\\n')
     os.chmod(WINDOW + ".tmp", 0o755)
     os.replace(WINDOW + ".tmp", WINDOW)
     command = WINDOW.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    assert template.count(b"__LAWNOTES_COMMAND__") == 1, "profile template has no command placeholder"
     with open(PROFILE + ".tmp", "wb") as f:
         f.write(template.replace(b"__LAWNOTES_COMMAND__", command.encode()))
     os.replace(PROFILE + ".tmp", PROFILE)
@@ -115,16 +152,33 @@ def build_app(path, tag):
         os.rename(APP, old)
     os.rename(new, APP)
     shutil.rmtree(old, ignore_errors=True)
+    if not os.environ.get("LAWNOTES_NO_REGISTER"):
+        subprocess.run([LSREGISTER, "-f", APP], capture_output=True)
     return True
+
+
+def refresh(tag):
+    path = os.path.join(VERSIONS, tag)
+    build_profile(path)
+    link_command()
+    return build_app(path, tag)
 
 
 def switch(tag):
     state = load_state()
-    path = os.path.join(VERSIONS, tag)
-    point_current(tag)
-    build_profile(path)
-    link_command()
-    build_app(path, tag)
+    before = os.readlink(CURRENT) if os.path.islink(CURRENT) else None
+    try:
+        point_current(tag)
+        refresh(tag)
+    except Exception:
+        if before:
+            os.symlink(before, CURRENT + ".back")
+            os.replace(CURRENT + ".back", CURRENT)
+            try:
+                refresh(os.path.basename(before))
+            except Exception:
+                pass
+        raise
     if state.get("current") != tag:
         state["previous"] = state.get("current")
         state["current"] = tag
@@ -136,6 +190,7 @@ def switch(tag):
 
 
 if __name__ == "__main__":
+    os.makedirs(CACHE, exist_ok=True)
     if len(sys.argv) != 3 or sys.argv[1] != "--switch":
         sys.exit(2)
     switch(sys.argv[2])
@@ -193,13 +248,8 @@ class FakeInstall:
             with open(update_path, "w", encoding="utf-8") as f:
                 f.write(OLD_UPDATE_PY)
             os.chmod(update_path, 0o755)
-            plist_path = os.path.join(dest, "app", "Info.plist")
-            with open(plist_path, "rb") as f:
-                info = plistlib.load(f)
-            info["CFBundleName"] = "Law Notes"
-            info["CFBundleDisplayName"] = "Law Notes"
-            with open(plist_path, "wb") as f:
-                plistlib.dump(info, f)
+            with open(os.path.join(dest, "app", "Info.plist"), "wb") as f:
+                f.write(OLD_INFO_PLIST)
         return dest
 
     def update_py(self, tag, *args, env=None):
@@ -391,6 +441,14 @@ class RenameUninstallTests(unittest.TestCase):
 
 class RenameRollbackTests(unittest.TestCase):
     """What actually happens on `lawnotes --rollback` to the pre-rename 1.7.0 updater and Info.plist."""
+
+    def test_old_info_plist_matches_v1_7_0_commit_when_available(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        r = subprocess.run(["git", "-C", ROOT, "show", f"{LAST_RELEASE}:app/Info.plist"],
+                           env=env, capture_output=True)
+        if r.returncode != 0:
+            self.skipTest(f"shallow checkout: {LAST_RELEASE} not present in git history")
+        self.assertEqual(OLD_INFO_PLIST, r.stdout)
 
     def test_rollback_and_forward_again(self):
         fi = FakeInstall(self)
