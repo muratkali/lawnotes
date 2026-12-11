@@ -1279,12 +1279,10 @@ def _code_and_structure_masks(lines, include_content_cols=False):
             continue
         if added:
             container_start_mask[i] = True
-            start_idx = len(containers)
             containers.extend(added)
             if not tail.strip():
-                first_list_offset = next((idx for idx, s in enumerate(added) if s[0] != "bq"), None)
-                if first_list_offset is not None:
-                    empty_list_depth = start_idx + first_list_offset
+                if added[-1][0] != "bq":
+                    empty_list_depth = len(containers) - 1
                 prev_blank = True
                 in_para = False
             elif _ATX_HEADING_RE.match(tail) or _THEMATIC_BREAK_RE.match(tail):

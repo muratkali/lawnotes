@@ -8547,6 +8547,19 @@ class ReviewRegressionTests(unittest.TestCase):
             ["Donoghue v Stevenson"],
         )
         self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("> 1.", ">", ">     Alex foresaw injury right here."))])
+        # Closing an empty nested list/quote item must not close its nonempty outer list item.
+        nested_list_lines = irac("- -", "", "    Smith v Jones [2024] UKSC 1.")
+        self.assertEqual(lawnotes.irac_issues(nested_list_lines), [])
+        self.assertEqual(
+            [c["name"] for c in lawnotes.authority_hub_entries([("/tmp/t.md", "t.md", nested_list_lines)])["cases"]],
+            ["Donoghue v Stevenson", "Smith v Jones"],
+        )
+        nested_bq_lines = irac("- >", "", "    Smith v Jones [2024] UKSC 1.")
+        self.assertEqual(lawnotes.irac_issues(nested_bq_lines), [])
+        self.assertEqual(
+            [c["name"] for c in lawnotes.authority_hub_entries([("/tmp/t.md", "t.md", nested_bq_lines)])["cases"]],
+            ["Donoghue v Stevenson", "Smith v Jones"],
+        )
 
 if __name__ == "__main__":
     unittest.main()
