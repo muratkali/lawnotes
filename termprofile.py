@@ -27,21 +27,26 @@ import tempfile
 
 IGNORE_KEYS = frozenset({"name", "type", "ProfileCurrentVersion"})
 _INVALID_XML_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_TEXT_TAG = re.compile(r"(<(?:string|key)>)(.*?)(</(?:string|key)>)", re.DOTALL)
 
 
 def load_plist_bytes(data):
-    """Parse a binary or XML plist, tolerating raw control chars (such as Escape) in XML strings."""
+    """Parse a binary or XML plist, preserving raw control chars (Escape, CR) in XML strings."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise ValueError("empty plist data")
     if data.startswith(b"bplist00"):
         obj = plistlib.loads(data)
     else:
         text = data.decode("utf-8")
-        if _INVALID_XML_CTRL.search(text):
+        if _INVALID_XML_CTRL.search(text) or "\r" in text:
             prefix = "__LAWNOTES_CTRL_"
             while prefix in text:
                 prefix += "_"
-            cleaned = _INVALID_XML_CTRL.sub(lambda m: f"{prefix}{ord(m.group(0)):02X}__", text)
+            cleaned = _XML_TEXT_TAG.sub(
+                lambda m: m.group(1) + m.group(2).replace("\r", f"{prefix}0D__") + m.group(3),
+                text,
+            )
+            cleaned = _INVALID_XML_CTRL.sub(lambda m: f"{prefix}{ord(m.group(0)):02X}__", cleaned)
             obj = plistlib.loads(cleaned.encode("utf-8"))
             token = re.compile(re.escape(prefix) + r"([0-9A-F]{2})__")
 
@@ -74,17 +79,31 @@ def prefs_path():
     return os.path.join(os.path.expanduser("~"), "Library", "Preferences", "com.apple.Terminal.plist")
 
 
+def _real_user_home():
+    try:
+        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError):
+        return None
+
+
+def is_live_user_plist(path=None):
+    """True if `path` resolves to the real user's ~/Library/Preferences/com.apple.Terminal.plist."""
+    real_home = _real_user_home()
+    if not real_home:
+        return False
+    target = prefs_path() if path is None else path
+    live = os.path.join(real_home, "Library", "Preferences", "com.apple.Terminal.plist")
+    return os.path.realpath(target) == os.path.realpath(live)
+
+
 def use_defaults_domain():
     """True only when targeting the real user's live macOS Terminal preferences."""
     if sys.platform != "darwin":
         return False
     if os.environ.get("LAWNOTES_TERMINAL_PLIST") or os.environ.get("LAWNOTES_NO_REGISTER"):
         return False
-    try:
-        real_home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
-    except (KeyError, OSError):
-        return False
-    return os.path.realpath(os.path.expanduser("~")) == real_home
+    real_home = _real_user_home()
+    return bool(real_home) and os.path.realpath(os.path.expanduser("~")) == real_home
 
 
 def terminal_is_running():
@@ -115,8 +134,17 @@ def read_terminal_prefs():
             return {} if not os.path.exists(prefs_path()) else None
         if not r.stdout:
             return {}
+        data = r.stdout
+        if not data.startswith(b"bplist00"):
+            try:
+                conv = subprocess.run(["plutil", "-convert", "binary1", "-o", "-", "-"],
+                                      input=data, capture_output=True, timeout=5)
+                if conv.returncode == 0 and conv.stdout:
+                    data = conv.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
-            return load_plist_bytes(r.stdout)
+            return load_plist_bytes(data)
         except Exception:
             return None
 
@@ -131,8 +159,8 @@ def read_terminal_prefs():
         return None
 
 
-def write_terminal_prefs(prefs):
-    """Write Terminal preferences as a binary plist (preserving Escape in keyMapBoundKeys)."""
+def write_terminal_prefs(prefs, check_running=True):
+    """Write Terminal preferences as a binary plist (preserving Escape and CR in keyMapBoundKeys)."""
     try:
         blob = plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY)
     except Exception:
@@ -144,6 +172,8 @@ def write_terminal_prefs(prefs):
             fd, tmp = tempfile.mkstemp(prefix="lawnotes-terminal-", suffix=".plist")
             with os.fdopen(fd, "wb") as f:
                 f.write(blob)
+            if check_running and terminal_is_running():
+                return False
             r = subprocess.run(["defaults", "import", "com.apple.Terminal", tmp],
                                capture_output=True, timeout=5)
             return r.returncode == 0
@@ -157,6 +187,8 @@ def write_terminal_prefs(prefs):
                     pass
 
     path = prefs_path()
+    if not os.environ.get("LAWNOTES_TERMINAL_PLIST") and is_live_user_plist(path):
+        return False  # never bypass cfprefsd or write to the real user's live plist in file mode
     parent = os.path.dirname(path) or "."
     tmp = None
     try:
@@ -281,6 +313,9 @@ def sync_profile(profile_path, cache_dir=None, terminal_running=None):
     try:
         desired = load_plist_file(profile_path)
     except Exception:
+        return result
+
+    if not use_defaults_domain() and not os.environ.get("LAWNOTES_TERMINAL_PLIST") and is_live_user_plist():
         return result
 
     base_name = os.path.splitext(os.path.basename(profile_path))[0]

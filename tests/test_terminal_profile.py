@@ -366,6 +366,78 @@ class TerminalProfileUnitTests(unittest.TestCase):
                         ["ps"], 1, stdout="")):
                     self.assertTrue(termprofile.terminal_is_running())  # fail safe on ps error
 
+    def test_live_user_plist_is_never_written_in_file_mode_when_no_register_is_set(self):
+        fake_real_home = os.path.join(self.tmp, "real-home")
+        live_plist = os.path.join(fake_real_home, "Library", "Preferences", "com.apple.Terminal.plist")
+        os.makedirs(os.path.dirname(live_plist))
+        old_keys = {"$000D": "\x1b[13;2u"}
+        with open(live_plist, "wb") as f:
+            f.write(plistlib.dumps({
+                "Window Settings": {
+                    "Law Notes": self.make_profile("Law Notes", key_map=old_keys),
+                    "Law Notes 1": self.make_profile("Law Notes 1", key_map=old_keys),
+                }
+            }, fmt=plistlib.FMT_BINARY))
+        before = read_bytes(live_plist)
+
+        env = {"HOME": fake_real_home, "LAWNOTES_NO_REGISTER": "1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(termprofile, "_real_user_home", return_value=os.path.realpath(fake_real_home)):
+                self.assertFalse(termprofile.use_defaults_domain())
+                self.assertTrue(termprofile.is_live_user_plist())
+                res = termprofile.sync_profile(self.profile_path, cache_dir=self.cache, terminal_running=False)
+                self.assertFalse(res["changed"])
+                self.assertEqual(res["target"], self.profile_path)
+                self.assertFalse(termprofile.write_terminal_prefs({"Window Settings": {}}))
+        self.assertEqual(read_bytes(live_plist), before)
+
+    def test_carriage_return_and_escape_in_other_profiles_roundtrip_identically(self):
+        basic_keys = {
+            "000D": "\r",
+            "esc": "\x1b[13;2u",
+            "crlf": "a\r\nb",
+            "both": "\x1b\r",
+        }
+        prefs = {
+            "Window Settings": {
+                "Basic": {
+                    "name": "Basic",
+                    "type": "Window Settings",
+                    "ProfileCurrentVersion": 2.09,
+                    "keyMapBoundKeys": basic_keys,
+                },
+                "Law Notes": self.make_profile("Law Notes", key_map={"$000D": "\x1b[13;2u"}),
+                "Law Notes 1": self.make_profile("Law Notes 1", key_map={"$000D": "\x1b[13;2u"}),
+            }
+        }
+        xml_bytes = subprocess.run(
+            ["plutil", "-convert", "xml1", "-o", "-", "-"],
+            input=plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY),
+            capture_output=True, check=True,
+        ).stdout
+        self.assertIn(b"<string>\r</string>", xml_bytes)
+
+        # 1. Direct XML plist parsing & write-back via sync_profile preserves \r and \x1b exactly.
+        with open(self.plist_path, "wb") as f:
+            f.write(xml_bytes)
+        res = termprofile.sync_profile(self.profile_path, cache_dir=self.cache, terminal_running=False)
+        self.assertTrue(res["changed"])
+        reloaded = self.read_prefs()
+        self.assertEqual(reloaded["Window Settings"]["Basic"]["keyMapBoundKeys"], basic_keys)
+
+        # 2. defaults export (Apple XML) converted via plutil -convert binary1 also preserves \r exactly.
+        real_run = subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["defaults", "export", "com.apple.Terminal"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=xml_bytes, stderr=b"")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch.object(termprofile, "use_defaults_domain", return_value=True):
+            with mock.patch("subprocess.run", side_effect=fake_run):
+                loaded = termprofile.read_terminal_prefs()
+        self.assertEqual(loaded["Window Settings"]["Basic"]["keyMapBoundKeys"], basic_keys)
+
     def test_defaults_domain_read_and_write_roundtrip_and_cleans_temp_file(self):
         sample = {"Window Settings": {"Law Notes": self.make_profile("Law Notes")}}
         sample_blob = plistlib.dumps(sample, fmt=plistlib.FMT_BINARY)
@@ -381,12 +453,32 @@ class TerminalProfileUnitTests(unittest.TestCase):
             raise AssertionError(f"unexpected command: {cmd}")
 
         with mock.patch.object(termprofile, "use_defaults_domain", return_value=True):
-            with mock.patch("subprocess.run", side_effect=fake_run):
-                loaded = termprofile.read_terminal_prefs()
-                self.assertEqual(loaded, sample)
-                self.assertTrue(termprofile.write_terminal_prefs(sample))
+            with mock.patch.object(termprofile, "terminal_is_running", return_value=False):
+                with mock.patch("subprocess.run", side_effect=fake_run):
+                    loaded = termprofile.read_terminal_prefs()
+                    self.assertEqual(loaded, sample)
+                    self.assertTrue(termprofile.write_terminal_prefs(sample))
         self.assertEqual(plistlib.loads(imported["data"]), sample)
         self.assertFalse(os.path.exists(imported["path"]))  # temp plist cleaned up
+
+    def test_write_terminal_prefs_aborts_if_terminal_starts_before_defaults_import(self):
+        sample = {"Window Settings": {"Law Notes": self.make_profile("Law Notes")}}
+        created_tmps = []
+        orig_mkstemp = termprofile.tempfile.mkstemp
+
+        def track_mkstemp(*args, **kwargs):
+            fd, path = orig_mkstemp(*args, **kwargs)
+            created_tmps.append(path)
+            return fd, path
+
+        with mock.patch.object(termprofile, "use_defaults_domain", return_value=True):
+            with mock.patch.object(termprofile, "terminal_is_running", return_value=True):
+                with mock.patch.object(termprofile.tempfile, "mkstemp", side_effect=track_mkstemp):
+                    with mock.patch("subprocess.run") as run_mock:
+                        self.assertFalse(termprofile.write_terminal_prefs(sample))
+                        run_mock.assert_not_called()
+        self.assertEqual(len(created_tmps), 1)
+        self.assertFalse(os.path.exists(created_tmps[0]))
 
     def test_end_to_end_repeated_opens_and_upgrade_never_accumulate_duplicates(self):
         # 1. Fresh install: first open imports "Law Notes", subsequent opens reuse it.
@@ -540,6 +632,17 @@ class TerminalProfileIntegrationTests(unittest.TestCase):
         expected_alias = os.path.join(self.home, ".cache", "lawnotes", "Law Notes 1.terminal")
         self.assertEqual(read_text(self.open_log).splitlines(), [expected_alias])
         self.assertTrue(os.path.exists(expected_alias))
+
+    def test_missing_termprofile_module_never_breaks_updater_or_launcher(self):
+        os.remove(os.path.join(self.version_dir, "termprofile.py"))
+        r = self.run_switch()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        expected_profile = os.path.join(os.path.realpath(self.share), "Law Notes.terminal")
+        self.assertTrue(os.path.exists(expected_profile))
+
+        r = self.run_launcher("--window")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read_text(self.open_log).splitlines(), [expected_profile])
 
 
 if __name__ == "__main__":
