@@ -8534,6 +8534,10 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("> 1. Alex foresaw injury here."))])
         self.assertEqual(lawnotes.irac_issues(irac("Signed in", "2024. Sam objected.")), [])
         self.assertEqual(lawnotes.irac_issues(irac("> Signed in", "> 2024. Sam objected.")), [])
+        # Empty ordered sibling does not count as prose; tabbed continuation closing a multiline code span preserves prose.
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("1. Alex foresaw injury here.", "2."))])
+        self.assertEqual(lawnotes.irac_issues(irac("10. `hidden", "\t`I saw Sam run away.")), [])
+        self.assertEqual(lawnotes.irac_issues(irac("10. `hidden", "    `I saw Sam run away.")), [])
 
 if __name__ == "__main__":
     unittest.main()

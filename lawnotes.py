@@ -971,7 +971,7 @@ def oscola_issues(lines):
 _FENCE_OPEN_RE = re.compile(r"^[ ]*(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]*(`{3,}|~{3,})[ \t]*$")
 _FN_DEF_LINE_RE = re.compile(r"^[ ]{0,3}\[\^\d+\]:")
-_LIST_ITEM_RE = re.compile(r"^([ ]*(?:[-+*]|\d{1,9}[.)]))([ ]+)")
+_LIST_ITEM_RE = re.compile(r"^([ ]*(?:[-+*]|\d{1,9}[.)]))([ ]+|$)")
 _THEMATIC_RE = re.compile(r"^[ ]*(?:(\*[ ]*){3,}|(-[ ]*){3,}|(_[ ]*){3,})$")
 _BQ_PREFIX_RE = re.compile(r"^[ ]{0,3}>[ ]?")
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
@@ -996,7 +996,7 @@ def _list_marker_info(expanded_line, allow_non1_ordered=True, allow_empty=True):
         kind = "ul"
     if not allow_empty and not expanded_line[lm.end():].strip():
         return None
-    col = lm.end(1) + 1 if len(lm.group(2)) >= 5 else lm.end()
+    col = lm.end(1) + 1 if (not lm.group(2) or len(lm.group(2)) >= 5) else lm.end()
     return col, kind
 
 
@@ -2994,9 +2994,7 @@ def authority_hub_entries(notes):
     cases = {}
     statutes = {}
     for path, rel, lines in notes:
-        code_mask, _, _, block_break_mask, container_start_mask, content_cols = _code_and_structure_masks(
-        lines, include_content_cols=True
-    )
+        code_mask, _, _, block_break_mask, container_start_mask = _code_and_structure_masks(lines)
         masked_lines = _mask_multiline_code_and_comments(
             lines, code_mask, block_break_mask=block_break_mask, container_start_mask=container_start_mask
         )
@@ -3048,6 +3046,16 @@ def authority_matrix_markdown(notes, title="Case & Statute Matrix"):
             out.append(f"| {esc(s['name'])} | {esc(', '.join(seen))} | {len(s['hits'])} |")
         out.append("")
     return "\n".join(out)
+
+
+def _slice_from_expanded_col(raw_line, masked_line, target_col, tabsize=4):
+    """Slice masked_line at the raw char index matching expanded column target_col of raw_line."""
+    col = 0
+    for idx, ch in enumerate(raw_line):
+        if col >= target_col:
+            return masked_line[idx:]
+        col += tabsize - (col % tabsize) if ch == "\t" else 1
+    return ""
 
 
 def irac_issues(lines):
@@ -3125,7 +3133,7 @@ def irac_issues(lines):
                 rc = re.sub(r"^[-*+]\s*$", "", rc)
                 if rc:
                     rule_parts.append(rc)
-                ac = masked_lines[j].expandtabs(4)[content_cols[j]:].strip()
+                ac = _slice_from_expanded_col(lines[j], masked_lines[j], content_cols[j]).strip()
                 if ac:
                     app_parts.append(ac)
             body = "\n".join(body_parts).strip()
