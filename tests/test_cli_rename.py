@@ -16,7 +16,130 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OURS, MAC = "li.muratka.lawnotes", "li.muratka.lawnotes.mac"
-LAST_RELEASE = "0bb5638"  # v1.7.0: the updater that is installed on Ali's Mac today
+
+# Self-contained pre-rename (v1.7.0) updater: handles `--switch TAG` the way 1.7.0 did
+# (builds Law Notes.app only, knows nothing about Law Notes CLI.app, and prunes other versions).
+OLD_UPDATE_PY = """#!/usr/bin/env python3
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.expanduser(os.environ.get("LAWNOTES_HOME", "~/.local/share/lawnotes"))
+VERSIONS = os.path.join(ROOT, "versions")
+CURRENT = os.path.join(ROOT, "current")
+STATE = os.path.join(ROOT, "state.json")
+PROFILE = os.path.join(ROOT, "Law Notes.terminal")
+WINDOW = os.path.join(ROOT, "lawnotes-window")
+APP = os.path.expanduser(os.environ.get("LAWNOTES_APP", "~/Applications/Law Notes.app"))
+BIN = os.path.expanduser("~/.local/bin/lawnotes")
+BUNDLE_ID = "li.muratka.lawnotes"
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"current": None, "previous": None, "skip": []}
+
+
+def save_state(state):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, STATE)
+
+
+def point_current(tag):
+    tmp = CURRENT + ".new"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(os.path.join("versions", tag), tmp)
+    os.replace(tmp, CURRENT)
+
+
+def link_command():
+    os.makedirs(os.path.dirname(BIN), exist_ok=True)
+    tmp = BIN + ".new"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(os.path.join(CURRENT, "lawnotes"), tmp)
+    os.replace(tmp, BIN)
+
+
+def build_profile(path):
+    with open(os.path.join(path, "app", "Law Notes.terminal"), "rb") as f:
+        template = f.read()
+    with open(WINDOW + ".tmp", "w") as f:
+        f.write('#!/bin/bash\\n'
+                f'exec "{os.path.join(CURRENT, "lawnotes")}" --here\\n')
+    os.chmod(WINDOW + ".tmp", 0o755)
+    os.replace(WINDOW + ".tmp", WINDOW)
+    command = WINDOW.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    with open(PROFILE + ".tmp", "wb") as f:
+        f.write(template.replace(b"__LAWNOTES_COMMAND__", command.encode()))
+    os.replace(PROFILE + ".tmp", PROFILE)
+
+
+def build_app(path, tag):
+    info_path = os.path.join(APP, "Contents", "Info.plist")
+    if os.path.exists(APP):
+        try:
+            with open(info_path, "rb") as f:
+                if plistlib.load(f).get("CFBundleIdentifier") != BUNDLE_ID:
+                    return False
+        except (OSError, plistlib.InvalidFileException):
+            return False
+    new = APP + ".new"
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(os.path.join(new, "Contents", "MacOS"))
+    os.makedirs(os.path.join(new, "Contents", "Resources"))
+    with open(os.path.join(path, "app", "Info.plist"), "rb") as f:
+        info = plistlib.load(f)
+    info["CFBundleShortVersionString"] = tag.lstrip("v")
+    with open(os.path.join(new, "Contents", "Info.plist"), "wb") as f:
+        plistlib.dump(info, f)
+    shutil.copy(os.path.join(path, "app", "AppIcon.icns"), os.path.join(new, "Contents", "Resources"))
+    exe = os.path.join(new, "Contents", "MacOS", "law-notes")
+    with open(exe, "w") as f:
+        f.write('#!/bin/bash\\nexport PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\\n'
+                f'exec "{os.path.join(CURRENT, "lawnotes")}" --app\\n')
+    os.chmod(exe, 0o755)
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", new], capture_output=True)
+    old = APP + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    if os.path.exists(APP):
+        os.rename(APP, old)
+    os.rename(new, APP)
+    shutil.rmtree(old, ignore_errors=True)
+    return True
+
+
+def switch(tag):
+    state = load_state()
+    path = os.path.join(VERSIONS, tag)
+    point_current(tag)
+    build_profile(path)
+    link_command()
+    build_app(path, tag)
+    if state.get("current") != tag:
+        state["previous"] = state.get("current")
+        state["current"] = tag
+    save_state(state)
+    keep = {state.get("current"), state.get("previous")}
+    for name in os.listdir(VERSIONS) if os.path.isdir(VERSIONS) else []:
+        if name not in keep:
+            shutil.rmtree(os.path.join(VERSIONS, name), ignore_errors=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "--switch":
+        sys.exit(2)
+    switch(sys.argv[2])
+"""
 
 
 def make_app(path, bundle_id=OURS, plist=None):
@@ -44,7 +167,7 @@ def snapshot(root):
 
 class FakeInstall:
     """A fake installed copy in temp folders: HOME, the updater's home and an Applications folder.
-    Versions are copies of this working tree; "old" ones use the updater from v1.7.0."""
+    Versions are copies of this working tree; "old" ones mimic the pre-rename v1.7.0 updater."""
 
     def __init__(self, case):
         self.tmp = tempfile.mkdtemp(prefix="lawnotes-rename-")
@@ -57,7 +180,8 @@ class FakeInstall:
         os.makedirs(os.path.join(self.share, "versions"))
         self.new_app = os.path.join(self.apps, "Law Notes CLI.app")
         self.old_app = os.path.join(self.apps, "Law Notes.app")
-        self.env = {**os.environ, "HOME": self.home, "LAWNOTES_HOME": self.share, "LAWNOTES_APP": self.new_app,
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env = {**base_env, "HOME": self.home, "LAWNOTES_HOME": self.share, "LAWNOTES_APP": self.new_app,
                     "LAWNOTES_NO_REGISTER": "1", "LAWNOTES_DIR": os.path.join(self.tmp, "notes"),
                     "LAWNOTES_SIGNERS": os.path.join(self.tmp, "signers"), "LAWNOTES_NO_UPDATE": "1"}
 
@@ -65,11 +189,17 @@ class FakeInstall:
         dest = os.path.join(self.share, "versions", tag)
         shutil.copytree(ROOT, dest, ignore=shutil.ignore_patterns(".git", "tests", "__pycache__"))
         if old_updater:
-            for name in ("update.py", "app/Info.plist"):
-                text = subprocess.run(["git", "show", f"{LAST_RELEASE}:{name}"], cwd=ROOT, capture_output=True,
-                                      check=True).stdout
-                with open(os.path.join(dest, name), "wb") as f:
-                    f.write(text)
+            update_path = os.path.join(dest, "update.py")
+            with open(update_path, "w", encoding="utf-8") as f:
+                f.write(OLD_UPDATE_PY)
+            os.chmod(update_path, 0o755)
+            plist_path = os.path.join(dest, "app", "Info.plist")
+            with open(plist_path, "rb") as f:
+                info = plistlib.load(f)
+            info["CFBundleName"] = "Law Notes"
+            info["CFBundleDisplayName"] = "Law Notes"
+            with open(plist_path, "wb") as f:
+                plistlib.dump(info, f)
         return dest
 
     def update_py(self, tag, *args, env=None):
@@ -260,7 +390,7 @@ class RenameUninstallTests(unittest.TestCase):
 
 
 class RenameRollbackTests(unittest.TestCase):
-    """What actually happens on `lawnotes --rollback` to 1.7.0's code (its real update.py and Info.plist)."""
+    """What actually happens on `lawnotes --rollback` to the pre-rename 1.7.0 updater and Info.plist."""
 
     def test_rollback_and_forward_again(self):
         fi = FakeInstall(self)
