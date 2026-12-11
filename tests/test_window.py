@@ -1725,6 +1725,16 @@ class TabsHostTests(SpacesCase):
         self.assertEqual(info["note"], "Contract.md", r.stderr.decode())
         self.assertEqual([t["title"] for t in info["tabs"]], ["Contract"], info["tabs"])
 
+class CompileTests(unittest.TestCase):
+    def test_it_type_checks_without_warnings_with_and_without_the_macos_12_target(self):
+        swiftc = lawnotes.find_tool("swiftc")
+        for extra in ([], ["-target", "arm64-apple-macos12"]):
+            r = subprocess.run([swiftc, "-typecheck", "-swift-version", "6", *extra, *SOURCES], capture_output=True, text=True,
+                               timeout=900)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            self.assertEqual(r.stderr.strip(), "", f"warnings {extra}:\n" + r.stderr[-3000:])
+
+
 class PaletteTests(unittest.TestCase):
     """`window --palette`: pure fuzzy ranking and recency order, headless."""
 
