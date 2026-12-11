@@ -121,8 +121,12 @@ def open_window(note):
     profile = os.path.join(ROOT, "Law Notes.terminal") if ROOT else None
     if not profile or not os.path.exists(profile):
         return False
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import termprofile  # only here: ordinary launches never touch Terminal preferences
+    target = termprofile.prepare_open(profile, cache_dir=CACHE)
     request(note)  # picked up by the editor as it starts
-    return subprocess.run(["open", profile]).returncode == 0
+    return subprocess.run(["open", target]).returncode == 0
 
 
 def background_update():

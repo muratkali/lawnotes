@@ -38,8 +38,9 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # notesdir.py sits beside this file
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # notesdir.py / termprofile.py sit beside this file
 import notesdir  # noqa: E402
+import termprofile  # noqa: E402
 
 ROOT = os.path.expanduser(os.environ.get("LAWNOTES_HOME", "~/.local/share/lawnotes"))
 REPO = os.path.join(ROOT, "repo.git")
@@ -193,6 +194,7 @@ def build_profile(path):
     with open(PROFILE + ".tmp", "wb") as f:
         f.write(template.replace(b"__LAWNOTES_COMMAND__", command.encode()))
     os.replace(PROFILE + ".tmp", PROFILE)
+    termprofile.sync_profile(PROFILE, cache_dir=CACHE)
 
 
 def is_ours(app):
