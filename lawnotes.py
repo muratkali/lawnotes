@@ -1083,6 +1083,7 @@ def _code_and_structure_masks(lines, include_content_cols=False):
     fence = None  # (char, length, inside_fn_cont, containers)
     in_fn_def = False
     containers = []  # inside active scope (after outer 4-space fn indent when in_fn_def is True)
+    empty_list_depth = None  # index in containers of an empty list item (cannot continue past a blank line)
     in_indented_code = False
     prev_blank = True
     in_para = False
@@ -1112,6 +1113,7 @@ def _code_and_structure_masks(lines, include_content_cols=False):
             prev_blank = True
             target = containers[:]
             containers.clear()
+            empty_list_depth = None
             # Keep only containers that were not invalidated before normal line dispatch
             if in_fn_def and indent >= 4:
                 cur_chk = expanded[4:]
@@ -1143,6 +1145,10 @@ def _code_and_structure_masks(lines, include_content_cols=False):
                         break
 
         if not line.strip():
+            if empty_list_depth is not None:
+                containers = containers[:empty_list_depth]
+                empty_list_depth = None
+                in_indented_code = False
             bq_idx = next((idx for idx, s in enumerate(containers) if s[0] == "bq"), None)
             if bq_idx is not None:
                 containers = containers[:bq_idx]
@@ -1156,6 +1162,7 @@ def _code_and_structure_masks(lines, include_content_cols=False):
         if in_fn_def and indent < 4:
             in_fn_def = False
             containers.clear()
+            empty_list_depth = None
             in_indented_code = False
             in_para = False
 
@@ -1163,6 +1170,7 @@ def _code_and_structure_masks(lines, include_content_cols=False):
             in_indented_code = False
             in_fn_def = True
             containers.clear()
+            empty_list_depth = None
             in_para = False
             opened = _fn_def_opens_fence(line)
             if opened is not None:
@@ -1188,6 +1196,10 @@ def _code_and_structure_masks(lines, include_content_cols=False):
                 matched_len += 1
 
         if not cur.strip():
+            if empty_list_depth is not None:
+                containers = containers[:min(len(containers), empty_list_depth)]
+                empty_list_depth = None
+                in_indented_code = False
             if matched_len < len(containers) and any(s[0] == "bq" for s in containers[matched_len:]):
                 containers = containers[:matched_len]
                 in_indented_code = False
@@ -1196,6 +1208,9 @@ def _code_and_structure_masks(lines, include_content_cols=False):
             prev_blank = True
             in_para = False
             continue
+
+        # Any non-blank line either enters the empty list item (giving it content) or closes it.
+        empty_list_depth = None
 
         closing_ol_kind = None
         if matched_len < len(containers):
@@ -1213,7 +1228,7 @@ def _code_and_structure_masks(lines, include_content_cols=False):
                     lm_chk = _list_marker_info(cur, allow_non1_ordered=False, allow_empty=False)
                     if lm_chk is None and outer_kind in ("ol.", "ol)"):
                         cand = _list_marker_info(cur, allow_non1_ordered=True, allow_empty=True)
-                        if cand is not None and cand[1] == outer_kind:
+                        if cand is not None and cand[1] in ("ol.", "ol)"):
                             lm_chk = cand
                             closing_ol_kind = outer_kind
                     if (fm_chk and not (fm_chk.group(1)[0] == "`" and "`" in fm_chk.group(2))) or bm_chk or lm_chk is not None or _ATX_HEADING_RE.match(cur) or _THEMATIC_BREAK_RE.match(cur):
@@ -1264,8 +1279,12 @@ def _code_and_structure_masks(lines, include_content_cols=False):
             continue
         if added:
             container_start_mask[i] = True
+            start_idx = len(containers)
             containers.extend(added)
             if not tail.strip():
+                first_list_offset = next((idx for idx, s in enumerate(added) if s[0] != "bq"), None)
+                if first_list_offset is not None:
+                    empty_list_depth = start_idx + first_list_offset
                 prev_blank = True
                 in_para = False
             elif _ATX_HEADING_RE.match(tail) or _THEMATIC_BREAK_RE.match(tail):

@@ -8536,8 +8536,17 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(lawnotes.irac_issues(irac("> Signed in", "> 2024. Sam objected.")), [])
         # Empty ordered sibling does not count as prose; tabbed continuation closing a multiline code span preserves prose.
         self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("1. Alex foresaw injury here.", "2."))])
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("1. Alex foresaw injury here.", "2)"))])
         self.assertEqual(lawnotes.irac_issues(irac("10. `hidden", "\t`I saw Sam run away.")), [])
         self.assertEqual(lawnotes.irac_issues(irac("10. `hidden", "    `I saw Sam run away.")), [])
+        # An empty list item cannot continue past a blank line, so subsequent 4-space/tabbed lines are indented code.
+        empty_code_lines = irac("1.", "", "\tSmith v Jones [2024] UKSC 1.")
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(empty_code_lines)])
+        self.assertEqual(
+            [c["name"] for c in lawnotes.authority_hub_entries([("/tmp/t.md", "t.md", empty_code_lines)])["cases"]],
+            ["Donoghue v Stevenson"],
+        )
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("> 1.", ">", ">     Alex foresaw injury right here."))])
 
 if __name__ == "__main__":
     unittest.main()
