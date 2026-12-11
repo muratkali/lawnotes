@@ -47,11 +47,15 @@ import errno
 import hashlib
 import json
 import locale
+import math
 import os
+import random
 import re
+import secrets
 import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -905,6 +909,331 @@ def scan_cases(lines):
     return hits
 
 
+NOTE_LOCK_BYTES = 512
+NOTE_LOCK_TIMEOUT_MS = 5000
+NOTE_LOCK_STALE_MS = 30000
+
+
+def note_lock_path(target):
+    """Cross-process save lock path matching Versal's local notes server."""
+    resolved = os.path.realpath(target)
+    return os.path.join(os.path.dirname(resolved), f".{os.path.basename(resolved)}.lock")
+
+
+def _same_inode(a, b):
+    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
+
+
+def _same_lock_version(a, b):
+    return (_same_inode(a, b)
+            and a.st_ctime_ns == b.st_ctime_ns
+            and a.st_mtime_ns == b.st_mtime_ns
+            and a.st_size == b.st_size)
+
+
+def _read_fd_bounded(fd, limit):
+    chunks = []
+    total = 0
+    while total <= limit:
+        chunk = os.read(fd, limit + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks), total
+
+
+def _read_lock(lock_path, info):
+    """Read a bounded JSON lease from the checked inode, never from a symlink or FIFO."""
+    if info.st_size > NOTE_LOCK_BYTES:
+        return None
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not o_nofollow or not o_nonblock:
+        return None
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | o_nofollow | o_nonblock)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not _same_lock_version(opened, info):
+            return None
+        raw, total = _read_fd_bounded(fd, NOTE_LOCK_BYTES)
+        if total != info.st_size:
+            return None
+        try:
+            owner = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(owner, dict):
+            return None
+        pid = owner.get("pid")
+        token = owner.get("token")
+        created_at = owner.get("createdAt")
+        if (isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid <= 0x7FFFFFFF
+                and isinstance(token, str) and len(token) > 0
+                and isinstance(created_at, (int, float)) and not isinstance(created_at, bool)
+                and math.isfinite(created_at)):
+            return owner
+        return None
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP, errno.EACCES, errno.EPERM, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _lock_in_folder(lock_path, folder, directory):
+    try:
+        parent = os.lstat(folder)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(parent.st_mode) or not _same_inode(parent, directory):
+        return None
+    try:
+        current = os.lstat(lock_path)
+    except FileNotFoundError:
+        return None
+    return current if stat.S_ISREG(current.st_mode) else None
+
+
+def _unlink_lock(lock_path):
+    try:
+        os.unlink(lock_path)
+    except FileNotFoundError:
+        pass
+
+
+def _unlink_matching_lock(lock_path, info, folder, directory):
+    current = _lock_in_folder(lock_path, folder, directory)
+    if current is not None and _same_lock_version(current, info):
+        _unlink_lock(lock_path)
+
+
+def _is_own_lock(lock_path, created, token, folder, directory):
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not o_nofollow or not o_nonblock:
+        return False
+    fd = None
+    try:
+        current = _lock_in_folder(lock_path, folder, directory)
+        if current is None or not _same_inode(current, created):
+            return False
+        fd = os.open(lock_path, os.O_RDONLY | o_nofollow | o_nonblock)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode)
+                or not _same_inode(opened, created)
+                or opened.st_size > NOTE_LOCK_BYTES):
+            return False
+        raw, total = _read_fd_bounded(fd, NOTE_LOCK_BYTES)
+        if total != opened.st_size:
+            return False
+        owner = json.loads(raw.decode("utf-8"))
+        if not isinstance(owner, dict) or owner.get("token") != token:
+            return False
+        after = _lock_in_folder(lock_path, folder, directory)
+        return after is not None and _same_inode(after, created)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _unlink_own_lock(lock_path, created, token, folder, directory):
+    if _is_own_lock(lock_path, created, token, folder, directory):
+        _unlink_lock(lock_path)
+
+
+def _pid_is_dead(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError as e:
+        return e.errno == errno.ESRCH
+
+
+@contextlib.contextmanager
+def with_file_lock(lock_path, *, timeout_ms=NOTE_LOCK_TIMEOUT_MS, stale_ms=NOTE_LOCK_STALE_MS):
+    """Acquire a cross-process `.{basename}.lock` lease matching Versal's server protocol.
+
+    Yields `assert_owned()`, which raises OSError(ESTALE) if our lock was replaced.
+    Raises OSError(ETIMEDOUT) on contention timeout, or OSError(ELOOP/EPERM) if lock_path
+    is a symlink or non-regular file.
+    """
+    lock_path = os.path.abspath(lock_path)
+    folder = os.path.dirname(lock_path)
+    directory = os.lstat(folder)
+    if not stat.S_ISDIR(directory.st_mode):
+        raise OSError(errno.ENOTDIR, f"Lock parent must be a real directory: {folder}", folder)
+    hostname = socket.gethostname()
+    token = secrets.token_hex(12)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while True:
+        parent = os.lstat(folder)
+        if not stat.S_ISDIR(parent.st_mode) or not _same_inode(parent, directory):
+            raise OSError(errno.ESTALE, f"Lock directory changed: {folder}", folder)
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_nofollow, 0o600)
+        except FileExistsError:
+            try:
+                current = os.lstat(lock_path)
+            except FileNotFoundError:
+                current = None
+            if current is not None and not stat.S_ISREG(current.st_mode):
+                err_no = errno.ELOOP if stat.S_ISLNK(current.st_mode) else errno.EPERM
+                raise OSError(err_no, f"Lock must be a regular file, not a symlink: {lock_path}", lock_path)
+            owner = _read_lock(lock_path, current) if current is not None else None
+            now_ms = time.time() * 1000.0
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                raise OSError(errno.ETIMEDOUT, "Note is busy (another app is saving it)", lock_path)
+            expired_mtime = current is not None and (now_ms - (current.st_mtime_ns / 1_000_000.0)) > stale_ms
+            expired_owner = owner is not None and (
+                (now_ms - owner["createdAt"]) > stale_ms
+                or (owner.get("hostname") == hostname and _pid_is_dead(owner["pid"]))
+            )
+            if current is not None and (expired_mtime or expired_owner):
+                _unlink_matching_lock(lock_path, current, folder, directory)
+            else:
+                time.sleep(min(remaining_s, (10.0 + random.random() * 20.0) / 1000.0))
+            continue
+
+        created = None
+        try:
+            try:
+                payload = json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "token": token,
+                        "createdAt": int(time.time() * 1000),
+                        "hostname": hostname,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                if len(payload) > NOTE_LOCK_BYTES:
+                    raise OSError(errno.EMSGSIZE, f"Lock payload exceeds {NOTE_LOCK_BYTES} bytes", lock_path)
+                view = memoryview(payload)
+                written = 0
+                while written < len(payload):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+                created = os.fstat(fd)
+            finally:
+                if created is None:
+                    with contextlib.suppress(OSError):
+                        created = os.fstat(fd)
+                os.close(fd)
+
+            def assert_owned():
+                if not _is_own_lock(lock_path, created, token, folder, directory):
+                    raise OSError(errno.ESTALE, "Save lock was replaced — save again", lock_path)
+
+            yield assert_owned
+            return
+        finally:
+            if created is not None:
+                _unlink_own_lock(lock_path, created, token, folder, directory)
+
+
+def _sync_dir_best_effort(folder):
+    """Best-effort POSIX directory fsync after os.replace/os.link."""
+    fd = None
+    try:
+        fd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _write_temp_text(folder, basename, text, mode=None):
+    """Write text to a unique hidden temp file in folder, fsync it, and return its path."""
+    data = text.encode("utf-8")
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_nofollow
+    for _ in range(16):
+        tmp = os.path.join(folder, f".{basename}.lawnotes-{os.getpid()}-{secrets.token_hex(8)}.saving~")
+        try:
+            fd = os.open(tmp, flags, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise OSError(errno.EEXIST, f"Could not create temporary file in {folder}", folder)
+    try:
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)  # on disk before it replaces the old version
+        finally:
+            os.close(fd)
+        if mode is not None:
+            os.chmod(tmp, mode & 0o7777)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return tmp
+
+
+def _publish_conflict_copy(original_path, tmp, tmp_folder, text, assert_owned):
+    """Publish a conflict copy next to original_path without clobbering existing conflict copies."""
+    now = datetime.datetime.now()
+    base, ext = os.path.splitext(original_path)
+    stamp = f"{base} (conflict {now:%d %b %H.%M.%S})"
+    copy_folder = os.path.dirname(os.path.abspath(original_path))
+    os.makedirs(copy_folder, exist_ok=True)
+    own_tmp = None
+    if os.path.realpath(copy_folder) == os.path.realpath(tmp_folder):
+        src_tmp = tmp
+    else:
+        src_tmp = own_tmp = _write_temp_text(copy_folder, os.path.basename(original_path), text)
+    try:
+        copy = f"{stamp}{ext}"
+        suffix = 2
+        while True:
+            assert_owned()
+            try:
+                os.link(src_tmp, copy)
+                break
+            except FileExistsError:
+                copy = f"{stamp}-{suffix}{ext}"
+                suffix += 1
+            except OSError as e:
+                if e.errno in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", -1), errno.EXDEV):
+                    if os.path.exists(copy):
+                        copy = f"{stamp}-{suffix}{ext}"
+                        suffix += 1
+                        continue
+                    assert_owned()
+                    os.replace(src_tmp, copy)
+                    if src_tmp is own_tmp:
+                        own_tmp = None
+                    break
+                raise
+        _sync_dir_best_effort(copy_folder)
+        return copy
+    finally:
+        if own_tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(own_tmp)
+
+
 class Buffer:
     def __init__(self, path):
         self.path = path
@@ -933,42 +1262,62 @@ class Buffer:
             self.note = note
         self.version = getattr(self, "version", 0) + 1
 
-    def save(self):
+    def save(self, *, lock_timeout_ms=NOTE_LOCK_TIMEOUT_MS, lock_stale_ms=NOTE_LOCK_STALE_MS,
+             before_replace=None):
         """Write the note so it is never half-written and never overwrites a newer copy
         saved elsewhere (another pane or app); in that case ours goes to a conflict copy.
         Returns a message when that happened. Raises OSError if the write fails."""
-        note = None
         target = os.path.realpath(self.path)  # write through symlinks
-        try:
-            st = os.stat(target)
-        except FileNotFoundError:
-            st = None
-        if st and st.st_mtime_ns != self.disk_mtime:
-            base, ext = os.path.splitext(self.path)
-            self.path = target = f"{base} (conflict {datetime.datetime.now():%d %b %H.%M.%S}){ext}"
-            note = f"This note was changed elsewhere — your version is saved as “{os.path.basename(target)}”"
-            st = None
         folder = os.path.dirname(target)
         os.makedirs(folder, exist_ok=True)
-        tmp = os.path.join(folder, f".{os.path.basename(target)}.saving~")
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write("\n".join(self.lines) + "\n")
-                f.flush()
-                os.fsync(f.fileno())  # on disk before it replaces the old version
-            if st:
-                os.chmod(tmp, st.st_mode & 0o7777)
-            os.replace(tmp, target)
-        except OSError:
+        target = os.path.realpath(self.path)
+        folder = os.path.dirname(target)
+        lock_path = note_lock_path(target)
+        text = "\n".join(self.lines) + "\n"
+        with with_file_lock(lock_path, timeout_ms=lock_timeout_ms, stale_ms=lock_stale_ms) as assert_owned:
+            if os.path.realpath(self.path) != target:
+                raise OSError(errno.ESTALE, "Note path changed while waiting to save", self.path)
             try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
-        self.disk_mtime = os.stat(target).st_mtime_ns
-        self.dirty, self.dirty_since = False, None
-        self._last_kind = None  # typing after a save is a new undo step
-        return note
+                old_st = os.stat(target)
+            except FileNotFoundError:
+                old_st = None
+            stale = old_st is not None and old_st.st_mtime_ns != self.disk_mtime
+            tmp = _write_temp_text(folder, os.path.basename(target), text,
+                                   mode=(old_st.st_mode & 0o7777) if old_st else None)
+            try:
+                if before_replace is not None:
+                    before_replace(target, tmp, lock_path)
+                if os.path.realpath(self.path) != target:
+                    raise OSError(errno.ESTALE, "Note path changed while saving", self.path)
+                try:
+                    now_st = os.stat(target)
+                except FileNotFoundError:
+                    now_st = None
+                changed = (
+                    (old_st is None) != (now_st is None)
+                    or (old_st is not None and (now_st.st_mtime_ns != old_st.st_mtime_ns
+                                                or now_st.st_ino != old_st.st_ino
+                                                or now_st.st_dev != old_st.st_dev))
+                )
+                if stale or changed:
+                    copy = _publish_conflict_copy(self.path, tmp, folder, text, assert_owned)
+                    self.path = copy
+                    self.disk_mtime = os.stat(copy).st_mtime_ns
+                    self.dirty, self.dirty_since = False, None
+                    self._last_kind = None  # typing after a save is a new undo step
+                    return f"This note was changed elsewhere — your version is saved as “{os.path.basename(copy)}”"
+                assert_owned()
+                os.replace(tmp, target)
+                tmp = None
+                _sync_dir_best_effort(folder)
+            finally:
+                if tmp is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+            self.disk_mtime = os.stat(target).st_mtime_ns
+            self.dirty, self.dirty_since = False, None
+            self._last_kind = None  # typing after a save is a new undo step
+            return None
 
     # Undo: snapshot the whole buffer before each edit, merging runs of typing.
     def checkpoint(self, kind, boundary=False):
