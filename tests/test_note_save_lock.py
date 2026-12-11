@@ -21,26 +21,59 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_lawnotes import TMP, lawnotes  # noqa: E402  (isolated HOME and notes dir)
+from test_lawnotes import ROOT, TMP, lawnotes  # noqa: E402  (isolated HOME and notes dir)
 
 DEAD_PID = 999_999_999
 LOCK_OPTS = {"timeout_ms": 200, "stale_ms": 30_000}
 
 
 def _find_versal_server_src():
-    """Locate Versal server/src if checked out alongside Law Notes (for live Node interop)."""
+    """Locate Versal server/src from VERSAL_SERVER_SRC env var or relative sibling checkouts."""
+    env_src = os.environ.get("VERSAL_SERVER_SRC")
+    if env_src is not None:
+        env_src = env_src.strip()
+        if (env_src
+                and os.path.isfile(os.path.join(env_src, "atomic.js"))
+                and os.path.isfile(os.path.join(env_src, "notes.js"))):
+            return env_src
+        return None
     candidates = [
-        "/Users/alimuratkali/Repos/versal/versal-app/.worktrees/ver-156-server-hardening/server/src",
-        "/Users/alimuratkali/Repos/versal/versal-app/server/src",
-        os.path.expanduser("~/Repos/versal/versal-app/server/src"),
+        os.path.normpath(os.path.join(ROOT, "..", "..", "versal", "versal-app", "server", "src")),
+        os.path.normpath(os.path.join(ROOT, "..", "versal-app", "server", "src")),
     ]
     for path in candidates:
         if (os.path.isfile(os.path.join(path, "atomic.js"))
                 and os.path.isfile(os.path.join(path, "notes.js"))):
             return path
     return None
+
+
+def _probe_versal_server_compat(node, server_src):
+    """Verify the Versal server checkout exports withFileLock and supports saveNote's beforeRename hook."""
+    atomic_js = os.path.join(server_src, "atomic.js")
+    notes_js = os.path.join(server_src, "notes.js")
+    try:
+        notes_source = _read_text(notes_js)
+    except OSError as e:
+        return False, f"cannot read Versal notes.js: {e}"
+    if "beforeRename" not in notes_source or "withFileLock" not in notes_source:
+        return False, "Versal server/src checkout does not yet support withFileLock/beforeRename"
+    probe_script = (
+        f"import * as atomic from {json.dumps(atomic_js)};\n"
+        f"import * as notes from {json.dumps(notes_js)};\n"
+        "if (typeof atomic.withFileLock !== 'function' || typeof notes.saveNote !== 'function') {\n"
+        "  process.exit(2);\n"
+        "}\n"
+    )
+    r = subprocess.run([node, "--input-type=module", "-e", probe_script],
+                       capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip().splitlines()[:1]
+        return False, f"Versal server/src probe failed: {' '.join(detail) or r.returncode}"
+    return True, ""
 
 
 def _age_file(path, seconds=60):
@@ -207,6 +240,7 @@ class NoteSaveLockUnitTests(unittest.TestCase):
             with lawnotes.with_file_lock(lock_dir, **LOCK_OPTS):
                 self.fail("acquired directory lock")
         self.assertEqual(ctx.exception.errno, errno.EPERM)
+        self.assertNotIn("symlink", str(ctx.exception))
         self.assertTrue(os.path.isdir(lock_dir))
 
         # FIFO at lock path (must never block or unlink)
@@ -216,7 +250,52 @@ class NoteSaveLockUnitTests(unittest.TestCase):
             with lawnotes.with_file_lock(fifo, **LOCK_OPTS):
                 self.fail("acquired fifo lock")
         self.assertEqual(ctx.exception.errno, errno.EPERM)
+        self.assertNotIn("symlink", str(ctx.exception))
         self.assertTrue(stat.S_ISFIFO(os.lstat(fifo).st_mode))
+
+    def test_failed_lock_payload_write_or_fsync_cleans_up_orphan_lock(self):
+        for fail_fn in ("write", "fsync"):
+            with self.subTest(fail_fn=fail_fn):
+                lock = os.path.join(self.dir, f".fail-{fail_fn}.lock")
+                with mock.patch.object(os, fail_fn, side_effect=OSError(errno.ENOSPC, "No space left")):
+                    with self.assertRaises(OSError) as ctx:
+                        with lawnotes.with_file_lock(lock, **LOCK_OPTS):
+                            self.fail("entered lock body after payload failure")
+                self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                self.assertFalse(os.path.lexists(lock))
+                # Immediate re-acquire succeeds without waiting for stale timeout.
+                with lawnotes.with_file_lock(lock, **LOCK_OPTS) as assert_owned:
+                    assert_owned()
+                self.assertFalse(os.path.lexists(lock))
+
+    def test_missing_posix_lock_flags_fails_fast_with_enotsup(self):
+        lock = lawnotes.note_lock_path(self.note)
+        for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
+            with self.subTest(flag=flag):
+                with mock.patch.object(os, flag, 0):
+                    with self.assertRaises(OSError) as ctx:
+                        with lawnotes.with_file_lock(lock, **LOCK_OPTS):
+                            self.fail("acquired lock without required POSIX flag")
+                self.assertEqual(ctx.exception.errno, errno.ENOTSUP)
+                self.assertFalse(os.path.lexists(lock))
+
+    def test_new_note_respects_umask_and_existing_note_preserves_mode(self):
+        fresh = os.path.join(self.dir, "Tort", "Fresh.md")
+        probe = os.path.join(self.dir, "Tort", "UmaskProbe.md")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("probe\n")
+        expected_umask_mode = stat.S_IMODE(os.stat(probe).st_mode)
+
+        b = lawnotes.Buffer(fresh)
+        b.insert("brand new")
+        b.save()
+        self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), expected_umask_mode)
+
+        # Tighten permissions on existing note and confirm save preserves them via fchmod.
+        os.chmod(fresh, 0o600)
+        b.insert(" updated")
+        b.save()
+        self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
 
     def test_ownership_loss_in_place_raises_estale_and_preserves_stolen_lock(self):
         lock = lawnotes.note_lock_path(self.note)
@@ -474,7 +553,10 @@ class CrossProcessInteropTests(unittest.TestCase):
         node = shutil.which("node")
         server_src = _find_versal_server_src()
         if not node or not server_src:
-            self.skipTest("node or Versal server/src checkout not present on this machine")
+            self.skipTest("node or Versal server/src checkout not present (set VERSAL_SERVER_SRC)")
+        compat, reason = _probe_versal_server_compat(node, server_src)
+        if not compat:
+            self.skipTest(reason)
 
         notes_js = os.path.join(server_src, "notes.js")
         atomic_js = os.path.join(server_src, "atomic.js")
@@ -558,6 +640,7 @@ class CrossProcessInteropTests(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
         t.join(timeout=5)
+        self.assertFalse(t.is_alive(), "Law Notes save thread did not finish")
         self.assertEqual(r.returncode, 0, r.stderr)
         res2 = json.loads(r.stdout.strip())
         self.assertIsNone(py_result["msg"])

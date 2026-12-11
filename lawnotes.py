@@ -943,14 +943,19 @@ def _read_fd_bounded(fd, limit):
     return b"".join(chunks), total
 
 
+def _require_posix_lock_flags():
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not o_nofollow or not o_nonblock:
+        raise OSError(errno.ENOTSUP, "Cross-process note locking requires POSIX O_NOFOLLOW and O_NONBLOCK")
+    return o_nofollow, o_nonblock
+
+
 def _read_lock(lock_path, info):
     """Read a bounded JSON lease from the checked inode, never from a symlink or FIFO."""
     if info.st_size > NOTE_LOCK_BYTES:
         return None
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_nonblock = getattr(os, "O_NONBLOCK", 0)
-    if not o_nofollow or not o_nonblock:
-        return None
+    o_nofollow, o_nonblock = _require_posix_lock_flags()
     fd = None
     try:
         fd = os.open(lock_path, os.O_RDONLY | o_nofollow | o_nonblock)
@@ -1012,10 +1017,7 @@ def _unlink_matching_lock(lock_path, info, folder, directory):
 
 
 def _is_own_lock(lock_path, created, token, folder, directory):
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_nonblock = getattr(os, "O_NONBLOCK", 0)
-    if not o_nofollow or not o_nonblock:
-        return False
+    o_nofollow, o_nonblock = _require_posix_lock_flags()
     fd = None
     try:
         current = _lock_in_folder(lock_path, folder, directory)
@@ -1047,6 +1049,13 @@ def _unlink_own_lock(lock_path, created, token, folder, directory):
         _unlink_lock(lock_path)
 
 
+def _unlink_created_lock(lock_path, created, folder, directory):
+    """Clean up a lock inode we created with O_EXCL when writing/fsyncing its payload failed."""
+    current = _lock_in_folder(lock_path, folder, directory)
+    if current is not None and _same_inode(current, created):
+        _unlink_lock(lock_path)
+
+
 def _pid_is_dead(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
@@ -1069,6 +1078,7 @@ def with_file_lock(lock_path, *, timeout_ms=NOTE_LOCK_TIMEOUT_MS, stale_ms=NOTE_
     Raises OSError(ETIMEDOUT) on contention timeout, or OSError(ELOOP/EPERM) if lock_path
     is a symlink or non-regular file.
     """
+    o_nofollow, _ = _require_posix_lock_flags()
     lock_path = os.path.abspath(lock_path)
     folder = os.path.dirname(lock_path)
     directory = os.lstat(folder)
@@ -1076,7 +1086,6 @@ def with_file_lock(lock_path, *, timeout_ms=NOTE_LOCK_TIMEOUT_MS, stale_ms=NOTE_
         raise OSError(errno.ENOTDIR, f"Lock parent must be a real directory: {folder}", folder)
     hostname = socket.gethostname()
     token = secrets.token_hex(12)
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     while True:
         parent = os.lstat(folder)
@@ -1090,8 +1099,9 @@ def with_file_lock(lock_path, *, timeout_ms=NOTE_LOCK_TIMEOUT_MS, stale_ms=NOTE_
             except FileNotFoundError:
                 current = None
             if current is not None and not stat.S_ISREG(current.st_mode):
-                err_no = errno.ELOOP if stat.S_ISLNK(current.st_mode) else errno.EPERM
-                raise OSError(err_no, f"Lock must be a regular file, not a symlink: {lock_path}", lock_path)
+                if stat.S_ISLNK(current.st_mode):
+                    raise OSError(errno.ELOOP, f"Lock must be a regular file, not a symlink: {lock_path}", lock_path)
+                raise OSError(errno.EPERM, f"Lock must be a regular file: {lock_path}", lock_path)
             owner = _read_lock(lock_path, current) if current is not None else None
             now_ms = time.time() * 1000.0
             remaining_s = deadline - time.monotonic()
@@ -1109,8 +1119,10 @@ def with_file_lock(lock_path, *, timeout_ms=NOTE_LOCK_TIMEOUT_MS, stale_ms=NOTE_
             continue
 
         created = None
+        written_ok = False
         try:
             try:
+                created = os.fstat(fd)
                 payload = json.dumps(
                     {
                         "pid": os.getpid(),
@@ -1128,6 +1140,7 @@ def with_file_lock(lock_path, *, timeout_ms=NOTE_LOCK_TIMEOUT_MS, stale_ms=NOTE_
                     written += os.write(fd, view[written:])
                 os.fsync(fd)
                 created = os.fstat(fd)
+                written_ok = True
             finally:
                 if created is None:
                     with contextlib.suppress(OSError):
@@ -1142,7 +1155,10 @@ def with_file_lock(lock_path, *, timeout_ms=NOTE_LOCK_TIMEOUT_MS, stale_ms=NOTE_
             return
         finally:
             if created is not None:
-                _unlink_own_lock(lock_path, created, token, folder, directory)
+                if written_ok:
+                    _unlink_own_lock(lock_path, created, token, folder, directory)
+                else:
+                    _unlink_created_lock(lock_path, created, folder, directory)
 
 
 def _sync_dir_best_effort(folder):
@@ -1162,12 +1178,13 @@ def _sync_dir_best_effort(folder):
 def _write_temp_text(folder, basename, text, mode=None):
     """Write text to a unique hidden temp file in folder, fsync it, and return its path."""
     data = text.encode("utf-8")
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nofollow, _ = _require_posix_lock_flags()
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_nofollow
+    create_mode = 0o666 if mode is None else 0o600
     for _ in range(16):
         tmp = os.path.join(folder, f".{basename}.lawnotes-{os.getpid()}-{secrets.token_hex(8)}.saving~")
         try:
-            fd = os.open(tmp, flags, 0o600)
+            fd = os.open(tmp, flags, create_mode)
             break
         except FileExistsError:
             continue
@@ -1179,11 +1196,11 @@ def _write_temp_text(folder, basename, text, mode=None):
             written = 0
             while written < len(data):
                 written += os.write(fd, view[written:])
+            if mode is not None:
+                os.fchmod(fd, mode & 0o7777)
             os.fsync(fd)  # on disk before it replaces the old version
         finally:
             os.close(fd)
-        if mode is not None:
-            os.chmod(tmp, mode & 0o7777)
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -1270,8 +1287,6 @@ class Buffer:
         target = os.path.realpath(self.path)  # write through symlinks
         folder = os.path.dirname(target)
         os.makedirs(folder, exist_ok=True)
-        target = os.path.realpath(self.path)
-        folder = os.path.dirname(target)
         lock_path = note_lock_path(target)
         text = "\n".join(self.lines) + "\n"
         with with_file_lock(lock_path, timeout_ms=lock_timeout_ms, stale_ms=lock_stale_ms) as assert_owned:
