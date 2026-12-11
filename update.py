@@ -193,6 +193,11 @@ def build_profile(path):
     with open(PROFILE + ".tmp", "wb") as f:
         f.write(template.replace(b"__LAWNOTES_COMMAND__", command.encode()))
     os.replace(PROFILE + ".tmp", PROFILE)
+    try:
+        import termprofile
+        termprofile.sync_profile(PROFILE, cache_dir=CACHE)
+    except Exception:
+        pass
 
 
 def is_ours(app):
