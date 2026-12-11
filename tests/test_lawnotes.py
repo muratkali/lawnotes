@@ -8529,6 +8529,11 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("- `a`", "* `b`", "+ `c`", "-", "1."))])
         self.assertEqual(lawnotes.irac_issues(irac("1. Alex foresaw", "2. injury to Sam")), [])
         self.assertEqual(lawnotes.irac_issues(irac("- Under s 2(1) Alex")), [])
+        # Stacked list/blockquote markers do not count as prose; wrapped prose numbers do.
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("- 1. Alex foresaw injury here."))])
+        self.assertIn(too_brief, [m[3] for m in lawnotes.irac_issues(irac("> 1. Alex foresaw injury here."))])
+        self.assertEqual(lawnotes.irac_issues(irac("Signed in", "2024. Sam objected.")), [])
+        self.assertEqual(lawnotes.irac_issues(irac("> Signed in", "> 2024. Sam objected.")), [])
 
 if __name__ == "__main__":
     unittest.main()

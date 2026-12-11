@@ -1050,8 +1050,8 @@ def _fn_def_opens_fence(line):
     return opened
 
 
-def _code_and_structure_masks(lines):
-    """Return (code_mask, fn_fence_mask, fence_only_mask, block_break_mask, container_start_mask)."""
+def _code_and_structure_masks(lines, include_content_cols=False):
+    """Return (code_mask, fn_fence_mask, fence_only_mask, block_break_mask, container_start_mask[, content_cols])."""
 
     def _match_containers(expanded_line, containers):
         cur = expanded_line
@@ -1079,6 +1079,7 @@ def _code_and_structure_masks(lines):
     fence_only_mask = [False] * n
     block_break_mask = [False] * n
     container_start_mask = [False] * n
+    content_cols = [0] * n
     fence = None  # (char, length, inside_fn_cont, containers)
     in_fn_def = False
     containers = []  # inside active scope (after outer 4-space fn indent when in_fn_def is True)
@@ -1147,6 +1148,7 @@ def _code_and_structure_masks(lines):
                 containers = containers[:bq_idx]
                 in_indented_code = False
             mask[i] = in_indented_code
+            content_cols[i] = len(expanded)
             prev_blank = True
             in_para = False
             continue
@@ -1190,6 +1192,7 @@ def _code_and_structure_masks(lines):
                 containers = containers[:matched_len]
                 in_indented_code = False
             mask[i] = in_indented_code
+            content_cols[i] = len(expanded)
             prev_blank = True
             in_para = False
             continue
@@ -1235,6 +1238,7 @@ def _code_and_structure_masks(lines):
             and _SETEXT_UNDERLINE_RE.match(cur)
         ):
             block_break_mask[i] = True
+            content_cols[i] = len(expanded)
             prev_blank = True
             in_para = False
             continue
@@ -1247,6 +1251,7 @@ def _code_and_structure_masks(lines):
             allow_non1_ordered=allow_list_edge,
             allow_empty_list=allow_list_edge,
         )
+        content_cols[i] = len(expanded) - len(tail)
         if opened is not None:
             containers.extend(added)
             mask[i] = True
@@ -1290,6 +1295,8 @@ def _code_and_structure_masks(lines):
             prev_blank = False
             in_para = True
 
+    if include_content_cols:
+        return mask, fn_fence_mask, fence_only_mask, block_break_mask, container_start_mask, content_cols
     return mask, fn_fence_mask, fence_only_mask, block_break_mask, container_start_mask
 
 
@@ -2987,7 +2994,9 @@ def authority_hub_entries(notes):
     cases = {}
     statutes = {}
     for path, rel, lines in notes:
-        code_mask, _, _, block_break_mask, container_start_mask = _code_and_structure_masks(lines)
+        code_mask, _, _, block_break_mask, container_start_mask, content_cols = _code_and_structure_masks(
+        lines, include_content_cols=True
+    )
         masked_lines = _mask_multiline_code_and_comments(
             lines, code_mask, block_break_mask=block_break_mask, container_start_mask=container_start_mask
         )
@@ -3046,7 +3055,9 @@ def irac_issues(lines):
     stage_re = re.compile(r"^(?:#{1,6}\s+|[-*]\s+\*\*|\*\*)(Issue|Rule|Application|Conclusion)\b", re.I)
     heading_stage_re = re.compile(r"^#{1,6}\s+(?:Issue|Rule|Application|Conclusion)\b", re.I)
     prob_re = re.compile(r"^#{1,2}\s+(?:Problem|Question|Q\d+)\b", re.I)
-    code_mask, _, _, block_break_mask, container_start_mask = _code_and_structure_masks(lines)
+    code_mask, _, _, block_break_mask, container_start_mask, content_cols = _code_and_structure_masks(
+        lines, include_content_cols=True
+    )
     masked_lines = _mask_multiline_code_and_comments(
         lines, code_mask, block_break_mask=block_break_mask, container_start_mask=container_start_mask
     )
@@ -3101,6 +3112,7 @@ def irac_issues(lines):
             body_parts = [first] if first else []
             first_rule = stage_re.sub("", masked_lines[si], count=1).lstrip(":* ").strip()
             rule_parts = [first_rule] if first_rule else []
+            app_parts = [first_rule] if first_rule else []
             for j in range(si + 1, seg_end):
                 if code_mask[j]:
                     continue
@@ -3113,6 +3125,9 @@ def irac_issues(lines):
                 rc = re.sub(r"^[-*+]\s*$", "", rc)
                 if rc:
                     rule_parts.append(rc)
+                ac = masked_lines[j].expandtabs(4)[content_cols[j]:].strip()
+                if ac:
+                    app_parts.append(ac)
             body = "\n".join(body_parts).strip()
             if not body:
                 issues.append((si, 0, len(lines[si]), f"Empty {sname} section"))
@@ -3122,7 +3137,7 @@ def irac_issues(lines):
                 if not (CASE_RE.search(masked_body) or STATUTE_RE.search(masked_body) or CITE_RE.search(masked_body)):
                     issues.append((si, 0, len(lines[si]), "Rule section cites no case or statute"))
             elif sname == "Application":
-                prose = re.sub(r"(?m)^[ \t]*(?:\d+[.)]|[-*+])(?:[ \t]+|$)", "", masked_body)  # list markers aren't words
+                prose = "\n".join(app_parts)
                 if len(re.findall(r"\b[\w'’]+\b", prose)) < 5:
                     issues.append((si, 0, len(lines[si]), "Application section is too brief"))
     return sorted(issues, key=lambda item: (item[0], item[1]))
